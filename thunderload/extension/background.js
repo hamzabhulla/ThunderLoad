@@ -466,19 +466,27 @@ api.storage?.local?.get(INTERCEPT_QUEUE_KEY)
 // cancelled and handed to the intercept queue, so the desktop engine
 // takes the download over. Playlists (.m3u8/.mpd), segments and media
 // fetches are never blocked — cancelling those would break playback.
-// Guarded by the browser namespace, which only Firefox exposes, so
-// Chrome never runs this path (the Chrome manifest also does not
-// request webRequestBlocking — the validator asserts both).
-const IS_FIREFOX = typeof globalThis.browser !== "undefined";
+// Guarded by runtime.getBrowserInfo, a Firefox-only API: the
+// `browser` namespace alone is NOT a Firefox signal anymore, since
+// Chrome 148 exposes every extension API under `browser` too
+// (developer.chrome.com/docs/extensions/develop/concepts/browser-namespace),
+// so the old `typeof browser !== "undefined"` check ran this path on
+// Chrome as well — and Chrome throws for a blocking listener because
+// the Chrome manifest does not request webRequestBlocking. The
+// registration is wrapped in try/catch as well, so a permission error
+// can never kill the service worker at startup again.
+const IS_FIREFOX = typeof globalThis.browser?.runtime?.getBrowserInfo === "function";
 const MEDIA_FILE_NAV_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
 if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
-  api.webRequest.onBeforeRequest.addListener((details) => {
-    if (!interceptEnabled) return {};
-    if (!/^https?:\/\//i.test(details.url || "")) return {};
-    if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
-    queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
-    return { cancel: true };
-  }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] }, ["blocking"]);
+  try {
+    api.webRequest.onBeforeRequest.addListener((details) => {
+      if (!interceptEnabled) return {};
+      if (!/^https?:\/\//i.test(details.url || "")) return {};
+      if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
+      queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
+      return { cancel: true };
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] }, ["blocking"]);
+  } catch (_) { /* Blocking webRequest is best-effort; a permission error must never kill the worker. */ }
 }
 
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
