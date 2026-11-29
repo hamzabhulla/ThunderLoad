@@ -356,6 +356,12 @@ async function interceptDownload(downloadItem) {
   await interceptReady;
   if (!interceptEnabled) return;
   if (!downloadItem || typeof downloadItem.id !== "number") return;
+  // Fallback-once guard (see tryIntercept): this download was started
+  // by our own fallback, so it must never be re-intercepted. The mark
+  // is consumed here (one-shot); the byExtensionId check below stays
+  // as the second line of defence for every other extension-started
+  // download (subtitles, context menu).
+  if (fallbackUrls.has(downloadItem.url)) { fallbackUrls.delete(downloadItem.url); return; }
   if (downloadItem.byExtensionId && downloadItem.byExtensionId === api.runtime.id) return;
   if (!/^https?:\/\//i.test(downloadItem.url || "")) return;
   if (downloadItem.state === "complete") return;
@@ -379,13 +385,29 @@ if (api.downloads?.onCreated) {
 // — never silently dropped, never double-downloaded (dedupe by URL,
 // in-flight guard, entry removed before any fallback). When the
 // retries are exhausted the browser download runs exactly once as
-// the last resort; interceptDownload's byExtensionId check skips
-// extension-started downloads, so that fallback cannot loop back
-// into the queue. The queue is flushed when the native port comes
-// back (ensureNativePort) and every 30 s, so a download intercepted
-// while the desktop app was closed starts once the app opens.
+// the last resort. That "exactly once" used to rest only on
+// interceptDownload's byExtensionId check, but a failed engine
+// download was observed looping back into the queue and downloading
+// in the browser again and again — so the fallback now also marks
+// its URL in fallbackUrls before starting the download, and
+// interceptDownload skips a marked URL one-shot. The mark is the
+// guarantee; byExtensionId is only the second line of defence. The
+// queue is flushed when the native port comes back (ensureNativePort)
+// and every 30 s, so a download intercepted while the desktop app
+// was closed starts once the app opens.
 const INTERCEPT_RETRY_DELAYS_MS = [5000, 15000, 30000];
 const interceptQueue = new Map();
+// URLs of downloads our own fallback just started (see tryIntercept).
+// A marked URL is skipped one-shot by interceptDownload, so the
+// fallback can never loop back into the queue. The mark is added
+// BEFORE downloads.download is called: the download's own onCreated
+// event can fire before that call resolves, so an id recorded after
+// the call would race. A mark is consumed on first sight; the 60 s
+// timeout clears one whose onCreated never fires, so a later manual
+// download of the same URL is skipped for one minute at most — and
+// skipping only means it downloads in the browser, which is the
+// fallback outcome anyway.
+const fallbackUrls = new Set();
 // Slice 6: the queue survives a service-worker restart. A plain
 // in-memory Map would silently drop a download intercepted while the
 // desktop app was down the moment the worker was killed — the exact
@@ -405,6 +427,11 @@ function flushInterceptQueue() {
   for (const entry of Array.from(interceptQueue.values())) tryIntercept(entry).catch(() => {});
 }
 async function tryIntercept(entry) {
+  // A retry timer or alarm flush can fire after this entry was already
+  // removed by another invocation — the entry object still exists in
+  // the timer's closure, so without this check a stale run would start
+  // a second fallback download for an entry that is already gone.
+  if (!interceptQueue.has(entry.url)) return;
   if (entry.inFlight) return;
   entry.inFlight = true;
   const native = await requestNative("download.start", { url: entry.url, filename: entry.filename, referer: entry.referer });
@@ -417,12 +444,20 @@ async function tryIntercept(entry) {
   }
   entry.attempts += 1;
   if (entry.attempts > INTERCEPT_RETRY_DELAYS_MS.length) {
+    // No retry timer may survive the entry: a pending timer firing
+    // later would re-run this branch and start a second fallback.
+    clearTimeout(entry.timer);
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
+    fallbackUrls.add(entry.url);
     await browserDownload(entry.url, entry.filename);
+    setTimeout(() => fallbackUrls.delete(entry.url), 60000);
     return;
   }
   persistInterceptQueue();
+  // Never orphan the previous timer: each run replaces it, so at most
+  // one retry is ever pending per entry.
+  clearTimeout(entry.timer);
   entry.timer = setTimeout(() => { tryIntercept(entry).catch(() => {}); }, INTERCEPT_RETRY_DELAYS_MS[entry.attempts - 1]);
 }
 function queueIntercept(url, filename, referer) {
