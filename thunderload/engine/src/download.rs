@@ -1008,7 +1008,15 @@ fn segment_ranges(total: u64, connections: usize) -> Vec<(u64, u64)> {
 /// pause/resume mid-adaptation cannot lose or re-download committed
 /// bytes (only a partially written chunk is re-fetched whole, exactly
 /// like a partially written segment was before).
-const MIN_CHUNK_SIZE: u64 = 256 * 1024;
+// Minimum chunk size for a fresh segmented download: 2 MiB.
+//
+// Tiny chunks waste a real download on per-request overhead: every
+// Range request pays its own connection setup and round-trip latency,
+// so a 22.5 MB file split into 256 KiB chunks issued 89 requests and
+// spent more time on request overhead than on bytes. 2 MiB keeps a
+// tool-sized file at about 11 chunks — enough to keep all 8 workers
+// busy — while a stalled or paused chunk re-fetches at most 2 MiB.
+const MIN_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_CHUNKS: usize = 1024;
 
 /// How long a worker may go without receiving a byte before the
@@ -6398,8 +6406,8 @@ mod dynamic_segmentation_tests {
             assert_eq!(ranges.len(), ((total / super::MIN_CHUNK_SIZE) as usize).min(super::MAX_CHUNKS).max(1));
         }
         // The sizes the production path actually uses.
-        assert_eq!(chunk_ranges(2 * 1024 * 1024 + 37).len(), 8);
-        assert_eq!(chunk_ranges(8 * 1024 * 1024).len(), 32);
+        assert_eq!(chunk_ranges(2 * 1024 * 1024 + 37).len(), 1);
+        assert_eq!(chunk_ranges(8 * 1024 * 1024).len(), 4);
         // Every chunk of a just-over-a-multiple total stays at or above
         // the minimum (F3: the old ceiling count shrank them to 233,021 B).
         assert!(chunk_ranges(2 * 1024 * 1024 + 37).iter().all(|(start, end)| end - start + 1 >= super::MIN_CHUNK_SIZE));
@@ -6428,11 +6436,11 @@ mod dynamic_segmentation_tests {
         assert!(dynamic_layout_matches(&metadata_with(good.clone(), total, Some(true))));
         // A gap: drop a middle chunk.
         let mut gapped = good.clone();
-        gapped.remove(5);
+        gapped.remove(2);
         assert!(!dynamic_layout_matches(&metadata_with(gapped, total, Some(true))));
         // An overlap: extend one chunk into the next.
         let mut overlapped = good.clone();
-        overlapped[3].end = overlapped[4].end;
+        overlapped[1].end = overlapped[2].end;
         assert!(!dynamic_layout_matches(&metadata_with(overlapped, total, Some(true))));
         // Wrong total: the plan no longer covers the file.
         assert!(!dynamic_layout_matches(&metadata_with(good.clone(), total + 1, Some(true))));
@@ -6508,10 +6516,6 @@ mod dynamic_segmentation_tests {
             self.shutdown.store(true, Ordering::Relaxed);
             self.handle.join().unwrap();
         }
-    }
-
-    fn spawn_uneven_server() -> RangedFixture {
-        spawn_ranged_server(BODY_SIZE, UnevenMode::SlowFirstConnection)
     }
 
     fn spawn_stall_once_server(stall_start: usize) -> RangedFixture {
@@ -6702,11 +6706,12 @@ mod dynamic_segmentation_tests {
     async fn run_dynamic(
         url: &str,
         target: &std::path::Path,
+        total: u64,
         connections: usize,
         stall_timeout: Duration,
     ) -> (SegmentedRun, super::SegmentRunStats, Vec<super::DownloadProgress>) {
         let server = ServerInfo {
-            total: Some(BODY_SIZE as u64),
+            total: Some(total),
             supports_ranges: true,
             etag: Some("\"v1\"".into()),
             last_modified: None,
@@ -6714,8 +6719,8 @@ mod dynamic_segmentation_tests {
         };
         let part = partial_download_path(target);
         let metadata_path = partial_download_metadata_path(target);
-        let metadata = fresh_segmented_metadata(url, BODY_SIZE as u64, connections, &server, None);
-        ensure_segmented_part(&part, BODY_SIZE as u64).await.unwrap();
+        let metadata = fresh_segmented_metadata(url, total, connections, &server, None);
+        ensure_segmented_part(&part, total).await.unwrap();
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
         let checkpoint = Arc::new(tokio::sync::Mutex::new(SegmentCheckpoint {
             metadata_path: metadata_path.clone(),
@@ -6731,7 +6736,7 @@ mod dynamic_segmentation_tests {
             target,
             &part,
             &checkpoint,
-            BODY_SIZE as u64,
+            total,
             Some("\"v1\"".into()),
             None,
             control_rx,
@@ -6751,28 +6756,32 @@ mod dynamic_segmentation_tests {
 
     #[tokio::test]
     async fn uneven_connection_speeds_share_work() {
-        let fixture = spawn_uneven_server();
+        // 64 MiB at 2 MiB chunks keeps the 32-chunk shape this test
+        // was written around: the slow worker finishes ~1 chunk while
+        // the fast workers drain the rest.
+        const UNEVEN_BODY: usize = 64 * 1024 * 1024;
+        let fixture = spawn_ranged_server(UNEVEN_BODY, UnevenMode::SlowFirstConnection);
         let directory = temp_dir("uneven");
         tokio::fs::create_dir_all(&directory).await.unwrap();
         let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
         let started = Instant::now();
         let (run, stats, _events) =
-            run_dynamic(&fixture.url, &target, 8, Duration::from_secs(30)).await;
+            run_dynamic(&fixture.url, &target, UNEVEN_BODY as u64, 8, Duration::from_secs(30)).await;
         let elapsed = started.elapsed();
         assert!(matches!(run, SegmentedRun::Finished(DownloadOutcome::Completed)), "run: {run:?}");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, body());
+        assert_eq!(bytes, body_sized(UNEVEN_BODY));
         // 32 chunks shared across 8 workers: the slow connection's worker
         // finishes ~1 chunk while the fast workers drain the rest, so the
-        // per-worker counts must skew. Fixed segmentation (one 1 MiB
+        // per-worker counts must skew. Fixed segmentation (one 8 MiB
         // segment on the slow connection at 164 KB/s) cannot finish
-        // faster than ~6.4 s; the dynamic run must beat that bound.
+        // faster than ~50 s; the dynamic run must beat that bound.
         let total_chunks: usize = stats.workers.iter().map(|worker| worker.chunks_completed).sum();
         assert_eq!(total_chunks, 32, "every chunk must be completed exactly once");
         let min_chunks = stats.workers.iter().map(|worker| worker.chunks_completed).min().unwrap();
         let max_chunks = stats.workers.iter().map(|worker| worker.chunks_completed).max().unwrap();
-        // 3/32 (768 KiB) still beats fixed segmentation's 4-chunk
-        // (1 MiB) share, so the bound stays meaningful.
+        // 3/32 (6 MiB) still beats fixed segmentation's 8 MiB share,
+        // so the bound stays meaningful.
         assert!(min_chunks <= 3, "slow worker must not be stuck with a large share; min was {min_chunks}");
         assert!(max_chunks >= 4, "fast workers must pick up the slack; max was {max_chunks}");
         for worker in &stats.workers {
@@ -6781,8 +6790,8 @@ mod dynamic_segmentation_tests {
             }
         }
         // The speed claim is relative, not an absolute wall-clock bound:
-        // a fixed 1 MiB segment on the slow connection needs
-        // 1 MiB / (that connection's measured rate), and the dynamic run
+        // a fixed 8 MiB segment on the slow connection needs
+        // 8 MiB / (that connection's measured rate), and the dynamic run
         // must beat it. The old absolute 900 ms bound was calibrated on
         // a fast VM and fails on slow CI runners — the macOS runner took
         // ~2 s for the same run while the whole suite ran ~5x slower —
@@ -6798,10 +6807,10 @@ mod dynamic_segmentation_tests {
             slow_rate.is_finite() && slow_rate > 0.0,
             "slow connection's measured rate must be positive"
         );
-        let fixed_floor = Duration::from_secs_f64(1_048_576.0 / slow_rate);
+        let fixed_floor = Duration::from_secs_f64((UNEVEN_BODY as f64 / 8.0) / slow_rate);
         assert!(
             elapsed < fixed_floor,
-            "dynamic run took {elapsed:?}; a fixed 1 MiB segment on the slow connection at {slow_rate:.0} B/s needs {fixed_floor:?}"
+            "dynamic run took {elapsed:?}; a fixed 8 MiB segment on the slow connection at {slow_rate:.0} B/s needs {fixed_floor:?}"
         );
         fixture.stop();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -6819,7 +6828,7 @@ mod dynamic_segmentation_tests {
         let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
         let started = Instant::now();
         let (run, stats, events) =
-            run_dynamic(&fixture.url, &target, 8, Duration::from_secs(1)).await;
+            run_dynamic(&fixture.url, &target, BODY_SIZE as u64, 8, Duration::from_secs(1)).await;
         let elapsed = started.elapsed();
         assert!(matches!(run, SegmentedRun::Finished(DownloadOutcome::Completed)), "run: {run:?}");
         assert!(stats.stall_requeues >= 1, "watchdog must have re-queued the hung chunk");
@@ -6929,7 +6938,7 @@ mod dynamic_segmentation_tests {
         let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
         let before = fixture.range_requests.load(Ordering::Relaxed);
         let (run, stats, _events) =
-            run_dynamic(&fixture.url, &target, 8, Duration::from_secs(30)).await;
+            run_dynamic(&fixture.url, &target, BODY_SIZE as u64, 8, Duration::from_secs(30)).await;
         assert!(matches!(run, SegmentedRun::Finished(DownloadOutcome::Completed)), "run: {run:?}");
         let bytes = tokio::fs::read(&target).await.unwrap();
         assert_eq!(bytes, body());
@@ -7111,13 +7120,13 @@ mod dynamic_segmentation_tests {
     async fn dynamic_checkpoint_resume_requests_only_unfinished_chunks() {
         // A paused dynamic download resumes at chunk granularity: done
         // chunks are never re-requested.
-        let fixture = spawn_ranged_server(SMALL_BODY, UnevenMode::SlowFirstConnection);
+        let fixture = spawn_ranged_server(BODY_SIZE, UnevenMode::SlowFirstConnection);
         let directory = temp_dir("dynamic-resume");
         tokio::fs::create_dir_all(&directory).await.unwrap();
         let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
-        let ranges = chunk_ranges(SMALL_BODY as u64);
-        assert_eq!(ranges.len(), 8);
-        let expected = body_sized(SMALL_BODY);
+        let ranges = chunk_ranges(BODY_SIZE as u64);
+        assert_eq!(ranges.len(), 4);
+        let expected = body_sized(BODY_SIZE);
         let part = partial_download_path(&target);
         {
             let file = tokio::fs::OpenOptions::new()
@@ -7126,7 +7135,7 @@ mod dynamic_segmentation_tests {
                 .open(&part)
                 .await
                 .unwrap();
-            file.set_len(SMALL_BODY as u64).await.unwrap();
+            file.set_len(BODY_SIZE as u64).await.unwrap();
             for (index, (start, end)) in ranges.iter().enumerate() {
                 if index == 0 || index == 2 {
                     use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
@@ -7141,7 +7150,7 @@ mod dynamic_segmentation_tests {
             url: fixture.url.clone(),
             etag: Some("\"v1\"".into()),
             last_modified: None,
-            total: Some(SMALL_BODY as u64),
+            total: Some(BODY_SIZE as u64),
             connections: Some(4),
             segments: Some(
                 ranges
@@ -7178,8 +7187,8 @@ mod dynamic_segmentation_tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         assert_eq!(
             fixture.range_requests.load(Ordering::Relaxed) - before,
-            6,
-            "resume must request only the 6 unfinished chunks"
+            2,
+            "resume must request only the 2 unfinished chunks"
         );
         let bytes = tokio::fs::read(&target).await.unwrap();
         assert_eq!(bytes, expected);
