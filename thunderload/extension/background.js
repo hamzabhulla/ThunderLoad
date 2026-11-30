@@ -1,6 +1,16 @@
 const api = globalThis.browser ?? chrome;
 const HOST_NAME = "com.thunderload.host";
 let nativePort = null;
+// Chrome snapshots runtime.connectNative at context creation: a worker
+// that started without the nativeMessaging permission never gains the
+// function, even after a real grant (permissions.contains() goes
+// live-true, the binding does not — reproduced on Chrome 158). The
+// only cure is a fresh worker, so a stale one reloads the extension
+// once; the next worker starts with the permission and the function
+// present. The reload kills this worker mid-call, so the in-flight
+// request never resolves — callers see their message fail and the
+// panel offers a page refresh.
+let didStalePermissionReload = false;
 let nextRequestId = 1;
 const pendingRequests = new Map();
 // Timeout handle per pending requestNative call, so a response (or a
@@ -133,6 +143,14 @@ function ensureNativePort() {
   // catch turns it into { ok: false, error }, and quickDownloadMedia
   // maps it to the "app is not connected" message.
   if (typeof api.runtime.connectNative !== "function") {
+    // requestNative only reaches here after hasNativePermission() is
+    // true, so this is the stale-worker case above, not a missing
+    // permission — reload once instead of failing forever. If the
+    // reload cannot run, fall through to the same error as before.
+    if (!didStalePermissionReload && typeof api.runtime?.reload === "function") {
+      didStalePermissionReload = true;
+      try { api.runtime.reload(); } catch (_) { /* fall through to the error */ }
+    }
     throw new Error("Optional desktop-engine permission has not been granted");
   }
   nativePort = api.runtime.connectNative(HOST_NAME);

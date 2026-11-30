@@ -306,6 +306,16 @@
     return /permission has not been granted|disconnected|timed out|native messaging host not found/i.test(String(message || ""));
   }
 
+  // The background reloads the extension once when it finds a worker
+  // that started before the nativeMessaging grant (Chrome never gives
+  // such a worker runtime.connectNative). The reload invalidates this
+  // content script's runtime, so its next message fails with this
+  // error — the panel must offer a page refresh, not another connect.
+  const EXTENSION_RELOADED_NOTE = "ThunderLoad reloaded to activate the permission. Refresh this page and the formats will load.";
+  function isExtensionInvalidated(error) {
+    return /extension context invalidated/i.test(error?.message || String(error || ""));
+  }
+
   // Pushes a connect result to the live note (if any) as well as
   // remembering it: covers a re-render landing mid-click, when the
   // note the handler closed over is already detached.
@@ -675,8 +685,11 @@
         } else {
           applyConnectNote(MANUAL_PERMISSION_STEPS);
         }
-      } catch (_) {
-        applyConnectNote(MANUAL_PERMISSION_STEPS);
+      } catch (error) {
+        // The background reloaded the extension to pick up the grant;
+        // this script's runtime is invalidated until the page refreshes.
+        if (isExtensionInvalidated(error)) applyConnectNote(EXTENSION_RELOADED_NOTE);
+        else applyConnectNote(MANUAL_PERMISSION_STEPS);
       } finally {
         note.classList.add("show");
         connect.disabled = false;
@@ -847,16 +860,28 @@
       empty.className = "p-empty";
       empty.textContent = panelYtDlp.error;
       panel.append(empty);
-      // A successful grant re-runs the inspect for this panel — the
-      // same onDone pattern as the tool-download fragment — so the
-      // stale permission error clears and the formats load. The
-      // "connected" note survives the re-render via lastConnectNote.
-      // When the error is itself a connection failure (e.g. a timed-out
-      // inspect) and the note already says connected, the app IS
-      // connected — the button reads "Try again", same click behaviour.
-      panel.append(connectButton(() => {
-        if (panelTarget) openYtDlpPanel(panelTarget);
-      }, isNativeConnectionError(panelYtDlp.error) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+      // The background reloaded the extension to pick up the grant, so
+      // this panel's runtime is invalidated until the page refreshes:
+      // offer a refresh, not another connect that cannot go through.
+      if (panelYtDlp.needsRefresh) {
+        const refresh = document.createElement("button");
+        refresh.type = "button";
+        refresh.className = "p-connect";
+        refresh.textContent = "Refresh page";
+        refresh.addEventListener("click", () => location.reload());
+        panel.append(refresh);
+      } else {
+        // A successful grant re-runs the inspect for this panel — the
+        // same onDone pattern as the tool-download fragment — so the
+        // stale permission error clears and the formats load. The
+        // "connected" note survives the re-render via lastConnectNote.
+        // When the error is itself a connection failure (e.g. a timed-out
+        // inspect) and the note already says connected, the app IS
+        // connected — the button reads "Try again", same click behaviour.
+        panel.append(connectButton(() => {
+          if (panelTarget) openYtDlpPanel(panelTarget);
+        }, isNativeConnectionError(panelYtDlp.error) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+      }
     } else {
       const variants = panelYtDlp.variants || [];
       const scroll = document.createElement("div");
@@ -941,12 +966,19 @@
           }
         }
         if (panelEl()?.classList.contains("show")) renderYtDlpPanel();
-      } catch (_) {
+      } catch (error) {
         if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
-        panelYtDlp = { error: "Could not inspect this page." };
-        // Slice 6 fix (MINOR 1): a failed inspect is not the end —
-        // try the GenericIE fallback before settling on the error.
-        tryGenericInspect(target);
+        // The background reloaded the extension to pick up the grant,
+        // invalidating this script's runtime: the generic fallback
+        // cannot run either, so show the refresh state instead.
+        if (isExtensionInvalidated(error)) {
+          panelYtDlp = { error: EXTENSION_RELOADED_NOTE, needsRefresh: true };
+        } else {
+          panelYtDlp = { error: "Could not inspect this page." };
+          // Slice 6 fix (MINOR 1): a failed inspect is not the end —
+          // try the GenericIE fallback before settling on the error.
+          tryGenericInspect(target);
+        }
         if (panelEl()?.classList.contains("show")) renderYtDlpPanel();
       }
     })();
