@@ -1280,8 +1280,10 @@ pub async fn inspect_page_with(
         if let Some(referer) = &session.referer {
             command.arg("--referer").arg(referer);
         }
-        if let Some(user_agent) = &session.user_agent {
-            command.arg("--user-agent").arg(user_agent);
+        if !is_youtube_url(url) {
+            if let Some(user_agent) = &session.user_agent {
+                command.arg("--user-agent").arg(user_agent);
+            }
         }
     }
     command.arg("--").arg(url);
@@ -1340,6 +1342,15 @@ pub async fn inspect_page_with(
         return Err(anyhow!("{}", failure_label(&stderr)));
     }
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .or_else(|_| {
+            // Multi-video posts (e.g. carousels/galleries) emit NDJSON; parse the first valid JSON line.
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .ok_or_else(|| anyhow!("invalid json"))
+        })
         .context("yt-dlp returned a response that could not be read")?;
     let title = info
         .get("title")
@@ -1394,9 +1405,17 @@ fn parse_ytdlp_subtitles(info: &serde_json::Value) -> Vec<SubtitleVariant> {
 /// the row is marked requires_ffmpeg (same pattern as video.rs:160)
 /// so the UI says so before the download starts.
 pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
-    let formats = match info.get("formats").and_then(|value| value.as_array()) {
-        Some(formats) => formats,
-        None => return Vec::new(),
+    let single_fallback;
+    let formats: &[serde_json::Value] = match info.get("formats").and_then(|value| value.as_array()) {
+        Some(formats) if !formats.is_empty() => formats.as_slice(),
+        _ => {
+            if info.get("url").and_then(|value| value.as_str()).is_some_and(|u| !u.is_empty()) {
+                single_fallback = [info.clone()];
+                &single_fallback
+            } else {
+                return Vec::new();
+            }
+        }
     };
     // Live info (Slice 6): yt-dlp reports it at the top level. Every
     // row from a live info dict is a live row — the UIs prefix "Live · ".
@@ -1435,12 +1454,12 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
         let vcodec = format
             .get("vcodec")
             .and_then(|value| value.as_str())
-            .unwrap_or("none")
+            .unwrap_or("unknown")
             .to_string();
         let acodec = format
             .get("acodec")
             .and_then(|value| value.as_str())
-            .unwrap_or("none")
+            .unwrap_or("unknown")
             .to_string();
         if vcodec == "none" && acodec == "none" {
             continue;
@@ -1449,7 +1468,8 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             id: format
                 .get("format_id")
                 .and_then(|value| value.as_str())
-                .unwrap_or("")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("best")
                 .to_string(),
             ext: format
                 .get("ext")
@@ -1494,7 +1514,7 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
         b.height
             .cmp(&a.height)
             .then(b.bandwidth.cmp(&a.bandwidth))
-            .then(a.ext.cmp(&b.ext))
+            .then((a.ext != "mp4").cmp(&(b.ext != "mp4")))
     });
     let mut seen_heights: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for fmt in &video_only {
@@ -1599,6 +1619,12 @@ pub fn failure_label(stderr: &str) -> &'static str {
     if text.contains("no supported javascript runtime") || text.contains("no supported js runtime") {
         return "Deno is missing — download it from Settings, or YouTube stays on fewer formats.";
     }
+    if text.contains("ffmpeg is not installed")
+        || text.contains("ffmpeg not found")
+        || text.contains("you have requested merging of multiple formats")
+    {
+        return "FFmpeg is required to merge this quality. Install FFmpeg in Settings or pick a lower format.";
+    }
     if text.contains("http error 403") || text.contains("403: forbidden") {
         return "YouTube refused this request. Try again, or open the video in the browser first.";
     }
@@ -1702,6 +1728,7 @@ fn is_audio_only_selector(selector: &str) -> bool {
     let lower = selector.to_ascii_lowercase();
     let first = lower.split('/').next().unwrap_or(&lower).trim();
     let base = first.split('[').next().unwrap_or(first).trim();
+    let numeric_head = base.split('-').next().unwrap_or(base);
     matches!(
         base,
         "bestaudio"
@@ -1712,21 +1739,15 @@ fn is_audio_only_selector(selector: &str) -> bool {
             | "ba*"
             | "wa"
             | "wa*"
-            | "139"
-            | "140"
-            | "141"
-            | "233"
-            | "234"
-            | "249"
-            | "250"
-            | "251"
-            | "599"
-            | "600"
+    ) || matches!(
+        numeric_head,
+        "139" | "140" | "141" | "233" | "234" | "249" | "250" | "251" | "256" | "258" | "327" | "328" | "599" | "600"
     ) || first.contains("vcodec=none")
         || base.starts_with("audio")
         || base.ends_with("-audio")
         || base.ends_with("_audio")
         || base.contains("audio_only")
+        || base.contains("dash_audio")
 }
 
 /// Download one page URL with yt-dlp, directly (not extract-only).
@@ -1796,25 +1817,21 @@ pub async fn download_page(
         .arg(&outtmpl)
         .arg("--newline")
         .arg("--progress-template")
-        .arg("download:%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed_str)s|%(progress.eta_str)s")
+        .arg("download:%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(progress._speed_str)s|%(progress._eta_str)s")
         .arg("--no-playlist")
         .arg("--no-warnings")
         .arg("--retries")
         .arg("10")
         .arg("--fragment-retries")
         .arg("10");
-    if !is_audio_only_selector(trimmed_selector) {
+    let has_ffmpeg = crate::video::ffmpeg_available().await;
+    if !is_audio_only_selector(trimmed_selector) && has_ffmpeg {
         command
             .arg("--merge-output-format")
             .arg("mp4");
-        // `--remux-video mp4` only when the target container actually
-        // needs it (an .mp4 target) and FFmpeg is present to do it. A
-        // muxed WebM row (a .webm target, requires_ffmpeg None) must
-        // never get it — remuxing WebM to MP4 fails — and without
-        // FFmpeg the flag only makes yt-dlp error out.
         let target_is_mp4 = target.extension().and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("mp4"));
-        if target_is_mp4 && crate::video::ffmpeg_available().await {
+        if target_is_mp4 {
             command.arg("--remux-video").arg("mp4");
         }
     }
@@ -1832,8 +1849,10 @@ pub async fn download_page(
         if let Some(referer) = &session.referer {
             command.arg("--referer").arg(referer);
         }
-        if let Some(user_agent) = &session.user_agent {
-            command.arg("--user-agent").arg(user_agent);
+        if !is_youtube_url(url) {
+            if let Some(user_agent) = &session.user_agent {
+                command.arg("--user-agent").arg(user_agent);
+            }
         }
     }
     command.arg("--").arg(url);
