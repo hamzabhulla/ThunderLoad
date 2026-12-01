@@ -241,7 +241,11 @@ async fn delete_desktop_resume_files(target: &Path) {
     // name minus ".part" must end with this target's own extension,
     // so a sibling job sharing the stem ("video.webm" next to this
     // "video.mp4" — reserve uniquifies the full name, not the stem)
-    // never loses its fragments to this job's cancel.
+    // never loses its fragments to this job's cancel. The same scope
+    // applies to yt-dlp's per-fragment files (<target>.part-FragN):
+    // the part before ".part-Frag" must end with this target's own
+    // extension, and the match is case-insensitive because yt-dlp
+    // writes ".part-FragN" (capital F) on non-Windows too.
     if let (Some(parent), Some(stem)) = (target.parent(), target.file_stem().and_then(|stem| stem.to_str())) {
         let prefix = format!("{stem}.");
         let target_ext = target.extension().and_then(|ext| ext.to_str()).unwrap_or("");
@@ -250,8 +254,17 @@ async fn delete_desktop_resume_files(target: &Path) {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let own_fragment = if target_ext.is_empty() {
                     name == format!("{stem}.part")
+                        || name
+                            .to_ascii_lowercase()
+                            .starts_with(&format!("{}.part-frag", stem.to_ascii_lowercase()))
                 } else {
-                    name.starts_with(&prefix) && name.ends_with(&format!(".{target_ext}.part"))
+                    let frag_base = name
+                        .to_ascii_lowercase()
+                        .find(".part-frag")
+                        .map(|idx| &name[..idx]);
+                    name.starts_with(&prefix)
+                        && (name.ends_with(&format!(".{target_ext}.part"))
+                            || frag_base.is_some_and(|base| base.ends_with(&format!(".{target_ext}"))))
                 };
                 if own_fragment {
                     let _ = tokio::fs::remove_file(entry.path()).await;
@@ -746,19 +759,37 @@ fn is_within_download_dir(target: &Path) -> bool {
         return false;
     }
     let base = default_download_dir();
+    // A path is "within" the base only when it is strictly below it:
+    // a plain `starts_with` also matches a sibling directory whose
+    // name merely shares the base prefix ("ThunderLoad2"), and on
+    // Windows the comparison must be case-insensitive. The canonical
+    // target's ancestors are walked so a not-yet-existing file still
+    // resolves through its nearest existing parent.
+    let path_is_within = |candidate: &Path, root: &Path| -> bool {
+        if cfg!(target_os = "windows") {
+            let c = candidate.to_string_lossy().to_ascii_lowercase();
+            let r = root.to_string_lossy().to_ascii_lowercase();
+            let r_trim = r.trim_end_matches('\\');
+            c.len() > r_trim.len() && c.starts_with(r_trim) && c.as_bytes().get(r_trim.len()) == Some(&b'\\')
+        } else {
+            candidate.starts_with(root) && candidate != root
+        }
+    };
     if let Ok(canon_base) = std::fs::canonicalize(&base) {
         if let Ok(canon_target) = std::fs::canonicalize(target) {
-            return canon_target.starts_with(&canon_base) && canon_target != canon_base;
+            return path_is_within(&canon_target, &canon_base);
         }
-        if let Some(parent) = target.parent() {
-            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                return canon_parent.starts_with(&canon_base);
+        let mut cursor = target.parent();
+        while let Some(ancestor) = cursor {
+            if let Ok(canon_ancestor) = std::fs::canonicalize(ancestor) {
+                return canon_ancestor == canon_base || path_is_within(&canon_ancestor, &canon_base);
             }
+            cursor = ancestor.parent();
         }
         return false;
     }
     match (normalize_lexical(&base), normalize_lexical(target)) {
-        (Some(norm_base), Some(norm_target)) => norm_target.starts_with(&norm_base) && norm_target != norm_base,
+        (Some(norm_base), Some(norm_target)) => path_is_within(&norm_target, &norm_base),
         _ => false,
     }
 }
@@ -1021,15 +1052,20 @@ async fn start_hls_download(
         }
     };
     // Resume reuses the paused job's target so the on-disk HLS checkpoint
-    // is found; a fresh job reserves a new target, as before. The
-    // target_path argument is optional for existing callers. The target
-    // path is returned (like start_download) so the frontend learns it
-    // at start and can offer Cancel while the job is running.
-    let target = match target_path {
-        // P1-20: a resume target comes from the frontend — refuse it
-        // when it points outside the download directory.
-        Some(path) => validated_resume_target(&path)?,
-        None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
+    // is found; a fresh job reserves a new target, as before.
+    let target_res = match target_path {
+        Some(path) => validated_resume_target(&path),
+        None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string()),
+    };
+    let target = match target_res {
+        Ok(target) => target,
+        Err(error_text) => {
+            if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
+            with_job_store(|store| {
+                let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+            });
+            return Err(error_text);
+        }
     };
     // P1-19: a Cancel that landed during the probe already flipped
     // the control to Cancelled — abort before spawning anything, so
@@ -1561,6 +1597,23 @@ fn native_host_manifest_matches(
     family: NativeBrowserFamily,
     extension_id: &str,
 ) -> bool {
+    native_host_manifest_matches_expected(manifest_path, family, extension_id, None)
+}
+
+/// Same check, gated on the host binary the current build ships: when
+/// `expected_host` is given, the manifest must point at exactly that
+/// hash-named file, not merely at a file that exists — otherwise an
+/// update leaves the browser running the old host binary (the stale-host
+/// defect). `None` keeps the old "any existing file" behaviour for the
+/// callers that cannot know the expected binary; `check_native_host`
+/// always passes `Some` and fails closed when the bundled binary cannot
+/// be read, so an unverifiable manifest never counts as registered.
+fn native_host_manifest_matches_expected(
+    manifest_path: &Path,
+    family: NativeBrowserFamily,
+    extension_id: &str,
+    expected_host: Option<&Path>,
+) -> bool {
     let text = match std::fs::read_to_string(manifest_path) {
         Ok(text) => text,
         Err(_) => return false,
@@ -1588,9 +1641,19 @@ fn native_host_manifest_matches(
     if !authorised {
         return false;
     }
-    manifest["path"]
-        .as_str()
-        .map_or(false, |host| Path::new(host).is_file())
+    manifest["path"].as_str().map_or(false, |host| {
+        let host_path = Path::new(host);
+        if !host_path.is_file() {
+            return false;
+        }
+        if let Some(expected) = expected_host {
+            if cfg!(target_os = "windows") {
+                return host.eq_ignore_ascii_case(&expected.to_string_lossy());
+            }
+            return host_path == expected;
+        }
+        true
+    })
 }
 
 /// Content hash of the bundled native-host binary (FNV-1a, 64-bit).
@@ -1756,11 +1819,18 @@ async fn register_native_host(
         };
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
         std::fs::write(&manifest_path, bytes).map_err(|error| format!("Could not write native host manifest: {error}"))?;
-        let status = hidden_command("reg").args([
+        let reg_output = hidden_command("reg").args([
             "add", registry_path, "/ve", "/t", "REG_SZ", "/d",
             manifest_path.to_string_lossy().as_ref(), "/f"
-        ]).status().map_err(|error| format!("Could not register native host in Windows: {error}"))?;
-        if !status.success() { return Err("Windows refused to register the ThunderLoad native host.".into()); }
+        ]).output().map_err(|error| format!("Could not register native host in Windows: {error}"))?;
+        if !reg_output.status.success() {
+            let detail = String::from_utf8_lossy(&reg_output.stderr).trim().to_string();
+            return Err(if detail.is_empty() {
+                "Windows refused to register the ThunderLoad native host.".into()
+            } else {
+                format!("Windows refused to register the ThunderLoad native host: {detail}")
+            });
+        }
         if is_chrome_key_browser(&browser) {
             // Only once the shared manifest is written AND the key
             // points at it: the pre-fix Opera manifest is dead from
@@ -1819,6 +1889,28 @@ async fn register_native_host(
     }
 }
 
+/// Path the manifest must point at for the bundled host binary: the
+/// content-addressed install path for the binary this build ships
+/// (same `native_host_content_hash` + `native_host_binary_name` as
+/// `install_native_host_binary`, so the check and the install agree on
+/// the file name). Returns `None` when the bundled binary cannot be
+/// located or read — callers fail closed on `None` (report not
+/// registered) instead of falling back to "any existing host file
+/// counts", which is exactly how a stale host survived updates.
+fn expected_native_host_path(app: &tauri::AppHandle, install_dir: &Path) -> Option<PathBuf> {
+    let source = app
+        .path()
+        .resource_dir()
+        .ok()?
+        .join("native-host")
+        .join("thunderload-host.exe");
+    let bytes = std::fs::read(&source).ok()?;
+    Some(install_dir.join(native_host_binary_name(
+        &native_host_content_hash(&bytes),
+        cfg!(target_os = "windows"),
+    )))
+}
+
 /// Whether the native host is currently registered for this browser and
 /// extension ID. The desktop checks this on startup so it can
 /// re-register silently when a saved ID exists but the registration
@@ -1828,7 +1920,11 @@ async fn register_native_host(
 /// NativeMessagingHosts directory must authorise this ID. A manifest
 /// naming a different ID never counts as registered.
 #[tauri::command]
-async fn check_native_host(browser: String, extension_id: String) -> Result<bool, String> {
+async fn check_native_host(
+    browser: String,
+    extension_id: String,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
     let browser = browser.trim().to_ascii_lowercase();
     let extension_id = extension_id.trim();
     #[cfg(target_os = "windows")]
@@ -1841,31 +1937,65 @@ async fn check_native_host(browser: String, extension_id: String) -> Result<bool
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| "LOCALAPPDATA is not available.".to_string())?;
+        let install_dir = local_app_data.join("ThunderLoad").join("native-host");
+        // Hash gate: the manifest must point at the host binary this
+        // build ships. The old hash-named file still exists after an
+        // update, so "points at a file" alone would keep the browser
+        // on the stale host. An unreadable bundled binary fails
+        // closed — report not registered, so startup re-registers
+        // (and surfaces the real install error) instead of trusting
+        // a manifest that cannot be verified.
+        let expected_host = match expected_native_host_path(&app, &install_dir) {
+            Some(path) => path,
+            None => return Ok(false),
+        };
         // P0-4: Chrome and Opera share one registry key and one manifest
         // behind it, so both check the shared file — checking a
         // per-browser file here is what made the startup loop
         // re-register (and flip the key) on every launch.
         let manifest_path = if is_chrome_key_browser(&browser) {
-            local_app_data
-                .join("ThunderLoad")
-                .join("native-host")
-                .join("chrome-native-host.json")
+            install_dir.join("chrome-native-host.json")
         } else {
-            local_app_data
-                .join("ThunderLoad")
-                .join("native-host")
-                .join(format!("{browser}-native-host.json"))
+            install_dir.join(format!("{browser}-native-host.json"))
         };
-        if !native_host_manifest_matches(&manifest_path, family, extension_id) {
+        if !native_host_manifest_matches_expected(
+            &manifest_path,
+            family,
+            extension_id,
+            Some(&expected_host),
+        ) {
             return Ok(false);
         }
-        let output = hidden_command("reg")
+        // Query the registry via PowerShell with explicit UTF-8 output
+        // so non-ASCII Windows usernames match reliably; fall back to
+        // `reg query` when PowerShell itself is unavailable.
+        let ps_key = registry_path.replacen(r"HKCU\", r"HKCU:\", 1);
+        let ps_cmd = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); (Get-ItemProperty -LiteralPath '{}' -Name '(default)' -ErrorAction Stop).'(default)'",
+            ps_key.replace('\'', "''")
+        );
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let output = hidden_command(&ps_exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .output();
+        let wanted = manifest_path.to_string_lossy().to_string();
+        if let Ok(out) = output {
+            if out.status.success() {
+                let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(actual.eq_ignore_ascii_case(&wanted));
+            }
+        }
+        let fallback = hidden_command("reg")
             .args(["query", registry_path, "/ve"])
             .output()
             .map_err(|error| format!("Could not read native host registration: {error}"))?;
-        let stdout_lower = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        let wanted_lower = manifest_path.to_string_lossy().to_ascii_lowercase();
-        Ok(output.status.success()
+        let stdout_lower = String::from_utf8_lossy(&fallback.stdout).to_ascii_lowercase();
+        let wanted_lower = wanted.to_ascii_lowercase();
+        Ok(fallback.status.success()
             && stdout_lower.lines().any(|line| line.trim().ends_with(&wanted_lower)))
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1876,15 +2006,28 @@ async fn check_native_host(browser: String, extension_id: String) -> Result<bool
         let home = home_dir()?;
         let manifest_dir = native_manifest_dir(&browser, &home)
             .ok_or_else(|| "Choose Chrome, Edge, Brave, Opera, Vivaldi or Firefox.".to_string())?;
-        Ok(native_host_manifest_matches(
+        // Same hash gate as Windows (see above): the manifest must
+        // point at the host binary this build ships, and an unreadable
+        // bundled binary fails closed instead of trusting the manifest.
+        let install_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?
+            .join("native-host");
+        let expected_host = match expected_native_host_path(&app, &install_dir) {
+            Some(path) => path,
+            None => return Ok(false),
+        };
+        Ok(native_host_manifest_matches_expected(
             &manifest_dir.join("com.thunderload.host.json"),
             family,
             extension_id,
+            Some(&expected_host),
         ))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = (browser, extension_id);
+        let _ = (browser, extension_id, app);
         Err("Browser native-host setup is not supported on this platform.".into())
     }
 }
@@ -2060,12 +2203,17 @@ async fn save_extension_file(
     if destination.file_name().is_none() {
         return Err("Choose a file name for the extension package.".into());
     }
-    // P1-20: the destination comes from the frontend's save dialog —
-    // refuse a path outside the download directory instead of writing
-    // a bundled binary anywhere on disk. Pick a location inside the
-    // ThunderLoad downloads folder.
-    if !is_within_download_dir(&destination) {
-        return Err("Save the extension package inside the ThunderLoad downloads folder.".into());
+    // The destination comes from the frontend's save dialog. It must
+    // be a plain file path with no `..` escape; the earlier
+    // download-directory restriction is gone, so the package can be
+    // saved anywhere — the dialog is only given a file name
+    // (App.tsx passes defaultPath: fileName), so the OS picks the
+    // initial folder and only `..` segments are refused here.
+    if destination.as_os_str().is_empty()
+        || destination.file_name().is_none()
+        || destination.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Choose a valid destination path for the extension package.".into());
     }
     let bytes = tokio::fs::read(&source).await.map_err(|error| error.to_string())?;
     if let Some(parent) = destination.parent() {
@@ -2124,7 +2272,19 @@ async fn start_dash_download(
     let target = match target_path {
         // P1-20: a resume target comes from the frontend — refuse it
         // when it points outside the download directory.
-        Some(path) => validated_resume_target(&path)?,
+        Some(path) => match validated_resume_target(&path) {
+            Ok(target) => target,
+            Err(error_text) => {
+                // The resume target failed validation: no task exists,
+                // so drop the pre-probe control and mark the job Failed
+                // instead of leaving a stuck Downloading row behind.
+                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
+                with_job_store(|store| {
+                    let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                });
+                return Err(error_text);
+            }
+        },
         None => {
             let extension = match dash_output_extension(&url, &representation_id, audio_representation_id.as_deref(), session.as_ref()).await {
                 Ok(extension) => extension,
@@ -2140,9 +2300,22 @@ async fn start_dash_download(
                     return Err(error_text);
                 }
             };
-            let stem = Path::new(&name).file_stem().and_then(|value| value.to_str()).unwrap_or("video");
-            reserve_download_path(&default_download_dir().join(format!("{stem}.{extension}"))).await
-                .map_err(|error| error.to_string())?
+            // Same with_extension rule as HLS (main.rs:1039): only a
+            // known extension is replaced, so an unknown one is kept
+            // and the probed extension appended (video.xyzunknown
+            // reserves as video.xyzunknown.mp4, not video.mp4).
+            let dash_name = with_extension(&name, &extension);
+            match reserve_download_path(&default_download_dir().join(&dash_name)).await {
+                Ok(path) => path,
+                Err(error) => {
+                    let error_text = error.to_string();
+                    if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
+                    with_job_store(|store| {
+                        let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                    });
+                    return Err(error_text);
+                }
+            }
         }
     };
     // P1-19: a Cancel that landed during the probe already flipped
@@ -2459,7 +2632,7 @@ async fn get_ffmpeg_path(app: tauri::AppHandle) -> Result<Option<String>, String
 
 #[tauri::command]
 async fn set_ffmpeg_path(path: String, app: tauri::AppHandle) -> Result<String, String> {
-    let value = path.trim().to_string();
+    let value = path.trim().trim_matches('"').trim().to_string();
     let config_file = app.path().app_config_dir()
         .map_err(|error| error.to_string())?.join("ffmpeg.path");
     if value.is_empty() {
@@ -2533,7 +2706,9 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
                     if tokio::fs::write(&temporary, bytes).await.is_ok() {
                         #[cfg(unix)]
                         let _ = tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).await;
-                        let _ = tokio::fs::rename(&temporary, entry.path()).await;
+                        if rename_with_retry(&temporary, &entry.path()).await.is_err() {
+                            let _ = tokio::fs::remove_file(&temporary).await;
+                        }
                     }
                 }
             }
@@ -2642,13 +2817,17 @@ fn native_value_to_record(job: &Value) -> Option<JobRecord> {
         downloaded: job.get("downloaded").and_then(Value::as_u64).unwrap_or(0),
         total: job.get("total").and_then(Value::as_u64),
         percent: job.get("percent").and_then(Value::as_f64),
-        segments_done: None,
-        segments_total: None,
+        segments_done: job.get("segmentsDone").and_then(Value::as_u64),
+        segments_total: job.get("segmentsTotal").and_then(Value::as_u64),
         checkpoint_path: target_path
             .as_ref()
             .map(|target| partial_download_metadata_path(Path::new(target)).to_string_lossy().to_string()),
         target_path,
-        representation_id: job.get("representationId").and_then(Value::as_str).map(str::to_string),
+        representation_id: job.get("representationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| job.get("formatSelector").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(str::to_string),
         audio_representation_id: job.get("audioRepresentationId").and_then(Value::as_str).map(str::to_string),
         scheduled_at_ms: None,
         session,
@@ -2834,6 +3013,34 @@ async fn cancel_queued_job(job_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Renames with a short retry for transient Windows sharing locks
+/// (antivirus/indexer holding the destination). The destination is
+/// removed ONLY after a rename has actually failed — and only once,
+/// on the first attempt — so a persistently failing rename never
+/// deletes the old file: the previous control file / mirror JSON
+/// survives and the caller reports the error instead.
+async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                // Windows rename fails while the destination exists
+                // under a sharing lock; clear it once so the retry
+                // has a clean target. Never pre-delete: until this
+                // point the old file is untouched.
+                #[cfg(target_os = "windows")]
+                if attempt == 0 && to.exists() {
+                    let _ = tokio::fs::remove_file(to).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
 /// Writes one control word (`pause`, `resume` or `cancel`) for a
 /// browser-started job, atomically via tmp+rename, so the companion's
 /// watcher picks it up within ~250 ms. Shared by `control_native_download`
@@ -2843,7 +3050,7 @@ async fn write_native_control_file(directory: &std::path::Path, job_id: &str, ac
     let command_path = directory.join(format!("{job_id}.control"));
     let temporary = directory.join(format!("{job_id}.{}.control.tmp", Uuid::new_v4()));
     tokio::fs::write(&temporary, action.as_bytes()).await.map_err(|error| error.to_string())?;
-    if let Err(error) = tokio::fs::rename(&temporary, &command_path).await {
+    if let Err(error) = rename_with_retry(&temporary, &command_path).await {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error.to_string());
     }
@@ -3190,8 +3397,8 @@ mod native_host_tests {
         manifest_host_path, merged_chrome_key_origins, native_browser_family,
         native_host_binary_name, native_host_content_hash, native_host_locked_message,
         native_host_manifest, native_host_manifest_chromium, native_host_manifest_matches,
-        remove_chrome_key_origin, validate_native_extension_id, ConnectedBrowser,
-        NativeBrowserFamily,
+        native_host_manifest_matches_expected, remove_chrome_key_origin,
+        validate_native_extension_id, ConnectedBrowser, NativeBrowserFamily,
     };
     use serde_json::json;
     use std::path::Path;
@@ -3364,6 +3571,63 @@ mod native_host_tests {
             &manifest_path,
             NativeBrowserFamily::Chromium,
             "abcdefghijklmnopabcdefghijklmnop"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_match_is_gated_on_the_expected_host() {
+        // The stale-host defect: after an update the old hash-named
+        // binary still exists, so a manifest pointing at it passes the
+        // "file exists" check — the gate must reject it unless it
+        // points at the binary the current build ships.
+        let dir = std::env::temp_dir().join("thunderload-native-host-gate-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_host = dir.join("thunderload-host-0000000000000001");
+        let new_host = dir.join("thunderload-host-0000000000000002");
+        std::fs::write(&old_host, b"old-host").unwrap();
+        std::fs::write(&new_host, b"new-host").unwrap();
+        let manifest_path = dir.join("com.thunderload.host.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&native_host_manifest(
+                NativeBrowserFamily::Chromium,
+                "abcdefghijklmnopabcdefghijklmnop",
+                &old_host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!native_host_manifest_matches_expected(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&new_host),
+        ));
+        // The un-gated check still accepts it (backwards-compatible
+        // behaviour for callers that cannot know the expected binary).
+        assert!(native_host_manifest_matches(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop"
+        ));
+        // Pointing at the expected binary passes the gate.
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&native_host_manifest(
+                NativeBrowserFamily::Chromium,
+                "abcdefghijklmnopabcdefghijklmnop",
+                &new_host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(native_host_manifest_matches_expected(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&new_host),
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }

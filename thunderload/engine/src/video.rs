@@ -150,16 +150,16 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
     let lower = parsed.path().to_ascii_lowercase();
 
     if lower.ends_with(".m3u8") {
-        let body = fetch_text(url, session).await?;
-        let variants = parse_hls_master(&body, &parsed)?;
+        let (body, final_url) = fetch_text_with_url(&client()?, url, session).await?;
+        let variants = parse_hls_master(&body, &final_url)?;
         if !variants.is_empty() {
-            return Ok(finish_hls_master(variants, &body, &parsed, session).await);
+            return Ok(finish_hls_master(variants, &body, &final_url, session).await);
         }
-        return Ok(vec![hls_single_variant(url, &body)]);
+        return Ok(vec![hls_single_variant(final_url.as_str(), &body)]);
     }
     if lower.ends_with(".mpd") {
-        let body = fetch_text(url, session).await?;
-        let mut reps = parse_dash_representations(&body, url);
+        let (body, final_url) = fetch_text_with_url(&client()?, url, session).await?;
+        let mut reps = parse_dash_representations(&body, final_url.as_str());
         annotate_dash_variants(&mut reps).await;
         if reps.is_empty() {
             return Ok(vec![VideoVariant {
@@ -210,23 +210,50 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
         .unwrap_or("")
         .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
 
+    let is_attachment = response.headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("attachment"));
+
     if content_type.contains("mpegurl") || content_type.contains("vnd.apple.mpegurl") {
-        let body = fetch_text(url, session).await?;
-        let variants = parse_hls_master(&body, &parsed)?;
+        let (body, final_url) = fetch_text_with_url(&client, url, session).await?;
+        let variants = parse_hls_master(&body, &final_url)?;
         if !variants.is_empty() {
-            return Ok(finish_hls_master(variants, &body, &parsed, session).await);
+            return Ok(finish_hls_master(variants, &body, &final_url, session).await);
         }
-        return Ok(vec![hls_single_variant(url, &body)]);
+        return Ok(vec![hls_single_variant(final_url.as_str(), &body)]);
     }
     if content_type.contains("dash+xml") {
-        let body = fetch_text(url, session).await?;
-        let mut variants = parse_dash_representations(&body, url);
+        let (body, final_url) = fetch_text_with_url(&client, url, session).await?;
+        let mut variants = parse_dash_representations(&body, final_url.as_str());
         annotate_dash_variants(&mut variants).await;
+        if variants.is_empty() {
+            return Ok(vec![VideoVariant {
+                kind: "dash".into(), quality: "Adaptive DASH".into(), width: None,
+                height: None, bandwidth: None, url: final_url.to_string(), downloadable: false,
+                note: Some("DASH manifest detected, but no supported static segment layout was found".into()),
+                representation_id: None, audio_representation_id: None, audio_only: None, requires_ffmpeg: None,
+                is_live: None, fps: None, subtitles: None,
+            }]);
+        }
         return Ok(variants);
     }
-    if content_type.starts_with("video/") || content_type.starts_with("audio/")
-        || content_type == "application/octet-stream" || content_type == "application/zip"
-        || content_type == "application/pdf" {
+    if is_attachment
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+        || matches!(
+            content_type.as_str(),
+            "application/octet-stream"
+                | "application/zip"
+                | "application/pdf"
+                | "application/x-msdownload"
+                | "application/vnd.microsoft.portable-executable"
+                | "application/force-download"
+                | "application/x-gzip"
+                | "application/gzip"
+                | "application/x-7z-compressed"
+                | "application/x-rar-compressed"
+        ) {
         return Ok(vec![direct_variant(url)]);
     }
 
@@ -312,15 +339,13 @@ async fn finish_hls_master(
     // audio-only row below is still offered separately.
     annotate_hls_audio(&mut variants).await;
     annotate_hls_variants(&mut variants, session).await;
-    if let Some(reason) = unsupported_hls_master_reason(body) {
+    let unsupported_reason = unsupported_hls_master_reason(body);
+    if let Some(reason) = &unsupported_reason {
         for variant in &mut variants {
             variant.downloadable = false;
             variant.note = Some(reason.clone());
         }
-    }
-    // The audio-only row sorts last (no height) and never disturbs
-    // the best-first order of the video rows.
-    if let Some(audio_row) = hls_audio_only_variant(body, base) {
+    } else if let Some(audio_row) = hls_audio_only_variant(body, base) {
         variants.push(audio_row);
     }
     variants
@@ -407,8 +432,9 @@ fn direct_variant(url: &str) -> VideoVariant {
 
 fn is_direct_media_path(path: &str) -> bool {
     [
-        ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mp3", ".m4a",
-        ".aac", ".wav", ".ogg", ".flac", ".zip", ".pdf", ".7z", ".rar"
+        ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".ts", ".flv", ".wmv", ".3gp",
+        ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac",
+        ".zip", ".pdf", ".7z", ".rar", ".tar", ".gz", ".iso", ".exe", ".msi"
     ].iter().any(|extension| path.ends_with(extension))
 }
 
@@ -437,7 +463,7 @@ fn parse_hls_master(body: &str, base: &Url) -> Result<Vec<VideoVariant>> {
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let resolution = attr(attrs, "RESOLUTION").and_then(|s| {
-                let (w, h) = s.split_once('x')?;
+                let (w, h) = s.split_once(['x', 'X'])?;
                 Some((w.parse().ok()?, h.parse().ok()?))
             });
             let bandwidth = attr(attrs, "AVERAGE-BANDWIDTH").or_else(|| attr(attrs, "BANDWIDTH"))
@@ -774,8 +800,27 @@ fn parse_iso_duration(value: &str) -> Option<f64> {
     };
     let mut seconds = 0.0;
     if !days_part.is_empty() {
-        let days: f64 = days_part.strip_suffix('D')?.parse().ok()?;
-        seconds += days * 86400.0;
+        let mut number = String::new();
+        let mut saw_date = false;
+        for character in days_part.chars() {
+            if character.is_ascii_digit() || character == '.' {
+                number.push(character);
+                continue;
+            }
+            let amount: f64 = number.parse().ok()?;
+            number.clear();
+            saw_date = true;
+            seconds += match character {
+                'Y' => amount * 365.0 * 86400.0,
+                'M' => amount * 30.0 * 86400.0,
+                'W' => amount * 7.0 * 86400.0,
+                'D' => amount * 86400.0,
+                _ => return None,
+            };
+        }
+        if !number.is_empty() || !saw_date {
+            return None;
+        }
     }
     if let Some(time) = time_part {
         let mut number = String::new();
@@ -2324,8 +2369,9 @@ fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
 /// signed-URL hop) must resolve its relative entries against the
 /// redirect target, not the requested URL. The session is applied as
 /// a manifest fetch (see `SessionHeaders::apply_manifest`). Same
-/// 10 MiB cap as `fetch_text_with`, which keeps its own body so the
-/// inspect paths it serves are untouched by this change.
+/// 10 MiB cap as the old `fetch_text_with` body; `fetch_text_with`
+/// now delegates here, so the inspect paths it serves go through
+/// this same manifest fetch.
 async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
     // Deliberately no SSRF validation here: this fetches manifests,
     // including the entry manifest — the user's own URL. DASH
@@ -2355,30 +2401,7 @@ async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&Sessio
 }
 
 async fn fetch_text_with(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<String> {
-    // Deliberately no SSRF validation here: this fetches manifests,
-    // including the entry manifest — the user's own URL. DASH
-    // manifests have no inspect step, so validating here would
-    // refuse legitimate LAN manifests outright. The SSRF check
-    // lives where playlist-derived URLs are fetched (fetch_hls_key
-    // after its cache lookups, fetch_hls_segment_inner).
-    let request = apply_session(session, client.get(url), url);
-    // A 401/403 here is an auth failure, not a fetch failure: the
-    // manifest fetch is the first request that meets the login wall,
-    // so relabel it before it reaches the panel (Slice 5).
-    let response = request.send().await.map_err(map_auth_error)?;
-    let mut response = response.error_for_status().map_err(map_auth_error)?;
-    const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
-            return Err(anyhow!(
-                "Response body exceeded maximum allowed size ({} bytes)",
-                MAX_MANIFEST_BYTES
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(fetch_text_with_url(client, url, session).await?.0)
 }
 
 /// Fetches the playlist (master first, then the chosen media playlist and

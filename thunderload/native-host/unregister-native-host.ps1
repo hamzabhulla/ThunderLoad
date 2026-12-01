@@ -25,8 +25,14 @@ foreach ($Key in $Keys) {
 }
 $InstallDir = Join-Path $env:LOCALAPPDATA "ThunderLoad\native-host"
 if (Test-Path -LiteralPath $InstallDir) {
-  try { Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop }
-  catch { $Failures += "$InstallDir : $($_.Exception.Message)" }
+  # Only remove generated manifests and versioned host copies; never delete
+  # Tauri's bundled thunderload-host.exe or PowerShell scripts in $InstallDir.
+  foreach ($Pattern in @("*-native-host.json", "thunderload-host-*.exe")) {
+    Get-ChildItem -LiteralPath $InstallDir -Filter $Pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+      try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
+      catch { $Failures += "$($_.FullName) : $($_.Exception.Message)" }
+    }
+  }
 }
 if ($Failures.Count -gt 0) {
   throw ("ThunderLoad browser native host removal FAILED:`n" + ($Failures -join "`n"))

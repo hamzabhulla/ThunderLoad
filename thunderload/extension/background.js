@@ -110,9 +110,30 @@ async function browserDownload(url, filename) {
     return { ok: false, error: error?.message || String(error) };
   }
 }
+// Slice 3 (PR-3): the Firefox intercept gate needs the permission
+// state synchronously, but permissions.contains() is async — so the
+// background keeps a cache. It is NEVER seeded true: a stale-true
+// cache would cancel downloads after the permission was revoked,
+// and a stale-false one under-intercepts. It starts false, is
+// filled at startup, is refreshed on every hasNativePermission()
+// call, and is kept fresh by the grant/revoke listeners below.
+let nativePermissionKnown = false;
 async function hasNativePermission() {
-  try { return await api.permissions.contains({ permissions: ["nativeMessaging"] }); }
-  catch (_) { return false; }
+  try {
+    const granted = await api.permissions.contains({ permissions: ["nativeMessaging"] });
+    nativePermissionKnown = !!granted;
+    return nativePermissionKnown;
+  } catch (_) {
+    nativePermissionKnown = typeof api.runtime?.connectNative === "function";
+    return nativePermissionKnown;
+  }
+}
+void hasNativePermission();
+if (typeof api.permissions?.onAdded?.addListener === "function") {
+  api.permissions.onAdded.addListener(() => { void hasNativePermission(); });
+}
+if (typeof api.permissions?.onRemoved?.addListener === "function") {
+  api.permissions.onRemoved.addListener(() => { void hasNativePermission(); });
 }
 // H7: Firefox MV3 <all_urls> host access is granted at install (FF
 // >=127) but the user can revoke it with one click in about:addons,
@@ -284,7 +305,7 @@ function withExtension(name, extension) {
   return trimmed + "." + extension;
 }
 
-async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant }) {
+async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false }) {
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
   // Fix 3: no silent browser fallback. A "Direct media" entry is
@@ -299,18 +320,30 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   if (!(await hasNativePermission())) {
     return { ok: false, error: NATIVE_NOT_CONNECTED_ERROR };
   }
-  const inspected = await requestNative("video.inspect", { url, referer: pageUrl || "" });
-  if (!inspected?.ok) {
-    return { ok: false, error: nativeErrorMessage(inspected?.error || "Could not inspect this media source.") };
+  // Slice 3 (PR-3): the inspect is skipped only when a variant is
+  // already chosen, or on an explicit "Download anyway"
+  // (forceDirect). It is NOT skipped for every "Direct media"
+  // entry: such an entry is often one googlevideo DASH segment,
+  // and downloading it uninspected would bring back the
+  // single-segment download.
+  let variants = [];
+  let selected = selectedVariant && selectedVariant.downloadable && selectedVariant.url ? selectedVariant : null;
+  if (!selected && forceDirect) {
+    const inferredKind = kind === "HLS playlist" ? "hls" : kind === "DASH manifest" ? "dash" : "direct";
+    selected = { url, kind: inferredKind, downloadable: true };
   }
-  const variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
-  const downloadable = variants.filter((item) => item?.downloadable && item?.url);
-  downloadable.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
-  const selected = selectedVariant && selectedVariant.downloadable && selectedVariant.url
-    ? selectedVariant
-    : downloadable[0];
   if (!selected) {
-    return { ok: false, error: variants[0]?.note || "No downloadable stream was exposed by this page." };
+    const inspected = await requestNative("video.inspect", { url, referer: pageUrl || "" });
+    if (!inspected?.ok) {
+      return { ok: false, error: nativeErrorMessage(inspected?.error || "Could not inspect this media source.") };
+    }
+    variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
+    const downloadable = variants.filter((item) => item?.downloadable && item?.url);
+    downloadable.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
+    selected = downloadable[0];
+    if (!selected) {
+      return { ok: false, error: variants[0]?.note || "No downloadable stream was exposed by this page." };
+    }
   }
   const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
   const result = await requestNative(action, {
@@ -533,7 +566,7 @@ const MEDIA_FILE_NAV_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|op
 if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
   try {
     api.webRequest.onBeforeRequest.addListener((details) => {
-      if (!interceptEnabled) return {};
+      if (!interceptEnabled || !nativePermissionKnown) return {};
       if (!/^https?:\/\//i.test(details.url || "")) return {};
       if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
       queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");

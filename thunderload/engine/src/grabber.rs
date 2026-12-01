@@ -156,6 +156,7 @@ fn read_attr_value(html: &str, mut pos: usize) -> Option<(String, usize)> {
             && bytes[end] != b'>'
             && bytes[end] != b'"'
             && bytes[end] != b'\''
+            && !(bytes[end] == b'/' && bytes.get(end + 1) == Some(&b'>'))
         {
             end += 1;
         }
@@ -211,17 +212,21 @@ fn blank_non_markup(lower: &str) -> String {
     // contain `<!--`, so the comment pass after them only sees real
     // comments.
     for (start_marker, end_marker) in [
-        ("<script", "</script>"),
-        ("<style", "</style>"),
+        ("<script", "</script"),
+        ("<style", "</style"),
         ("<!--", "-->"),
     ] {
         let mut from = 0;
         while let Some(start) = find_bytes(&bytes, start_marker.as_bytes(), from) {
             let end = match find_bytes(&bytes, end_marker.as_bytes(), start + start_marker.len()) {
-                Some(e) => e + end_marker.len(),
-                // Unterminated span (e.g. unclosed script): by HTML
-                // rules the rest of the document is script/comment
-                // content, so blank to the end.
+                Some(e) if end_marker == "-->" => e + end_marker.len(),
+                Some(e) => {
+                    let mut close = e + end_marker.len();
+                    while close < bytes.len() && bytes[close] != b'>' {
+                        close += 1;
+                    }
+                    if close < bytes.len() { close + 1 } else { bytes.len() }
+                }
                 None => bytes.len(),
             };
             for b in &mut bytes[start..end] {
