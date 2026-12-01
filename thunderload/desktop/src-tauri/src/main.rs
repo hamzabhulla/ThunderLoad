@@ -1561,6 +1561,23 @@ fn native_host_manifest_matches(
     family: NativeBrowserFamily,
     extension_id: &str,
 ) -> bool {
+    native_host_manifest_matches_expected(manifest_path, family, extension_id, None)
+}
+
+/// Same check, gated on the host binary the current build ships: when
+/// `expected_host` is given, the manifest must point at exactly that
+/// hash-named file, not merely at a file that exists — otherwise an
+/// update leaves the browser running the old host binary (the stale-host
+/// defect). `None` keeps the old "any existing file" behaviour for the
+/// callers that cannot know the expected binary; `check_native_host`
+/// always passes `Some` and fails closed when the bundled binary cannot
+/// be read, so an unverifiable manifest never counts as registered.
+fn native_host_manifest_matches_expected(
+    manifest_path: &Path,
+    family: NativeBrowserFamily,
+    extension_id: &str,
+    expected_host: Option<&Path>,
+) -> bool {
     let text = match std::fs::read_to_string(manifest_path) {
         Ok(text) => text,
         Err(_) => return false,
@@ -1588,9 +1605,19 @@ fn native_host_manifest_matches(
     if !authorised {
         return false;
     }
-    manifest["path"]
-        .as_str()
-        .map_or(false, |host| Path::new(host).is_file())
+    manifest["path"].as_str().map_or(false, |host| {
+        let host_path = Path::new(host);
+        if !host_path.is_file() {
+            return false;
+        }
+        if let Some(expected) = expected_host {
+            if cfg!(target_os = "windows") {
+                return host.eq_ignore_ascii_case(&expected.to_string_lossy());
+            }
+            return host_path == expected;
+        }
+        true
+    })
 }
 
 /// Content hash of the bundled native-host binary (FNV-1a, 64-bit).
@@ -1819,6 +1846,28 @@ async fn register_native_host(
     }
 }
 
+/// Path the manifest must point at for the bundled host binary: the
+/// content-addressed install path for the binary this build ships
+/// (same `native_host_content_hash` + `native_host_binary_name` as
+/// `install_native_host_binary`, so the check and the install agree on
+/// the file name). Returns `None` when the bundled binary cannot be
+/// located or read — callers fail closed on `None` (report not
+/// registered) instead of falling back to "any existing host file
+/// counts", which is exactly how a stale host survived updates.
+fn expected_native_host_path(app: &tauri::AppHandle, install_dir: &Path) -> Option<PathBuf> {
+    let source = app
+        .path()
+        .resource_dir()
+        .ok()?
+        .join("native-host")
+        .join("thunderload-host.exe");
+    let bytes = std::fs::read(&source).ok()?;
+    Some(install_dir.join(native_host_binary_name(
+        &native_host_content_hash(&bytes),
+        cfg!(target_os = "windows"),
+    )))
+}
+
 /// Whether the native host is currently registered for this browser and
 /// extension ID. The desktop checks this on startup so it can
 /// re-register silently when a saved ID exists but the registration
@@ -1828,7 +1877,11 @@ async fn register_native_host(
 /// NativeMessagingHosts directory must authorise this ID. A manifest
 /// naming a different ID never counts as registered.
 #[tauri::command]
-async fn check_native_host(browser: String, extension_id: String) -> Result<bool, String> {
+async fn check_native_host(
+    browser: String,
+    extension_id: String,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
     let browser = browser.trim().to_ascii_lowercase();
     let extension_id = extension_id.trim();
     #[cfg(target_os = "windows")]
@@ -1841,22 +1894,33 @@ async fn check_native_host(browser: String, extension_id: String) -> Result<bool
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| "LOCALAPPDATA is not available.".to_string())?;
+        let install_dir = local_app_data.join("ThunderLoad").join("native-host");
+        // Hash gate: the manifest must point at the host binary this
+        // build ships. The old hash-named file still exists after an
+        // update, so "points at a file" alone would keep the browser
+        // on the stale host. An unreadable bundled binary fails
+        // closed — report not registered, so startup re-registers
+        // (and surfaces the real install error) instead of trusting
+        // a manifest that cannot be verified.
+        let expected_host = match expected_native_host_path(&app, &install_dir) {
+            Some(path) => path,
+            None => return Ok(false),
+        };
         // P0-4: Chrome and Opera share one registry key and one manifest
         // behind it, so both check the shared file — checking a
         // per-browser file here is what made the startup loop
         // re-register (and flip the key) on every launch.
         let manifest_path = if is_chrome_key_browser(&browser) {
-            local_app_data
-                .join("ThunderLoad")
-                .join("native-host")
-                .join("chrome-native-host.json")
+            install_dir.join("chrome-native-host.json")
         } else {
-            local_app_data
-                .join("ThunderLoad")
-                .join("native-host")
-                .join(format!("{browser}-native-host.json"))
+            install_dir.join(format!("{browser}-native-host.json"))
         };
-        if !native_host_manifest_matches(&manifest_path, family, extension_id) {
+        if !native_host_manifest_matches_expected(
+            &manifest_path,
+            family,
+            extension_id,
+            Some(&expected_host),
+        ) {
             return Ok(false);
         }
         let output = hidden_command("reg")
@@ -1876,15 +1940,28 @@ async fn check_native_host(browser: String, extension_id: String) -> Result<bool
         let home = home_dir()?;
         let manifest_dir = native_manifest_dir(&browser, &home)
             .ok_or_else(|| "Choose Chrome, Edge, Brave, Opera, Vivaldi or Firefox.".to_string())?;
-        Ok(native_host_manifest_matches(
+        // Same hash gate as Windows (see above): the manifest must
+        // point at the host binary this build ships, and an unreadable
+        // bundled binary fails closed instead of trusting the manifest.
+        let install_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?
+            .join("native-host");
+        let expected_host = match expected_native_host_path(&app, &install_dir) {
+            Some(path) => path,
+            None => return Ok(false),
+        };
+        Ok(native_host_manifest_matches_expected(
             &manifest_dir.join("com.thunderload.host.json"),
             family,
             extension_id,
+            Some(&expected_host),
         ))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = (browser, extension_id);
+        let _ = (browser, extension_id, app);
         Err("Browser native-host setup is not supported on this platform.".into())
     }
 }
@@ -3190,8 +3267,8 @@ mod native_host_tests {
         manifest_host_path, merged_chrome_key_origins, native_browser_family,
         native_host_binary_name, native_host_content_hash, native_host_locked_message,
         native_host_manifest, native_host_manifest_chromium, native_host_manifest_matches,
-        remove_chrome_key_origin, validate_native_extension_id, ConnectedBrowser,
-        NativeBrowserFamily,
+        native_host_manifest_matches_expected, remove_chrome_key_origin,
+        validate_native_extension_id, ConnectedBrowser, NativeBrowserFamily,
     };
     use serde_json::json;
     use std::path::Path;
@@ -3364,6 +3441,63 @@ mod native_host_tests {
             &manifest_path,
             NativeBrowserFamily::Chromium,
             "abcdefghijklmnopabcdefghijklmnop"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_match_is_gated_on_the_expected_host() {
+        // The stale-host defect: after an update the old hash-named
+        // binary still exists, so a manifest pointing at it passes the
+        // "file exists" check — the gate must reject it unless it
+        // points at the binary the current build ships.
+        let dir = std::env::temp_dir().join("thunderload-native-host-gate-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_host = dir.join("thunderload-host-0000000000000001");
+        let new_host = dir.join("thunderload-host-0000000000000002");
+        std::fs::write(&old_host, b"old-host").unwrap();
+        std::fs::write(&new_host, b"new-host").unwrap();
+        let manifest_path = dir.join("com.thunderload.host.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&native_host_manifest(
+                NativeBrowserFamily::Chromium,
+                "abcdefghijklmnopabcdefghijklmnop",
+                &old_host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!native_host_manifest_matches_expected(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&new_host),
+        ));
+        // The un-gated check still accepts it (backwards-compatible
+        // behaviour for callers that cannot know the expected binary).
+        assert!(native_host_manifest_matches(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop"
+        ));
+        // Pointing at the expected binary passes the gate.
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&native_host_manifest(
+                NativeBrowserFamily::Chromium,
+                "abcdefghijklmnopabcdefghijklmnop",
+                &new_host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(native_host_manifest_matches_expected(
+            &manifest_path,
+            NativeBrowserFamily::Chromium,
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&new_host),
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
