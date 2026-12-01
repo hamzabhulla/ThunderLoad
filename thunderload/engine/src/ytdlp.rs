@@ -365,6 +365,36 @@ fn hidden_tokio_command<S: AsRef<std::ffi::OsStr>>(program: S) -> TokioCommand {
     command
 }
 
+async fn rename_tool_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // Windows rename fails when the destination exists, so
+                // the old binary is removed only after a rename has
+                // actually failed for that reason — never up front.
+                // A rename that keeps failing for any other reason
+                // (locked file, missing source) leaves the old tool
+                // in place instead of deleting it. Unix rename(2)
+                // replaces atomically and never needs the delete.
+                // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183)
+                // are checked by raw code as well as kind, so the
+                // gate does not depend on the kind mapping.
+                #[cfg(target_os = "windows")]
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    || matches!(err.raw_os_error(), Some(80) | Some(183))
+                {
+                    let _ = tokio::fs::remove_file(to).await;
+                }
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
 /// Run `<tool> --version` and return its output. Callers must have
 /// verified the tool first (`verify_tool_on_disk`): a binary swapped
 /// in after install must not run, even for --version. Times out: a
@@ -795,7 +825,7 @@ pub async fn download_tool(
         }
         match tool {
             YtDlpTool::YtDlp => {
-                tokio::fs::rename(&temp, &target)
+                rename_tool_with_retry(&temp, &target)
                     .await
                     .with_context(|| format!("Cannot install {}", temp.display()))?;
                 // Unix binaries need the executable bit: a freshly
@@ -920,7 +950,7 @@ async fn install_deno_zip_from_scratch(zip: &Path, scratch: &Path, target: &Path
             YtDlpTool::Deno.file_name()
         ));
     }
-    tokio::fs::rename(&extracted, target)
+    rename_tool_with_retry(&extracted, target)
         .await
         .with_context(|| format!("Could not install {}", target.display()))?;
     Ok(())
@@ -951,24 +981,36 @@ fn unpack_error_detail(stderr: &[u8]) -> String {
 async fn extract_deno_zip(zip: &Path, dir: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let output = hidden_tokio_command("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                    powershell_quote(&zip.display().to_string()),
-                    powershell_quote(&dir.display().to_string())
-                ),
-            ])
-            .output()
-            .await
-            .context("Could not unpack the Deno download")?;
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            hidden_tokio_command(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &format!(
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        powershell_quote(&zip.display().to_string()),
+                        powershell_quote(&dir.display().to_string())
+                    ),
+                ])
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow!("Unpacking the Deno download timed out after 120 seconds"))?
+        .context("Could not unpack the Deno download")?;
         if !output.status.success() {
+            let err_bytes = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
             return Err(anyhow!(
                 "Could not unpack the Deno download{}",
-                unpack_error_detail(&output.stderr)
+                unpack_error_detail(err_bytes)
             ));
         }
         Ok(())
@@ -1021,6 +1063,7 @@ pub async fn ensure_tool(
 /// ON-DISK version from `yt-dlp --version`, never the stale const.
 /// Returns a short human-readable result.
 pub async fn check_ytdlp_update() -> Result<String> {
+    let _guard = tool_download_lock(YtDlpTool::YtDlp).lock().await;
     // Verify before executing: a swapped binary must not run -U.
     verify_tool_on_disk(YtDlpTool::YtDlp).await?;
     // -U downloads a new binary, so this gets a generous timeout

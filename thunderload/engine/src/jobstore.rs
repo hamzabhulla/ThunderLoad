@@ -252,7 +252,20 @@ impl JobStore {
             progress_throttle,
             last_progress_save: HashMap::new(),
         };
-        match fs::read_to_string(path) {
+        let read_res = {
+            let mut attempt_res = fs::read_to_string(path);
+            for attempt in 0..5u64 {
+                match &attempt_res {
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                        attempt_res = fs::read_to_string(path);
+                    }
+                    _ => break,
+                }
+            }
+            attempt_res
+        };
+        match read_res {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (store, None),
             Err(error) => (
                 store,
