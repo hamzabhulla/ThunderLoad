@@ -16,6 +16,12 @@ let hostPermissionGranted = true;
 // answer its ping. The note stays up in both cases, with a button
 // to retry from here.
 let nativePermissionGranted = true;
+// Slice 3 (PR-3): the permission can be granted while the background
+// worker is stale — the worker reloads once to pick it up, which
+// kills the in-flight ping. Granted-but-no-ping is the reconnecting
+// state, not a missing permission: the note says reconnecting (with
+// a retry) instead of asking for the permission again.
+let nativeReconnecting = false;
 let scanRun = 0;
 // Slice 7c (Gemini claim 8): the background caps the list at
 // MAX_SOURCES_PER_TAB and reports it as `truncated` — the popup must
@@ -89,6 +95,19 @@ async function requestNative(action, payload, askPermission = false) {
     }
   }
   return api.runtime.sendMessage({ type: "NATIVE_REQUEST", action, payload });
+}
+// Slice 3 (PR-3): a grant on a stale worker reloads the background
+// once, which kills the in-flight ping — the message may never
+// settle. Race the ping so the popup shows the reconnecting state
+// instead of hanging on "Scanning this tab…" or a disabled button.
+// A null result means the ping did not answer in time; callers
+// treat it like a failed ping.
+const PING_TIMEOUT_MS = 5000;
+function pingNative() {
+  return Promise.race([
+    api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} }),
+    new Promise((resolve) => setTimeout(() => resolve(null), PING_TIMEOUT_MS))
+  ]);
 }
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -195,6 +214,22 @@ function appendInterceptNote() {
 // the user can retry from here without reopening the popup.
 function appendNativePermissionNote() {
   if (nativePermissionGranted) return;
+  // Slice 3 (PR-3): the permission is granted but the desktop app
+  // is not answering yet — the worker is reloading to pick the
+  // grant up. Say reconnecting and offer a retry (which re-pings),
+  // not another permission prompt.
+  if (nativeReconnecting) {
+    const note = el("div", "intercept-note", "Permission granted — reconnecting to the desktop app. Tap Retry if it doesn't connect in a few seconds.");
+    const button = el("button", "primary primary-btn", "Retry connection");
+    button.style.marginTop = "8px";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      await scanActiveTab();
+    });
+    note.append(button);
+    sourceList.append(note);
+    return;
+  }
   const note = el("div", "intercept-note", "ThunderLoad desktop app is not connected yet. Allow Native messaging so your browser can hand downloads to the desktop engine.");
   const button = el("button", "primary primary-btn", "Connect desktop app");
   button.style.marginTop = "8px";
@@ -207,14 +242,20 @@ function appendNativePermissionNote() {
         button.disabled = false;
         return;
       }
-      const ping = await api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} });
+      const ping = await pingNative();
       if (ping?.ok) {
         nativePermissionGranted = true;
+        nativeReconnecting = false;
         showToast("Connected to ThunderLoad desktop app.");
         await scanActiveTab();
       } else {
-        showToast(nativeErrorMessage(ping?.error || "Could not reach ThunderLoad native host. Complete Browser setup in the desktop app."));
-        button.disabled = false;
+        // Granted, but the ping died — the worker is reloading to
+        // pick the permission up. Reconnecting state, not another
+        // prompt: the note below offers the retry.
+        nativeReconnecting = true;
+        nativePermissionGranted = false;
+        showToast("Permission granted — reconnecting to the desktop app…");
+        render();
       }
     } catch (error) {
       showToast(nativeErrorMessage(error));
@@ -592,6 +633,9 @@ async function scanActiveTab() {
     // reachable, so a failed ping keeps the note up and the user
     // can retry from it. (The host answers ping itself, so this
     // is a fast round-trip, not an engine inspect.)
+    // Slice 3 (PR-3): granted-but-no-ping is the reconnecting
+    // state — the worker may have reloaded to pick the grant up.
+    // The scan below still runs; only the note changes.
     if (typeof api.permissions?.contains === "function") {
       try {
         nativePermissionGranted = await api.permissions.contains({ permissions: ["nativeMessaging"] });
@@ -599,11 +643,15 @@ async function scanActiveTab() {
     }
     if (nativePermissionGranted) {
       try {
-        const ping = await api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} });
-        if (!ping?.ok) nativePermissionGranted = false;
+        const ping = await pingNative();
+        if (ping?.ok) nativeReconnecting = false;
+        else { nativePermissionGranted = false; nativeReconnecting = true; }
       } catch (_) {
         nativePermissionGranted = false;
+        nativeReconnecting = true;
       }
+    } else {
+      nativeReconnecting = false;
     }
     if (run !== scanRun) return;
     const result = await api.runtime.sendMessage({ type: "GET_ACTIVE_SOURCES" });

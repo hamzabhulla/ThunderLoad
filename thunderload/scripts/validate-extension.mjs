@@ -20,7 +20,7 @@ for (const [name,manifest] of [["Chromium",chromium],["Firefox",firefox]]) {
   if (!manifest.permissions?.includes("activeTab") || !manifest.permissions?.includes("downloads")) throw new Error(name+" manifest lacks activeTab or downloads");
   if (!manifest.permissions?.includes("webRequest")) throw new Error(name+" manifest lacks webRequest for media-traffic observation");
   if (!manifest.permissions?.includes("storage")) throw new Error(name+" manifest lacks storage for the intercept toggle and persisted detections");
-  if (!manifest.optional_permissions?.includes("nativeMessaging")) throw new Error(name+" must make nativeMessaging optional");
+  if (!manifest.permissions?.includes("nativeMessaging")) throw new Error(name+" must declare nativeMessaging in permissions");
   if (!manifest.host_permissions?.includes("<all_urls>")) throw new Error(name+" must request <all_urls> host access for automatic detection");
   const script = manifest.content_scripts?.[0];
   if (!script || !script.matches?.includes("<all_urls>") || !script.js?.includes("content.js") || script.run_at !== "document_idle" || script.all_frames !== true) throw new Error(name+" must auto-inject content.js on every page (all frames, document_idle)");
