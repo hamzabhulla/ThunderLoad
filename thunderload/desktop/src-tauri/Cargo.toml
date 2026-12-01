@@ -14,9 +14,9 @@ tauri-build = { version = "=2.7.6", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "=2.12.7", features = [] }
-tauri-plugin-clipboard-manager = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2"
+tauri-plugin-clipboard-manager = "=2.5.0"
+tauri-plugin-dialog = "=2.8.4"
+tauri-plugin-single-instance = "=2.5.5"
 thunderload-engine = { path = "../../engine" }
 tokio = { version = "1", features = ["sync", "fs", "process", "time"] }
 uuid = { version = "1", features = ["v4"] }
