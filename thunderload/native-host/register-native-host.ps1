@@ -29,10 +29,31 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # A host process still executing from a pruned file holds a Windows file
 # lock; locked files are left alone and pruned on a later run once the
 # browser has closed.
-$SourceHash = (Get-FileHash -LiteralPath $HostSource -Algorithm SHA256).Hash
-$HostExe = Join-Path $InstallDir ("thunderload-host-" + $SourceHash.Substring(0, 16).ToLowerInvariant() + ".exe")
-$InstalledHash = if (Test-Path -LiteralPath $HostExe) { (Get-FileHash -LiteralPath $HostExe -Algorithm SHA256).Hash } else { $null }
-if ($InstalledHash -ne $SourceHash) {
+# FNV-1a, 64-bit — the SAME hash the desktop app uses to name the
+# installed host copy (`native_host_content_hash` in the desktop
+# crate). The two must agree: the desktop's update gate checks the
+# manifest against the FNV-1a-named file, so a script that installed
+# under a different hash (SHA-256 before this change) left a manifest
+# the gate would reject. FNV-1a is only a filename discriminator here;
+# the byte-for-byte comparison below is the real identity check, the
+# same as the desktop's install.
+function Get-Fnv1aHash([byte[]]$Bytes) {
+  $Hash = [uint64]::Parse("cbf29ce484222325", [System.Globalization.NumberStyles]::HexNumber)
+  $Prime = [uint64]1099511628211
+  foreach ($Byte in $Bytes) {
+    $Hash = [uint64](([uint64]$Hash -bxor [uint64]$Byte) * $Prime)
+  }
+  return $Hash.ToString("x16")
+}
+$SourceBytes = [System.IO.File]::ReadAllBytes($HostSource)
+$SourceHash = Get-Fnv1aHash $SourceBytes
+$HostExe = Join-Path $InstallDir ("thunderload-host-" + $SourceHash + ".exe")
+$AlreadyInstalled = $false
+if (Test-Path -LiteralPath $HostExe) {
+  $InstalledBytes = [System.IO.File]::ReadAllBytes($HostExe)
+  $AlreadyInstalled = [System.Convert]::ToBase64String($InstalledBytes) -eq [System.Convert]::ToBase64String($SourceBytes)
+}
+if (-not $AlreadyInstalled) {
   Copy-Item -LiteralPath $HostSource -Destination $HostExe -Force
 }
 function Write-Manifest($Manifest, [string]$Path) {
@@ -41,6 +62,7 @@ function Write-Manifest($Manifest, [string]$Path) {
 }
 function Register-ChromiumHost([string]$Browser, [string]$ExtensionId, [string]$RegistryPath) {
   if ([string]::IsNullOrWhiteSpace($ExtensionId)) { return }
+  $ExtensionId = $ExtensionId.Trim().ToLowerInvariant()
   if ($ExtensionId -cnotmatch '^[a-p]{32}$') { throw "$Browser ID must be the exact 32-character store/unpacked extension ID." }
   $ManifestPath = Join-Path $InstallDir "$Browser-native-host.json"
   Write-Manifest @{ name="com.thunderload.host"; description="ThunderLoad local download engine"; path=$HostExe; type="stdio"; allowed_origins=@("chrome-extension://$ExtensionId/") } $ManifestPath
@@ -83,6 +105,7 @@ function Register-ChromeKeyHost([string]$ChromeId, [string]$OperaId) {
   $Origins = @()
   foreach ($Id in @($ChromeId, $OperaId)) {
     if ([string]::IsNullOrWhiteSpace($Id)) { continue }
+    $Id = $Id.Trim().ToLowerInvariant()
     if ($Id -cnotmatch '^[a-p]{32}$') { throw "Chrome/Opera ID must be the exact 32-character store/unpacked extension ID." }
     $Origins += "chrome-extension://$Id/"
   }
