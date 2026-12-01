@@ -361,6 +361,7 @@ fn hidden_tokio_command<S: AsRef<std::ffi::OsStr>>(program: S) -> TokioCommand {
     #[cfg(not(any(target_os = "windows", unix)))]
     let std_command = std::process::Command::new(program);
     let mut command = TokioCommand::from(std_command);
+    command.stdin(std::process::Stdio::null());
     command.kill_on_drop(true);
     command
 }
