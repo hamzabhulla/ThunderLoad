@@ -30,8 +30,28 @@ async fn read_message<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result
 }
 
 async fn write_message<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
-    let body = serde_json::to_vec(value)?;
-    if body.len() > MAX_OUTGOING_MESSAGE { return Err(anyhow!("Outgoing native message is too large")); }
+    let mut body = serde_json::to_vec(value)?;
+    if body.len() > MAX_OUTGOING_MESSAGE {
+        // First try deduplicating cloned `subtitles` arrays across variants[1..], keeping subtitles on variants[0].
+        let mut compacted = value.clone();
+        if let Some(variants) = compacted.get_mut("data").and_then(|d| d.get_mut("variants")).and_then(Value::as_array_mut) {
+            for variant in variants.iter_mut().skip(1) {
+                if let Some(obj) = variant.as_object_mut() {
+                    obj.remove("subtitles");
+                }
+            }
+            body = serde_json::to_vec(&compacted)?;
+        }
+    }
+    if body.len() > MAX_OUTGOING_MESSAGE {
+        let fallback = if let Some(id) = value.get("id").and_then(Value::as_str) {
+            json!({ "id": id, "ok": false, "error": "Response exceeded the 1 MiB native messaging limit." })
+        } else {
+            // Drop oversized push event without killing stdout pipe
+            return Ok(());
+        };
+        body = serde_json::to_vec(&fallback)?;
+    }
     writer.write_all(&(body.len() as u32).to_le_bytes()).await?;
     writer.write_all(&body).await?;
     writer.flush().await?;
@@ -329,7 +349,10 @@ fn start_native_job_control_watcher() {
                     let _ = tokio::fs::remove_file(entry.path()).await;
                     continue;
                 };
-                let action = tokio::fs::read_to_string(entry.path()).await.unwrap_or_default();
+                let Ok(action) = tokio::fs::read_to_string(entry.path()).await else {
+                    // Transient Windows sharing violation while desktop renames — retry next tick.
+                    continue;
+                };
                 let _ = tokio::fs::remove_file(entry.path()).await;
                 let control = match action.trim() {
                     "pause" => Some(DownloadControl::Paused),
@@ -723,7 +746,7 @@ async fn main() -> Result<()> {
                     media_url: if master_url != url { Some(url.clone()) } else { None },
                     audio_group: audio_representation_id.clone(),
                 };
-                let session = message_session(&message, &master_url, referer);
+                let session = message_session(&message, &url, referer.clone()).or_else(|| message_session(&message, &master_url, referer));
                 let filename = output_name(message.get("filename"), "video");
                 // Slice 6: a live recording. The engine polls the live
                 // playlist and appends segments as they arrive; the
