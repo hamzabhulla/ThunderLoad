@@ -6,7 +6,10 @@
 //! The extension captures these for the download URL only and hands
 //! them to the native host, which validates them and passes them to the
 //! engine. The engine applies them to every request of the job —
-//! including resume and retry requests — and never to another origin.
+//! including resume and retry requests — and the cookies never to
+//! another origin. The Referer has one narrow exception: a manifest
+//! fetch from a referer-only session may send it cross-origin (see
+//! `SessionHeaders::apply_manifest`).
 //!
 //! Threat model:
 //! - The handoff is a bearer credential: anyone holding the Cookie
@@ -188,6 +191,24 @@ impl SessionHeaders {
     /// that never served the page. Never panics on a malformed header
     /// value — that header is skipped.
     pub fn apply(&self, request: RequestBuilder, url: &str) -> RequestBuilder {
+        self.apply_inner(request, url, false)
+    }
+
+    /// Apply this session to a manifest fetch (an HLS/DASH playlist):
+    /// exactly like `apply`, except a referer-only session — no
+    /// cookies, as built by `with_referer` for desktop jobs — also
+    /// sends its Referer cross-origin. Some manifest hosts refuse to
+    /// serve the playlist without the page Referer, and a manifest
+    /// fetch carries no credentials, so the only thing the other host
+    /// learns is the page URL. A session WITH cookies (a browser
+    /// session) never sends a cross-origin Referer, manifest or not.
+    /// Segment, key and direct downloads always go through `apply`,
+    /// never here.
+    pub fn apply_manifest(&self, request: RequestBuilder, url: &str) -> RequestBuilder {
+        self.apply_inner(request, url, true)
+    }
+
+    fn apply_inner(&self, request: RequestBuilder, url: &str, manifest: bool) -> RequestBuilder {
         let mut request = request;
         if self.cookies_apply_to(url) {
             if let Some(cookies) = &self.cookies {
@@ -198,7 +219,15 @@ impl SessionHeaders {
         }
         if let Some(referer) = &self.referer {
             let referer_origin = Self::origin_of(referer);
-            if referer_origin.is_some() && referer_origin == Self::origin_of(url) {
+            let same_origin =
+                referer_origin.is_some() && referer_origin == Self::origin_of(url);
+            // Cross-origin only for a manifest fetch from a session
+            // with no cookies (a desktop referer-only handoff). A
+            // browser session's cookies stay same-origin-only, and a
+            // non-manifest fetch never sends it cross-origin.
+            let cross_origin_manifest =
+                manifest && self.cookies.is_none() && referer_origin.is_some() && !same_origin;
+            if same_origin || cross_origin_manifest {
                 if let Ok(value) = HeaderValue::from_str(referer) {
                     request = request.header(header::REFERER, value);
                 }
@@ -223,6 +252,19 @@ pub fn apply_session(
 ) -> RequestBuilder {
     match session {
         Some(session) => session.apply(request, url),
+        None => request,
+    }
+}
+
+/// Apply an optional session to a manifest fetch; `None` is a no-op.
+/// See `SessionHeaders::apply_manifest` for the Referer rule.
+pub fn apply_session_manifest(
+    session: Option<&SessionHeaders>,
+    request: RequestBuilder,
+    url: &str,
+) -> RequestBuilder {
+    match session {
+        Some(session) => session.apply_manifest(request, url),
         None => request,
     }
 }
@@ -736,6 +778,51 @@ mod tests {
             ..Default::default()
         };
         assert!(!no_cookies.cookies_apply_to("https://example.com/x"));
+    }
+
+    /// The Referer rule: same-origin always, cross-origin only for a
+    /// manifest fetch from a referer-only session. A browser session
+    /// (cookies present) never sends it cross-origin, and a plain
+    /// request never does either.
+    #[test]
+    fn referer_cross_origin_only_for_referer_only_manifest_fetches() {
+        let client = reqwest::Client::new();
+        let referer = |request: RequestBuilder| {
+            request
+                .build()
+                .unwrap()
+                .headers()
+                .get(header::REFERER)
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let page = "https://example.com/page";
+        let same = "https://example.com/video.m3u8";
+        let cross = "https://cdn.example.net/video.m3u8";
+
+        // Browser session: same-origin yes, cross-origin never.
+        let browser = session();
+        assert_eq!(
+            referer(browser.apply(client.get(same), same)),
+            Some(page.to_string())
+        );
+        assert_eq!(referer(browser.apply(client.get(cross), cross)), None);
+        assert_eq!(
+            referer(browser.apply_manifest(client.get(cross), cross)),
+            None
+        );
+
+        // Referer-only (desktop) session: same-origin yes, cross-origin
+        // only for a manifest fetch.
+        let desktop = SessionHeaders::with_referer(Some(page)).unwrap();
+        assert_eq!(
+            referer(desktop.apply(client.get(same), same)),
+            Some(page.to_string())
+        );
+        assert_eq!(referer(desktop.apply(client.get(cross), cross)), None);
+        assert_eq!(
+            referer(desktop.apply_manifest(client.get(cross), cross)),
+            Some(page.to_string())
+        );
     }
 
     /// One-shot local server answering a fixed status, so the tests
