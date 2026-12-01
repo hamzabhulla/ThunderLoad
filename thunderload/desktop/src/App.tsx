@@ -369,7 +369,7 @@ export default function App() {
   // On-demand yt-dlp/Deno tools — nothing is bundled. The title from a
   // yt-dlp inspect becomes the download filename.
   const [videoTitle, setVideoTitle] = useState("");
-  const [ytdlpTools, setYtdlpTools] = useState<{ ytdlp: { present: boolean; version?: string }; deno: { present: boolean; version?: string }; toolsDir: string } | null>(null);
+  const [ytdlpTools, setYtdlpTools] = useState<{ ytdlp: { present: boolean; verified?: boolean; version?: string }; deno: { present: boolean; verified?: boolean; version?: string }; toolsDir: string } | null>(null);
   const [ytdlpToolProgress, setYtdlpToolProgress] = useState<{ tool: string; percent?: number; speedBps?: number; etaSecs?: number } | null>(null);
   const [ytdlpDownloading, setYtdlpDownloading] = useState<string | null>(null);
   const [ytdlpUpdateStatus, setYtdlpUpdateStatus] = useState("");
@@ -724,15 +724,20 @@ export default function App() {
     const chromeKeyRank = (browser: string) => (browser === "chrome" ? 0 : browser === "opera" ? 1 : 2);
     const ordered = [...entries].sort((a, b) => chromeKeyRank(a[0]) - chromeKeyRank(b[0]));
     void (async () => {
-      let failed = false;
+      const failures: string[] = [];
       for (const [browser, extensionId] of ordered) {
         try {
           const registered = await invoke<boolean>("check_native_host", { browser, extensionId });
           if (registered) continue;
           await invoke<string>("register_native_host", { browser, extensionId });
-        } catch { failed = true; }
+        } catch (err) {
+          failures.push(`${browser}: ${String(err)}`);
+        }
       }
-      if (failed) setNativeBanner("register-failed");
+      if (failures.length) {
+        setNativeBanner("register-failed");
+        setNotice("Browser setup failed — " + failures.join("; "));
+      }
     })();
   }, []);
 
@@ -747,7 +752,7 @@ export default function App() {
           id: string; name?: string; url?: string; kind?: string; status?: string;
           percent?: number; downloaded?: number; total?: number | null; detail?: string;
           error?: string; createdAt?: number; targetPath?: string;
-          representationId?: string; audioRepresentationId?: string;
+          representationId?: string; formatSelector?: string; audioRepresentationId?: string;
           segmentsDone?: number; segmentsTotal?: number;
           live?: boolean;
         }>>("get_native_downloads");
@@ -767,7 +772,7 @@ export default function App() {
           error: job.error,
           createdAt: job.createdAt || Date.now(),
           targetPath: job.targetPath,
-          representationId: job.representationId,
+          representationId: job.representationId || job.formatSelector,
           audioRepresentationId: job.audioRepresentationId,
           source: "native",
           segmentsDone: job.segmentsDone,
@@ -971,7 +976,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             jobId: item.id, url: item.url, formatSelector, filename: item.name,
             targetPath: item.targetPath || null, scheduledAt: null
           });
-          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, targetPath } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath } : entry));
         } else if (item.kind === "hls") {
           // A live row records the stream as it arrives — the live
           // command keeps the partial .ts file on pause, because the
@@ -988,7 +993,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           const targetPath = item.live
             ? await invoke<string>("start_hls_live_download", { jobId: item.id, url: item.url, representationId: item.representationId || null, audioRepresentationId: item.audioRepresentationId || null, filename: item.name, targetPath: item.targetPath || null, scheduledAt: null })
             : await invoke<string>("start_hls_download", { jobId: item.id, url: item.url, representationId: item.representationId || null, audioRepresentationId: item.audioRepresentationId || null, filename: item.name, targetPath: item.targetPath || null, connections, scheduledAt: null });
-          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, targetPath, ...(item.live ? {} : { connections }) } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, ...(item.live ? {} : { connections }) } : entry));
         } else if (item.kind === "dash") {
           // Pass the paused/failed job's target back so the backend
           // reuses its on-disk checkpoint instead of reserving a fresh
@@ -1001,14 +1006,14 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           });
           // Remember the connections this job started with, so the
           // inspector shows the job's own value, not the live setting.
-          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, targetPath, connections } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections } : entry));
         } else {
           const targetPath = await invoke<string>("start_download", {
             jobId: item.id, url: item.url, filename: item.name, targetPath: item.targetPath || null, connections, scheduledAt: null
           });
           // Remember the connections this job started with, so the
           // inspector shows the job's own value, not the live setting.
-          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, targetPath, connections } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections } : entry));
         }
       } catch (error) {
         // P1-19: the backend aborted a start whose Cancel landed
@@ -1491,11 +1496,14 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   // variants (kind "ytdlp", representationId = format id). A missing
   // tool is data, not an error — the notice names the tool and points
   // at Settings, where the direct download button lives.
+  const inspectSeqRef = useRef(0);
   async function inspectYtDlp(pageUrl: string) {
+    const seq = ++inspectSeqRef.current;
     setInspecting(true); setVariants([]); setVideoTitle(""); setInspectedUrl("");
     setVideoNotice("Getting formats…");
     try {
       const result = await invoke<{ title?: string; variants: Variant[]; toolsMissing?: string }>("inspect_ytdlp_url", { url: pageUrl });
+      if (seq !== inspectSeqRef.current) return;
       if (result.toolsMissing) {
         setVideoNotice(result.toolsMissing + " is not installed yet — download it from Settings, then inspect again.");
         return;
@@ -1504,12 +1512,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setVideoTitle(result.title || "");
       setInspectedUrl(pageUrl);
       setVideoNotice(result.variants.length ? result.variants.length + " format option(s) found." : "No downloadable formats found.");
-    } catch (error) { setVideoNotice(String(error)); }
-    finally { setInspecting(false); }
+    } catch (error) { if (seq === inspectSeqRef.current) setVideoNotice(String(error)); }
+    finally { if (seq === inspectSeqRef.current) setInspecting(false); }
   }
   async function loadYtDlpTools() {
     try {
-      const status = await invoke<{ ytdlp: { present: boolean; version?: string }; deno: { present: boolean; version?: string }; toolsDir: string }>("get_ytdlp_tools_status");
+      const status = await invoke<{ ytdlp: { present: boolean; verified?: boolean; version?: string }; deno: { present: boolean; verified?: boolean; version?: string }; toolsDir: string }>("get_ytdlp_tools_status");
       setYtdlpTools(status);
     } catch { /* Settings shows the loading state again on next visit. */ }
   }
@@ -1552,14 +1560,16 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     const clean = (overrideUrl ?? videoUrl).trim();
     if (!/^https?:\/\//i.test(clean)) { setVideoNotice("Paste a valid HTTP or HTTPS media URL."); return; }
     if (isYtDlpPageUrl(clean)) { await inspectYtDlp(clean); return; }
+    const seq = ++inspectSeqRef.current;
     setInspecting(true); setVariants([]); setInspectedUrl(""); setVideoNotice("Inspecting media URL…");
     try {
       const result = await invoke<Variant[]>("inspect_video_url", { url: clean, referer: clean });
+      if (seq !== inspectSeqRef.current) return;
       setVariants(result);
       setInspectedUrl(clean);
       setVideoNotice(result.length ? result.length + " stream option(s) found." : "No downloadable streams found.");
-    } catch (error) { setVideoNotice(String(error)); }
-    finally { setInspecting(false); }
+    } catch (error) { if (seq === inspectSeqRef.current) setVideoNotice(String(error)); }
+    finally { if (seq === inspectSeqRef.current) setInspecting(false); }
   }
   function hostOf(value: string) {
     try { return new URL(value).hostname; } catch { return value; }
@@ -2213,12 +2223,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           <div className="settings-section">
             <div><h2>YouTube &amp; social downloads</h2><p>YouTube and social video pages are downloaded with yt-dlp (Deno runs its JavaScript for full quality). Neither tool is bundled with the installer — download each once, here, and ThunderLoad verifies it before use.</p></div>
             <div className="setting-row">
-              <div><strong>yt-dlp {ytdlpTools ? (ytdlpTools.ytdlp.present ? "· Installed" + (ytdlpTools.ytdlp.version ? " · " + ytdlpTools.ytdlp.version : "") : "· Not installed") : "· Checking…"}</strong><small>Extracts video formats from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch and Vimeo.</small></div>
+              <div><strong>yt-dlp {ytdlpTools ? (ytdlpTools.ytdlp.present ? (ytdlpTools.ytdlp.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.ytdlp.version ? " · " + ytdlpTools.ytdlp.version : "")) : "· Not installed") : "· Checking…"}</strong><small>Extracts video formats from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch and Vimeo.</small></div>
               <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null}>Download yt-dlp</button>
             </div>
             {ytdlpToolProgress?.tool === "yt-dlp" && <div className="notice native-host-notice">yt-dlp download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             <div className="setting-row">
-              <div><strong>Deno {ytdlpTools ? (ytdlpTools.deno.present ? "· Installed" + (ytdlpTools.deno.version ? " · " + ytdlpTools.deno.version : "") : "· Not installed") : "· Checking…"}</strong><small>JavaScript runtime yt-dlp needs for YouTube's full quality. Without it, YouTube falls back to fewer formats.</small></div>
+              <div><strong>Deno {ytdlpTools ? (ytdlpTools.deno.present ? (ytdlpTools.deno.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.deno.version ? " · " + ytdlpTools.deno.version : "")) : "· Not installed") : "· Checking…"}</strong><small>JavaScript runtime yt-dlp needs for YouTube's full quality. Without it, YouTube falls back to fewer formats.</small></div>
               <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null}>Download Deno</button>
             </div>
             {ytdlpToolProgress?.tool === "Deno" && <div className="notice native-host-notice">Deno download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
