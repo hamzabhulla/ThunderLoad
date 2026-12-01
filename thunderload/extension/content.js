@@ -10,6 +10,10 @@
   // Same media set as the engine grabber (engine/src/grabber.rs) so
   // both surfaces agree on what counts. Playlists first, then files.
   const MEDIA_EXT = /\.(?:m3u8|mpd|mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+  // A stray document/archive link (.pdf/.zip) is "Direct media" by
+  // extension, but it is not the video — it must never count as a
+  // real candidate (see the hasRealCandidate gate below).
+  const DOCUMENT_EXT = /\.(?:pdf|zip)(?:$|[?#])/i;
   const SEGMENT_EXT = /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
   // Mirror of background.js: YouTube's DASH manifest URL (no .mpd
   // suffix) and the service-endpoint exclusion. Kept in sync with
@@ -82,7 +86,12 @@
   // edge://extensions on Edge, opera://extensions on Opera, and
   // chrome://extensions everywhere else Chromium.
   const MANUAL_PERMISSION_STEPS = (() => {
-    if (typeof globalThis.browser !== "undefined") {
+    // Chrome 148 exposes every extension API under `browser` too,
+    // so `typeof browser !== "undefined"` is NOT a Firefox signal
+    // anymore — it showed the Firefox about:addons steps on
+    // Chrome. Guard on runtime.getBrowserInfo, the Firefox-only
+    // API, as background.js does.
+    if (typeof globalThis.browser?.runtime?.getBrowserInfo === "function") {
       return "Allow it manually: about:addons → ThunderLoad → Details → Permissions → enable native messaging, then reload.";
     }
     const userAgent = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
@@ -243,10 +252,12 @@
       const candidates = candidateSources(target);
       // Slice 3: on a YouTube/social page the sniffed DASH manifest
       // alone is not a usable result — yt-dlp formats are the primary
-      // path, the manifest is only the fallback. Any other candidate
-      // (a direct file on Instagram/TikTok, a real .mpd elsewhere)
-      // still opens the normal panel.
-      const hasRealCandidate = candidates.some((item) => !YOUTUBE_DASH_MANIFEST.test(item.url));
+      // path, the manifest is only the fallback. Only REAL media
+      // counts: a playlist, a non-YouTube manifest, or a direct
+      // media file. A stray .pdf/.zip link is "Direct media" by
+      // extension but is not the video, so it must not send the
+      // user to the normal panel instead of the yt-dlp one.
+      const hasRealCandidate = candidates.some((item) => !YOUTUBE_DASH_MANIFEST.test(item.url) && !DOCUMENT_EXT.test(item.url));
       if (isYtDlpPageUrl(location.href) && !hasRealCandidate) {
         openYtDlpPanel(target);
         return;
@@ -1057,12 +1068,23 @@
         empty.className = "p-empty";
         empty.textContent = panelInspectError || "No downloadable qualities are exposed.";
         list.append(empty);
-        const fallback = document.createElement("button");
-        fallback.type = "button";
-        fallback.className = "p-connect";
-        fallback.textContent = "Download anyway";
-        fallback.addEventListener("click", () => startDownload(panelPrimary, panelTarget));
-        list.append(fallback);
+        // The reloaded note means this script's runtime is dead
+        // until the page refreshes — "Download anyway" cannot go
+        // through either, so it is not offered here (the Refresh
+        // button at the bottom is, instead of the connect button).
+        if (panelInspectError !== EXTENSION_RELOADED_NOTE) {
+          const fallback = document.createElement("button");
+          fallback.type = "button";
+          fallback.className = "p-connect";
+          fallback.textContent = "Download anyway";
+          // An explicit "Download anyway" skips the re-inspect
+          // (forceDirect): the user already saw the detected stream
+          // fail inspection and chose to take it as-is. Any other
+          // path still inspects first — a "Direct media" entry is
+          // often one googlevideo DASH segment, not the video.
+          fallback.addEventListener("click", () => startDownload({ ...panelPrimary, forceDirect: true }, panelTarget));
+          list.append(fallback);
+        }
       } else {
         for (const [index, variant] of panelVariants.entries()) list.append(variantRow(variant, panelTarget, index === 0));
       }
@@ -1113,16 +1135,29 @@
       scroll.append(details);
     }
     if (scroll.childElementCount) panel.append(scroll);
-    // Same stale-error pattern as the yt-dlp panel: a manifest
-    // inspect that failed for lack of the permission leaves its
-    // error text here, so a successful grant re-runs that inspect —
-    // only when an inspect error is actually showing. And as there:
-    // a connection error shown next to the connected note gets
-    // "Try again", not "Connect desktop app" for an app that is
-    // already connected.
-    panel.append(connectButton(() => {
-      if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
-    }, isNativeConnectionError(panelInspectError) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+    // The background reloaded the extension to pick up the grant, so
+    // this panel's runtime is invalidated until the page refreshes:
+    // offer a refresh, not another connect that cannot go through
+    // (same branch as the yt-dlp panel's needsRefresh state).
+    if (panelInspectError === EXTENSION_RELOADED_NOTE) {
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "p-connect";
+      refresh.textContent = "Refresh page";
+      refresh.addEventListener("click", () => location.reload());
+      panel.append(refresh);
+    } else {
+      // Same stale-error pattern as the yt-dlp panel: a manifest
+      // inspect that failed for lack of the permission leaves its
+      // error text here, so a successful grant re-runs that inspect —
+      // only when an inspect error is actually showing. And as there:
+      // a connection error shown next to the connected note gets
+      // "Try again", not "Connect desktop app" for an app that is
+      // already connected.
+      panel.append(connectButton(() => {
+        if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
+      }, isNativeConnectionError(panelInspectError) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+    }
     appendInterceptNote(panel);
     status?.classList.remove("show");
     panel.classList.add("show");
@@ -1169,7 +1204,10 @@
     } catch (error) {
       if (panelPrimary !== source) return;
       panelVariants = [];
-      panelInspectError = error?.message || "Could not inspect this stream.";
+      // The background reloaded the extension to pick up the grant,
+      // invalidating this script's runtime: show the refresh state,
+      // not the raw "Extension context invalidated" text.
+      panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : (error?.message || "Could not inspect this stream.");
       if (panelEl()?.classList.contains("show")) renderPanel();
     }
   }
@@ -1192,6 +1230,7 @@
         url: source.url,
         kind: source.kind,
         selectedVariant: source.selectedVariant || null,
+        forceDirect: !!source.forceDirect,
         pageUrl: location.href,
         filename: target.getAttribute("data-filename") || ""
       });
