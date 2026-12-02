@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use crate::session::{apply_session, auth_failure_label, map_auth_error, SessionHeaders};
+use crate::session::{apply_session, apply_session_manifest, auth_failure_label, map_auth_error, SessionHeaders};
 use aes::Aes128;
 use cbc::{cipher::{generic_array::{typenum::U16, GenericArray}, BlockDecryptMut, KeyIvInit}, Decryptor};
 use reqwest::Client;
@@ -2364,8 +2364,25 @@ fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
     Ok(iv)
 }
 
+/// Fetch a manifest and return its body together with the URL it
+/// finally came from: a manifest URL that redirects (short link,
+/// signed-URL hop) must resolve its relative entries against the
+/// redirect target, not the requested URL. The session is applied as
+/// a manifest fetch (see `SessionHeaders::apply_manifest`). Same
+/// 10 MiB cap as the old `fetch_text_with` body; `fetch_text_with`
+/// now delegates here, so the inspect paths it serves go through
+/// this same manifest fetch.
 async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
-    let request = apply_session(session, client.get(url), url);
+    // Deliberately no SSRF validation here: this fetches manifests,
+    // including the entry manifest — the user's own URL. DASH
+    // manifests have no inspect step, so validating here would
+    // refuse legitimate LAN manifests outright. The SSRF check
+    // lives where playlist-derived URLs are fetched (fetch_hls_key
+    // after its cache lookups, fetch_hls_segment_inner).
+    let request = apply_session_manifest(session, client.get(url), url);
+    // A 401/403 here is an auth failure, not a fetch failure: the
+    // manifest fetch is the first request that meets the login wall,
+    // so relabel it before it reaches the panel (Slice 5).
     let response = request.send().await.map_err(map_auth_error)?;
     let mut response = response.error_for_status().map_err(map_auth_error)?;
     let final_url = response.url().clone();
@@ -2452,11 +2469,13 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     } else {
         (playlist_url.to_string(), None)
     };
-    let media_base = Url::parse(&media_url)?;
-    let media_body = if media_url == playlist_url {
-        body
+    let (media_body, media_base) = if media_url == playlist_url {
+        // A bare media playlist is its own media playlist: reuse the
+        // body already fetched, but resolve its relative segments
+        // against the redirect target, not the requested URL.
+        (body, base)
     } else {
-        fetch_text_with(&client, &media_url, session).await?
+        fetch_text_with_url(&client, &media_url, session).await?
     };
     let media = parse_hls_media_playlist(&media_body, &media_base)?;
     if media.segments.is_empty() {
@@ -2464,8 +2483,7 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     }
     let (audio_init, audio_segments) = match &audio_playlist_url {
         Some(url) => {
-            let audio_base = Url::parse(url)?;
-            let audio_body = fetch_text_with(&client, url, session).await?;
+            let (audio_body, audio_base) = fetch_text_with_url(&client, url, session).await?;
             let parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
             if parsed.segments.is_empty() {
                 return Err(anyhow!("No media segments were found in this HLS audio playlist"));
@@ -3354,12 +3372,11 @@ pub async fn download_hls(
 /// fixed segment list to plan against. A bare media playlist is its own
 /// answer.
 async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<String> {
-    let base = Url::parse(playlist_url)?;
     let client = client()?;
-    let body = fetch_text_with(&client, playlist_url, session).await?;
+    let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     let variants = parse_hls_master(&body, &base)?;
     if variants.is_empty() {
-        return Ok(playlist_url.to_string());
+        return Ok(base.to_string());
     }
     if let Some(reason) = unsupported_hls_master_reason(&body) {
         return Err(anyhow!(reason));
@@ -3454,7 +3471,6 @@ pub async fn download_hls_live(
     let client = client()?;
     let key_cache = HlsKeyCache::default();
     let media_url = resolve_hls_live_media_url(playlist_url, selection, session).await?;
-    let media_base = Url::parse(&media_url)?;
     // The target is the recording itself: create it once, append every
     // segment in order. The desktop reserves a unique path beforehand.
     let mut output = fs::OpenOptions::new().create(true).write(true).truncate(true).open(target).await?;
@@ -3479,8 +3495,11 @@ pub async fn download_hls_live(
             }
             DownloadControl::Running => {}
         }
-        let body = fetch_text_with(&client, &media_url, session).await?;
-        let parsed = parse_hls_live_media_playlist(&body, &media_base)?;
+        // The media playlist itself may redirect on a later poll (a
+        // re-issued signed URL), so resolve each poll's segments
+        // against that poll's final URL, not the first one.
+        let (body, poll_base) = fetch_text_with_url(&client, &media_url, session).await?;
+        let parsed = parse_hls_live_media_playlist(&body, &poll_base)?;
         // fMP4 live cannot be appended into a playable file: refuse
         // honestly instead of writing fragments that never play. The
         // refusal happens before any segment is appended (on the first
@@ -3641,8 +3660,7 @@ pub async fn download_hls_subtitles(
     rate_limiter: Arc<GlobalRateLimiter>,
 ) -> Result<PathBuf> {
     let client = client()?;
-    let base = Url::parse(playlist_url)?;
-    let body = fetch_text_with(&client, playlist_url, session).await?;
+    let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     if !is_complete_vod_playlist(&body) {
         return Err(anyhow!("Live subtitle playlists can't be downloaded yet."));
     }
@@ -4341,20 +4359,20 @@ async fn resolve_dash_plan(
     audio_representation_id: Option<&str>,
     session: Option<&SessionHeaders>,
 ) -> Result<DashPlan> {
-    let body = fetch_text(manifest_url, session).await?;
+    let client = client()?;
+    let (body, final_url) = fetch_text_with_url(&client, manifest_url, session).await?;
     let document = parse_dash_document(&body)?;
     if !document.is_static { return Err(anyhow!("Dynamic/live DASH MPDs are not supported")); }
     if document.protected { return Err(anyhow!("DASH ContentProtection/DRM is not supported")); }
     if document.periods.is_empty() { return Err(anyhow!("DASH MPD contains no Periods")); }
     let multi_period = document.periods.len() > 1;
 
-    let client = client()?;
     let mut video_tracks = Vec::new();
     let mut audio_tracks = Vec::new();
     for (period_index, period) in document.periods.iter().enumerate() {
         let (video_adaptation, video_representation) = find_dash_representation(period, representation_id, false)
             .ok_or_else(|| anyhow!("Period {} has no DASH video representation '{representation_id}'", period_index + 1))?;
-        let mut video = resolve_dash_track(&document, period, video_adaptation, video_representation, manifest_url, false)?;
+        let mut video = resolve_dash_track(&document, period, video_adaptation, video_representation, final_url.as_str(), false)?;
         if let Some(plan) = video.segment_base.clone() {
             let (init_url, init_range, urls, ranges) = expand_dash_segment_base(&client, &plan, session).await?;
             video.initialization_url = init_url;
@@ -4367,7 +4385,7 @@ async fn resolve_dash_plan(
         if let Some(audio_id) = audio_representation_id {
             let (audio_adaptation, audio_representation) = find_dash_representation(period, audio_id, true)
                 .ok_or_else(|| anyhow!("Period {} has no DASH audio representation '{audio_id}'", period_index + 1))?;
-            let mut audio = resolve_dash_track(&document, period, audio_adaptation, audio_representation, manifest_url, true)?;
+            let mut audio = resolve_dash_track(&document, period, audio_adaptation, audio_representation, final_url.as_str(), true)?;
             if let Some(plan) = audio.segment_base.clone() {
                 let (init_url, init_range, urls, ranges) = expand_dash_segment_base(&client, &plan, session).await?;
                 audio.initialization_url = init_url;
