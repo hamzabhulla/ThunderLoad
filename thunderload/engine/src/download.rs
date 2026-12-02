@@ -196,7 +196,7 @@ pub async fn download_url(
                 .map(|value| value.eq_ignore_ascii_case("bytes"))
                 .unwrap_or(false)
         }).unwrap_or(false);
-        let mut if_range = head.as_ref().and_then(|response| {
+        let mut if_range = head.as_ref().filter(|response| response.status().is_success()).and_then(|response| {
             let etag = response.headers().get(header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| !value.trim_start().starts_with("W/"));
@@ -501,19 +501,22 @@ async fn download_segmented(
 }
 
 async fn replace_file(temp: &Path, target: &Path) -> Result<()> {
-    // P0-4: rename(2) replaces the destination atomically on Unix, so
-    // the target is never deleted first — a crash mid-commit leaves
-    // either the old or the new file, never none. Windows keeps the
-    // pre-delete for now: a true atomic replace there needs
-    // ReplaceFileW via the `windows-sys` crate, which is not a
-    // dependency (adding it would touch Cargo.lock); the gap is
-    // recorded, not silently claimed fixed.
-    #[cfg(not(unix))]
-    if fs::try_exists(target).await.unwrap_or(false) {
-        fs::remove_file(target).await?;
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        #[cfg(not(unix))]
+        if fs::try_exists(target).await.unwrap_or(false) {
+            let _ = fs::remove_file(target).await;
+        }
+        match fs::rename(temp, target).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
+            }
+        }
     }
-    fs::rename(temp, target).await.with_context(|| format!("Cannot move completed file to {}", target.display()))?;
-    Ok(())
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+        .with_context(|| format!("Cannot move completed file to {}", target.display()))
 }
 
 pub fn default_download_dir() -> PathBuf {
@@ -525,6 +528,9 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 pub fn safe_filename(input: &str, fallback: &str) -> String {
+    #[cfg(target_os = "windows")]
+    const MAX_FILENAME_BYTES: usize = 120;
+    #[cfg(not(target_os = "windows"))]
     const MAX_FILENAME_BYTES: usize = 200;
     let cleaned: String = input
         .chars()
@@ -1143,12 +1149,14 @@ async fn fetch_server_info(
         .unwrap_or(false);
     let etag = head
         .as_ref()
+        .filter(|response| response.status().is_success())
         .and_then(|response| response.headers().get(header::ETAG))
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim_start().starts_with("W/"))
         .map(str::to_owned);
     let last_modified = head
         .as_ref()
+        .filter(|response| response.status().is_success())
         .and_then(|response| response.headers().get(header::LAST_MODIFIED))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
@@ -1282,12 +1290,29 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
     // survives and a fresh download can restart — but Slice 8's
     // per-chunk marks make the gap far more likely to be hit, so the
     // Unix path must not pay it). F5.
-    #[cfg(not(unix))]
-    if fs::try_exists(path).await.unwrap_or(false) {
-        fs::remove_file(path).await?;
+    let mut last_err = None;
+    let mut renamed = false;
+    for attempt in 0..8u64 {
+        #[cfg(not(unix))]
+        if fs::try_exists(path).await.unwrap_or(false) {
+            let _ = fs::remove_file(path).await;
+        }
+        match fs::rename(&temporary, path).await {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await;
+            }
+        }
     }
-    fs::rename(&temporary, path).await
-        .with_context(|| format!("Could not save resume metadata at {}", path.display()))?;
+    if !renamed {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+            .with_context(|| format!("Could not save resume metadata at {}", path.display()));
+    }
     Ok(())
 }
 
@@ -3097,8 +3122,11 @@ async fn download_sequential_resumable(
 
     let mut options = fs::OpenOptions::new();
     options.create(true).write(true);
-    if append { options.append(true); } else { options.truncate(true); }
+    if !append { options.truncate(true); }
     let mut file = options.open(&part).await?;
+    if append {
+        file.seek(SeekFrom::End(0)).await?;
+    }
     let mut stream = response.bytes_stream();
     let mut downloaded = start_offset;
     // Mid-stream retry budget: the opening request above retries on
@@ -3108,7 +3136,7 @@ async fn download_sequential_resumable(
     let mut stream_attempt: u32 = 1;
     let mut last_report = Instant::now();
 
-    loop {
+    'download_stream: loop {
         if *control.borrow() == DownloadControl::Paused {
             file.flush().await?;
             let _ = progress_tx.send(DownloadProgress {
@@ -3266,6 +3294,9 @@ async fn download_sequential_resumable(
                                     stream = retry_response.bytes_stream();
                                 }
                                 StatusCode::OK => {
+                                    if response_is_webpage(retry_response.headers()) {
+                                        return Err(anyhow!(WEBPAGE_NOT_MEDIA_MESSAGE));
+                                    }
                                     // Server ignored Range (or If-Range
                                     // failed because the object changed):
                                     // restart from byte zero on this full
@@ -3363,7 +3394,8 @@ async fn download_sequential_resumable(
                                     if !cr_ok || !id_ok {
                                         return Err(anyhow!("Server returned HTTP 416 without matching file length/identity"));
                                     }
-                                    stream = retry_response.bytes_stream();
+                                    // Nothing left to fetch — never append a 416 HTML/XML error body into `file`.
+                                    break 'download_stream;
                                 }
                                 status => {
                                     if status == StatusCode::UNAUTHORIZED

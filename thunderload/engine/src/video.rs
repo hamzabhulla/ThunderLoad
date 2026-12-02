@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use crate::session::{apply_session, auth_failure_label, map_auth_error, SessionHeaders};
+use crate::session::{apply_session, apply_session_manifest, auth_failure_label, map_auth_error, SessionHeaders};
 use aes::Aes128;
 use cbc::{cipher::{generic_array::{typenum::U16, GenericArray}, BlockDecryptMut, KeyIvInit}, Decryptor};
 use reqwest::Client;
@@ -2364,8 +2364,25 @@ fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
     Ok(iv)
 }
 
+/// Fetch a manifest and return its body together with the URL it
+/// finally came from: a manifest URL that redirects (short link,
+/// signed-URL hop) must resolve its relative entries against the
+/// redirect target, not the requested URL. The session is applied as
+/// a manifest fetch (see `SessionHeaders::apply_manifest`). Same
+/// 10 MiB cap as the old `fetch_text_with` body; `fetch_text_with`
+/// now delegates here, so the inspect paths it serves go through
+/// this same manifest fetch.
 async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
-    let request = apply_session(session, client.get(url), url);
+    // Deliberately no SSRF validation here: this fetches manifests,
+    // including the entry manifest — the user's own URL. DASH
+    // manifests have no inspect step, so validating here would
+    // refuse legitimate LAN manifests outright. The SSRF check
+    // lives where playlist-derived URLs are fetched (fetch_hls_key
+    // after its cache lookups, fetch_hls_segment_inner).
+    let request = apply_session_manifest(session, client.get(url), url);
+    // A 401/403 here is an auth failure, not a fetch failure: the
+    // manifest fetch is the first request that meets the login wall,
+    // so relabel it before it reaches the panel (Slice 5).
     let response = request.send().await.map_err(map_auth_error)?;
     let mut response = response.error_for_status().map_err(map_auth_error)?;
     let final_url = response.url().clone();
@@ -2452,11 +2469,13 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     } else {
         (playlist_url.to_string(), None)
     };
-    let media_base = Url::parse(&media_url)?;
-    let media_body = if media_url == playlist_url {
-        body
+    let (media_body, media_base) = if media_url == playlist_url {
+        // A bare media playlist is its own media playlist: reuse the
+        // body already fetched, but resolve its relative segments
+        // against the redirect target, not the requested URL.
+        (body, base)
     } else {
-        fetch_text_with(&client, &media_url, session).await?
+        fetch_text_with_url(&client, &media_url, session).await?
     };
     let media = parse_hls_media_playlist(&media_body, &media_base)?;
     if media.segments.is_empty() {
@@ -2464,8 +2483,7 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     }
     let (audio_init, audio_segments) = match &audio_playlist_url {
         Some(url) => {
-            let audio_base = Url::parse(url)?;
-            let audio_body = fetch_text_with(&client, url, session).await?;
+            let (audio_body, audio_base) = fetch_text_with_url(&client, url, session).await?;
             let parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
             if parsed.segments.is_empty() {
                 return Err(anyhow!("No media segments were found in this HLS audio playlist"));
@@ -2511,19 +2529,33 @@ fn hls_metadata_path(target: &Path) -> PathBuf {
     partial_download_metadata_path(target)
 }
 
+async fn rename_video_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        #[cfg(not(unix))]
+        if fs::try_exists(to).await.unwrap_or(false) {
+            let _ = fs::remove_file(to).await;
+        }
+        match fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
 async fn write_hls_checkpoint(path: &Path, state: &HlsJobState) -> Result<()> {
-    let temporary = path.with_extension("meta.tmp");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let temporary = path.with_extension(format!("meta.{short_id}.tmp"));
     let bytes = serde_json::to_vec(state)?;
     fs::write(&temporary, bytes).await?;
-    // Unix rename(2) replaces atomically, so the checkpoint file is
-    // never absent; Windows rename fails when the destination exists.
-    // (Same gap as the direct-download writer, fixed the same way.)
-    #[cfg(not(unix))]
-    if fs::try_exists(path).await.unwrap_or(false) {
-        fs::remove_file(path).await?;
+    if let Err(err) = rename_video_with_retry(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(err).with_context(|| format!("Could not save HLS checkpoint at {}", path.display()));
     }
-    fs::rename(&temporary, path).await
-        .with_context(|| format!("Could not save HLS checkpoint at {}", path.display()))?;
     Ok(())
 }
 
@@ -3354,12 +3386,11 @@ pub async fn download_hls(
 /// fixed segment list to plan against. A bare media playlist is its own
 /// answer.
 async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<String> {
-    let base = Url::parse(playlist_url)?;
     let client = client()?;
-    let body = fetch_text_with(&client, playlist_url, session).await?;
+    let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     let variants = parse_hls_master(&body, &base)?;
     if variants.is_empty() {
-        return Ok(playlist_url.to_string());
+        return Ok(base.to_string());
     }
     if let Some(reason) = unsupported_hls_master_reason(&body) {
         return Err(anyhow!(reason));
@@ -3454,7 +3485,6 @@ pub async fn download_hls_live(
     let client = client()?;
     let key_cache = HlsKeyCache::default();
     let media_url = resolve_hls_live_media_url(playlist_url, selection, session).await?;
-    let media_base = Url::parse(&media_url)?;
     // The target is the recording itself: create it once, append every
     // segment in order. The desktop reserves a unique path beforehand.
     let mut output = fs::OpenOptions::new().create(true).write(true).truncate(true).open(target).await?;
@@ -3479,8 +3509,11 @@ pub async fn download_hls_live(
             }
             DownloadControl::Running => {}
         }
-        let body = fetch_text_with(&client, &media_url, session).await?;
-        let parsed = parse_hls_live_media_playlist(&body, &media_base)?;
+        // The media playlist itself may redirect on a later poll (a
+        // re-issued signed URL), so resolve each poll's segments
+        // against that poll's final URL, not the first one.
+        let (body, poll_base) = fetch_text_with_url(&client, &media_url, session).await?;
+        let parsed = parse_hls_live_media_playlist(&body, &poll_base)?;
         // fMP4 live cannot be appended into a playable file: refuse
         // honestly instead of writing fragments that never play. The
         // refusal happens before any segment is appended (on the first
@@ -3489,6 +3522,7 @@ pub async fn download_hls_live(
         // somehow gained an init map after segments were recorded, the
         // partial is kept: it is a real recording.
         if parsed.init.is_some() {
+            drop(output);
             let _ = fs::remove_file(&segment_temp).await;
             if recorded == 0 {
                 let _ = fs::remove_file(target).await;
@@ -3524,9 +3558,11 @@ pub async fn download_hls_live(
             let sequence = parsed.media_sequence + index as u64;
             match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await {
                 Ok(bytes) => {
-                    let mut input = fs::File::open(&segment_temp).await?;
-                    let copied = tokio::io::copy(&mut input, &mut output).await?;
-                    debug_assert_eq!(copied, bytes);
+                    {
+                        let mut input = fs::File::open(&segment_temp).await?;
+                        let copied = tokio::io::copy(&mut input, &mut output).await?;
+                        debug_assert_eq!(copied, bytes);
+                    }
                     let _ = fs::remove_file(&segment_temp).await;
                     downloaded = downloaded.saturating_add(bytes);
                     recorded += 1;
@@ -3641,8 +3677,7 @@ pub async fn download_hls_subtitles(
     rate_limiter: Arc<GlobalRateLimiter>,
 ) -> Result<PathBuf> {
     let client = client()?;
-    let base = Url::parse(playlist_url)?;
-    let body = fetch_text_with(&client, playlist_url, session).await?;
+    let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     if !is_complete_vod_playlist(&body) {
         return Err(anyhow!("Live subtitle playlists can't be downloaded yet."));
     }
@@ -4027,6 +4062,7 @@ async fn download_dash_track(
         let downloaded_bytes = downloaded_bytes.clone();
         let rate_limiter = rate_limiter.clone();
         tasks.spawn(async move {
+            crate::session::validate_public_http_url(&segment_url)?;
             let mut request = apply_session(session.as_ref(), client.get(segment_url.as_str()), &segment_url);
             if let Some((start, end)) = range {
                 request = request.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
@@ -4097,7 +4133,7 @@ async fn download_dash_track(
             // Commit the segment: drop the handle first (Windows cannot
             // rename an open file), then rename into place.
             drop(file);
-            fs::rename(&tmp_path, &path).await?;
+            rename_video_with_retry(&tmp_path, &path).await?;
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             let transferred = downloaded_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
             let _ = tx.send(DownloadProgress {
@@ -4341,20 +4377,20 @@ async fn resolve_dash_plan(
     audio_representation_id: Option<&str>,
     session: Option<&SessionHeaders>,
 ) -> Result<DashPlan> {
-    let body = fetch_text(manifest_url, session).await?;
+    let client = client()?;
+    let (body, final_url) = fetch_text_with_url(&client, manifest_url, session).await?;
     let document = parse_dash_document(&body)?;
     if !document.is_static { return Err(anyhow!("Dynamic/live DASH MPDs are not supported")); }
     if document.protected { return Err(anyhow!("DASH ContentProtection/DRM is not supported")); }
     if document.periods.is_empty() { return Err(anyhow!("DASH MPD contains no Periods")); }
     let multi_period = document.periods.len() > 1;
 
-    let client = client()?;
     let mut video_tracks = Vec::new();
     let mut audio_tracks = Vec::new();
     for (period_index, period) in document.periods.iter().enumerate() {
         let (video_adaptation, video_representation) = find_dash_representation(period, representation_id, false)
             .ok_or_else(|| anyhow!("Period {} has no DASH video representation '{representation_id}'", period_index + 1))?;
-        let mut video = resolve_dash_track(&document, period, video_adaptation, video_representation, manifest_url, false)?;
+        let mut video = resolve_dash_track(&document, period, video_adaptation, video_representation, final_url.as_str(), false)?;
         if let Some(plan) = video.segment_base.clone() {
             let (init_url, init_range, urls, ranges) = expand_dash_segment_base(&client, &plan, session).await?;
             video.initialization_url = init_url;
@@ -4367,7 +4403,7 @@ async fn resolve_dash_plan(
         if let Some(audio_id) = audio_representation_id {
             let (audio_adaptation, audio_representation) = find_dash_representation(period, audio_id, true)
                 .ok_or_else(|| anyhow!("Period {} has no DASH audio representation '{audio_id}'", period_index + 1))?;
-            let mut audio = resolve_dash_track(&document, period, audio_adaptation, audio_representation, manifest_url, true)?;
+            let mut audio = resolve_dash_track(&document, period, audio_adaptation, audio_representation, final_url.as_str(), true)?;
             if let Some(plan) = audio.segment_base.clone() {
                 let (init_url, init_range, urls, ranges) = expand_dash_segment_base(&client, &plan, session).await?;
                 audio.initialization_url = init_url;
@@ -4697,18 +4733,14 @@ impl DashJobState {
 }
 
 async fn write_dash_checkpoint(path: &Path, state: &DashJobState) -> Result<()> {
-    let temporary = path.with_extension("meta.tmp");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let temporary = path.with_extension(format!("meta.{short_id}.tmp"));
     let bytes = serde_json::to_vec(state)?;
     fs::write(&temporary, bytes).await?;
-    // Unix rename(2) replaces atomically, so the checkpoint file is
-    // never absent; Windows rename fails when the destination exists.
-    // (Same gap as the direct-download writer, fixed the same way.)
-    #[cfg(not(unix))]
-    if fs::try_exists(path).await.unwrap_or(false) {
-        fs::remove_file(path).await?;
+    if let Err(err) = rename_video_with_retry(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(err).with_context(|| format!("Could not save DASH checkpoint at {}", path.display()));
     }
-    fs::rename(&temporary, path).await
-        .with_context(|| format!("Could not save DASH checkpoint at {}", path.display()))?;
     Ok(())
 }
 
