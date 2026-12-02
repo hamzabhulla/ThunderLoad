@@ -2529,19 +2529,33 @@ fn hls_metadata_path(target: &Path) -> PathBuf {
     partial_download_metadata_path(target)
 }
 
+async fn rename_video_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        #[cfg(not(unix))]
+        if fs::try_exists(to).await.unwrap_or(false) {
+            let _ = fs::remove_file(to).await;
+        }
+        match fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
 async fn write_hls_checkpoint(path: &Path, state: &HlsJobState) -> Result<()> {
-    let temporary = path.with_extension("meta.tmp");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let temporary = path.with_extension(format!("meta.{short_id}.tmp"));
     let bytes = serde_json::to_vec(state)?;
     fs::write(&temporary, bytes).await?;
-    // Unix rename(2) replaces atomically, so the checkpoint file is
-    // never absent; Windows rename fails when the destination exists.
-    // (Same gap as the direct-download writer, fixed the same way.)
-    #[cfg(not(unix))]
-    if fs::try_exists(path).await.unwrap_or(false) {
-        fs::remove_file(path).await?;
+    if let Err(err) = rename_video_with_retry(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(err).with_context(|| format!("Could not save HLS checkpoint at {}", path.display()));
     }
-    fs::rename(&temporary, path).await
-        .with_context(|| format!("Could not save HLS checkpoint at {}", path.display()))?;
     Ok(())
 }
 
@@ -3508,6 +3522,7 @@ pub async fn download_hls_live(
         // somehow gained an init map after segments were recorded, the
         // partial is kept: it is a real recording.
         if parsed.init.is_some() {
+            drop(output);
             let _ = fs::remove_file(&segment_temp).await;
             if recorded == 0 {
                 let _ = fs::remove_file(target).await;
@@ -3543,9 +3558,11 @@ pub async fn download_hls_live(
             let sequence = parsed.media_sequence + index as u64;
             match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await {
                 Ok(bytes) => {
-                    let mut input = fs::File::open(&segment_temp).await?;
-                    let copied = tokio::io::copy(&mut input, &mut output).await?;
-                    debug_assert_eq!(copied, bytes);
+                    {
+                        let mut input = fs::File::open(&segment_temp).await?;
+                        let copied = tokio::io::copy(&mut input, &mut output).await?;
+                        debug_assert_eq!(copied, bytes);
+                    }
                     let _ = fs::remove_file(&segment_temp).await;
                     downloaded = downloaded.saturating_add(bytes);
                     recorded += 1;
@@ -4045,6 +4062,7 @@ async fn download_dash_track(
         let downloaded_bytes = downloaded_bytes.clone();
         let rate_limiter = rate_limiter.clone();
         tasks.spawn(async move {
+            crate::session::validate_public_http_url(&segment_url)?;
             let mut request = apply_session(session.as_ref(), client.get(segment_url.as_str()), &segment_url);
             if let Some((start, end)) = range {
                 request = request.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
@@ -4115,7 +4133,7 @@ async fn download_dash_track(
             // Commit the segment: drop the handle first (Windows cannot
             // rename an open file), then rename into place.
             drop(file);
-            fs::rename(&tmp_path, &path).await?;
+            rename_video_with_retry(&tmp_path, &path).await?;
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             let transferred = downloaded_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
             let _ = tx.send(DownloadProgress {
@@ -4715,18 +4733,14 @@ impl DashJobState {
 }
 
 async fn write_dash_checkpoint(path: &Path, state: &DashJobState) -> Result<()> {
-    let temporary = path.with_extension("meta.tmp");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let temporary = path.with_extension(format!("meta.{short_id}.tmp"));
     let bytes = serde_json::to_vec(state)?;
     fs::write(&temporary, bytes).await?;
-    // Unix rename(2) replaces atomically, so the checkpoint file is
-    // never absent; Windows rename fails when the destination exists.
-    // (Same gap as the direct-download writer, fixed the same way.)
-    #[cfg(not(unix))]
-    if fs::try_exists(path).await.unwrap_or(false) {
-        fs::remove_file(path).await?;
+    if let Err(err) = rename_video_with_retry(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(err).with_context(|| format!("Could not save DASH checkpoint at {}", path.display()));
     }
-    fs::rename(&temporary, path).await
-        .with_context(|| format!("Could not save DASH checkpoint at {}", path.display()))?;
     Ok(())
 }
 
