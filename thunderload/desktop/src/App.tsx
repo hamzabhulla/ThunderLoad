@@ -221,10 +221,10 @@ function itemToSyncJob(item: Item) {
 }
 function pageInfo(page: Page) {
   const values = {
-    downloads: ["Downloads", "A clear view of what is moving and what is finished."],
-    queues: ["Queues", "Transfers waiting, running, or needing attention."],
-    scheduler: ["Scheduler", "Downloads waiting for their start time."],
-    settings: ["Settings", "A few useful controls. No decorative switches."]
+    downloads: "Downloads",
+    queues: "Queues",
+    scheduler: "Scheduler",
+    settings: "Settings"
   };
   return values[page];
 }
@@ -520,7 +520,7 @@ export default function App() {
   const downloadingCount = items.filter((item) => item.status === "Downloading").length;
   const hasKnownRate = items.some((item) => typeof jobSpeed(item) === "number");
   const aggregateLabel = downloadingCount > 0 && !hasKnownRate ? "–" : aggregateSpeed === 0 ? "0 B/s" : bytes(aggregateSpeed) + "/s";
-  const [title, subtitle] = pageInfo(page);
+  const title = pageInfo(page);
 
   // P2: history writes are throttled (trailing, 500 ms) and guarded —
   // every progress event re-renders items, and an unthrottled
@@ -1854,7 +1854,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   function downloadTable(list: Item[], emptyTitle: string, emptyHint: string, showKindColumn = false) {
     // One coloured primary per view: the empty state offers a ghost
     // button, the page heading keeps the "+ Add" primary.
-    if (!list.length) return <div className="empty-state"><span className="empty-icon">↓</span><strong>{emptyTitle}</strong><p>{emptyHint}</p><button className="secondary-button" onClick={() => setAddOpen(true)}>＋ Add download</button></div>;
+    if (!list.length) return <div className="empty-state"><span className="empty-icon">↓</span><strong>{emptyTitle}</strong>{emptyHint ? <p>{emptyHint}</p> : null}<button className="secondary-button" onClick={() => setAddOpen(true)}>＋ Add download</button></div>;
     return <div className="table-scroll"><table className="dl-table">
       <thead><tr><th className="col-name">Name</th><th className="col-progress">Progress</th><th className="col-num">Size</th><th className="col-num">Speed</th><th className="col-num">Time left</th>{showKindColumn && <th className="col-kind">Transfer kind</th>}<th className="col-status">Status</th></tr></thead>
       <tbody>{list.map((item) => {
@@ -2017,7 +2017,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     const allSubtitles = Array.from(new Map(variants.flatMap((variant) => variant.subtitles ?? []).map((subtitle) => [subtitle.url, subtitle])).values());
     return <div className="dialog-overlay" role="dialog" aria-label="Video grabber" onClick={closeGrabber}>
       <div className="dialog dialog-wide" onClick={(event) => event.stopPropagation()}>
-        <div className="dialog-head"><div><h2>Video grabber</h2><p>Inspect one media URL, or grab every media file from one page.</p></div><button className="remove-button" title="Close" aria-label="Close" onClick={closeGrabber}>×</button></div>
+        <div className="dialog-head"><div><h2>Video grabber</h2></div><button className="remove-button" title="Close" aria-label="Close" onClick={closeGrabber}>×</button></div>
         <div className="video-panel">
           <div className="panel-heading"><div><h2>Inspect a media URL</h2><p>Quality choices appear only when the source exposes them.</p></div></div>
           <form onSubmit={(event) => { event.preventDefault(); void inspect(); }}>
@@ -2068,8 +2068,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">↯</div><div><strong>ThunderLoad</strong><small>DOWNLOAD MANAGER</small></div></div>
-      <div className="nav-caption">WORKSPACE</div>
+      <div className="brand"><div className="brand-mark">↯</div><div><strong>ThunderLoad</strong></div></div>
       <nav>
         <button title="Downloads" aria-label="Downloads" className={"nav-item " + (page === "downloads" ? "selected" : "")} onClick={() => goTo("downloads")}><span>↓</span>Downloads</button>
         <button title="Queues" aria-label="Queues" className={"nav-item " + (page === "queues" ? "selected" : "")} onClick={() => goTo("queues")}><span>≡</span>Queues{queued > 0 && <em>{queued}</em>}</button>
@@ -2096,7 +2095,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             <button className="quiet-button" onClick={() => { if (nativeBanner) setDismissedBannerKind(nativeBanner); }}>Dismiss</button>
           </div>
         </div>}
-        <div className="page-heading"><div><h1>{title}</h1><p>{subtitle}</p></div>{page !== "settings" && <button className="primary-button" onClick={() => setAddOpen(true)}>＋ Add</button>}</div>
+        <div className="page-heading"><div><h1>{title}</h1></div>{page !== "settings" && <button className="primary-button" onClick={() => setAddOpen(true)}>＋ Add</button>}</div>
         {/* P1-25: the global notice lives here, above the view switch,
           so it shows on every page — it used to render only on
           Downloads (and inside the Add dialog), leaving Queues,
@@ -2117,7 +2116,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           </div>
           {downloadTable(kindFiltered,
             statusTab === "all" ? "Download list is empty." : statusTab === "active" ? "No active transfers." : statusTab === "completed" ? "No completed downloads yet." : "No failed downloads.",
-            statusTab === "all" ? "Add new download URL." : statusTab === "active" ? "Active, queued and paused transfers appear here." : statusTab === "completed" ? "Finished and cancelled downloads appear here." : "Failed and interrupted transfers appear here with a Retry action.",
+            statusTab === "all" ? "Add new download URL." : statusTab === "active" ? "" : statusTab === "completed" ? "" : "Failed transfers appear here with a Retry action.",
             showKind)}
         </>}
 
@@ -2129,8 +2128,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             <p className="queue-note">Jobs start automatically, up to your active transfer limit.</p>
             <button className="secondary-button" onClick={() => setGrabberOpen(true)}>Video grabber ▷</button>
           </div>
-          {downloadTable(queueItems, "Queue is empty.", "Add a download to begin. Waiting, running and failed transfers appear here.")}
-          <p className="footnote">Direct HTTP, HLS and DASH downloads keep partial files on disk. Pause saves a checkpoint, Resume continues from it, and startup automatically recovers saved checkpoints. Jobs are also recorded in a durable job database, so the queue — including queued and scheduled entries — survives an app restart.</p>
+          {downloadTable(queueItems, "Queue is empty.", "Add a download to begin.")}
+          <p className="footnote">Partial files are kept on disk, so Pause and Resume work across restarts. The queue survives an app restart.</p>
         </>}
 
         {page === "scheduler" && <>
@@ -2145,17 +2144,17 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         {page === "settings" && <section className="panel settings-panel">
           <div className="settings-section"><div><h2>Transfer behaviour</h2><p>Saved locally. Applies to new downloads.</p></div>
             <label className="setting-row"><span><strong>Connections per file</strong><small>Parallel connections per file, for direct, HLS and DASH downloads. Applies to new downloads; a resumed direct download keeps the connections it started with; HLS/DASH resumes use the current setting.</small></span><select className="select-field" value={connections} onChange={(event) => setConnections(Number(event.target.value))}>{[1, 2, 4, 8, 16].map((n) => <option key={n} value={n}>{n} {n === 1 ? "connection" : "connections"}</option>)}</select></label>
-            <label className="setting-row"><span><strong>Simultaneous downloads</strong><small>Maximum number of active queue items.</small></span><select className="select-field" value={parallel} onChange={(event) => setParallel(Number(event.target.value))}>{[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} {n === 1 ? "download" : "downloads"}</option>)}</select></label>
+            <label className="setting-row"><span><strong>Simultaneous downloads</strong></span><select className="select-field" value={parallel} onChange={(event) => setParallel(Number(event.target.value))}>{[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} {n === 1 ? "download" : "downloads"}</option>)}</select></label>
             <label className="setting-row"><span><strong>Speed limit</strong><small>Applies to active direct, HLS and DASH transfers in each ThunderLoad process. Browser companion and desktop share this saved setting; each process enforces its own aggregate cap. Zero means unlimited.</small></span><select className="select-field" value={speedLimit} onChange={(event) => setSpeedLimit(Number(event.target.value))}>
               <option value={0}>Unlimited</option><option value={262144}>256 KB/s</option><option value={524288}>512 KB/s</option><option value={1048576}>1 MB/s</option><option value={2097152}>2 MB/s</option><option value={5242880}>5 MB/s</option><option value={10485760}>10 MB/s</option>
             </select></label>
           </div>
           <div className="rule" />
-          <div className="settings-section"><div><h2>Clipboard watcher</h2><p>Watch the clipboard for media links while this app is focused.</p></div>
+          <div className="settings-section"><div><h2>Clipboard watcher</h2></div>
             <label className="setting-row"><span><strong>Watch clipboard for links</strong><small>Off by default. When on, a copied media link opens the LinkGrabber dialog — nothing downloads on its own. Only while this app is focused.</small></span><input type="checkbox" checked={clipboardWatch} onChange={(event) => setClipboardWatch(event.target.checked)} /></label>
           </div>
           <div className="rule" />
-          <div className="settings-section"><div><h2>Storage</h2><p>ThunderLoad uses a dedicated folder in your system Downloads directory.</p></div><div className="storage-row"><span>Downloads / ThunderLoad</span><button className="secondary-button" onClick={openFolder}>Open folder ↗</button></div></div>
+          <div className="settings-section"><div><h2>Storage</h2></div><div className="storage-row"><span>Downloads / ThunderLoad</span><button className="secondary-button" onClick={openFolder}>Open folder ↗</button></div></div>
           <div className="rule" />
           <div className="settings-section">
             <div><h2>DASH video support</h2><p>Static DASH VOD with separate audio/video tracks needs FFmpeg to combine the selected quality into one MP4 file.</p></div>
@@ -2178,7 +2177,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             ))}
             {connectedBrowsers.length < NATIVE_BROWSERS.length && !showAddBrowser && (
               <div className="setting-row">
-                <div><strong>Add another browser</strong><small>Chrome, Edge, Brave, Opera, Vivaldi or Firefox — each one works at the same time.</small></div>
+                <div><strong>Add another browser</strong></div>
                 <button className="secondary-button" disabled={removingNativeBrowser !== null} onClick={openAddBrowser}>Add browser</button>
               </div>
             )}
@@ -2202,12 +2201,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <li><strong>Install the extension first</strong> — download it below in Browser extension files and load it in your browser (Chromium: Load unpacked in developer mode; Firefox: Install Add-on From File).</li>
               <li><strong>Find the extension ID</strong> — open <code>chrome://extensions</code> (Edge: <code>edge://extensions</code>, Brave: <code>brave://extensions</code>, Opera: <code>opera://extensions</code>, Vivaldi: <code>vivaldi://extensions</code>), turn <strong>Developer mode</strong> on, and copy the <strong>ID</strong> shown under the ThunderLoad extension. Firefox uses the fixed ID <code>thunderload@example.com</code> — it is filled in for you.</li>
               <li><strong>Connect it here</strong> — paste the ID above, choose your browser, and click <strong>Connect browser</strong>. ThunderLoad copies the native host into place, writes the browser manifest, and registers it. You only do this once per browser.</li>
-              <li><strong>Restart the browser</strong> and allow <strong>Native messaging</strong> in the ThunderLoad extension when prompted. ThunderLoad re-registers automatically on later startups if the registration ever goes missing.</li>
+              <li><strong>Restart the browser</strong>. The extension already has the permission it needs, so it connects on its own. Nothing to allow. ThunderLoad re-registers automatically on later startups if the registration ever goes missing.</li>
             </ol>
           </div>
           <div className="rule" />
           <div className="settings-section">
-            <div><h2>Browser extension files</h2><p>Download the extension package for your browser and load it in developer mode. No store listing is needed for this path.</p></div>
+            <div><h2>Browser extension files</h2><p>Download the extension package for your browser and load it in developer mode.</p></div>
             <div className="setting-row">
               <div><strong>Chrome · Edge · Brave · Opera · Vivaldi — ThunderLoad-Chromium.zip</strong><small>Extract the ZIP, then open chrome://extensions (Edge: edge://extensions, Brave: brave://extensions, Opera: opera://extensions, Vivaldi: vivaldi://extensions), turn Developer mode on, click “Load unpacked” and select the extracted folder.</small></div>
               <button className="secondary-button" onClick={() => downloadExtensionFile("chromium")} disabled={extensionFileSaving}>Download ZIP</button>
@@ -2238,7 +2237,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <button className="secondary-button" onClick={() => void checkYtDlpUpdate()} disabled={ytdlpCheckingUpdate}>{ytdlpCheckingUpdate ? "Updating…" : "Update yt-dlp"}</button>
             </div>
             <div className="setting-row">
-              <div><strong>Download it yourself instead</strong><small>Or download the file yourself from the official release page and drop it in the tools folder — ThunderLoad picks it up automatically.</small></div>
+              <div><strong>Download it yourself instead</strong><small>Drop the file in the tools folder. ThunderLoad picks it up automatically.</small></div>
               <div style={{ display: "flex", gap: "8px" }}>
                 <button className="secondary-button" onClick={() => void invoke("open_ytdlp_release_page", { tool: "ytdlp" }).catch((error) => setYtdlpUpdateStatus("Could not open the yt-dlp release page: " + String(error)))}>yt-dlp release page</button>
                 <button className="secondary-button" onClick={() => void invoke("open_ytdlp_release_page", { tool: "deno" }).catch((error) => setYtdlpUpdateStatus("Could not open the Deno release page: " + String(error)))}>Deno release page</button>

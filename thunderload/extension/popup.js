@@ -41,6 +41,7 @@ let ytdlpTitle = "";
 let ytdlpInspecting = false;
 let ytdlpToolsMissing = null;
 let ytdlpDenoMissing = false;
+let ytdlpGeneric = false;
 let ytdlpToolProgressText = "";
 const YTDLP_HOSTS = ["youtube.com", "youtu.be", "instagram.com", "tiktok.com", "twitter.com", "x.com", "facebook.com", "fb.watch", "reddit.com", "twitch.tv", "vimeo.com"];
 function isYtDlpPageUrl(url) {
@@ -73,7 +74,7 @@ const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 // desktop app, not here).
 const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
 function isNativeConnectionError(message) {
-  return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found/i.test(String(message || ""));
+  return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(error) {
   const text = error?.message || String(error || "");
@@ -100,14 +101,71 @@ async function requestNative(action, payload, askPermission = false) {
 // once, which kills the in-flight ping — the message may never
 // settle. Race the ping so the popup shows the reconnecting state
 // instead of hanging on "Scanning this tab…" or a disabled button.
-// A null result means the ping did not answer in time; callers
-// treat it like a failed ping.
+// The race result is { ok, timedOut }: timedOut is true only when
+// the 5 s race fired before any answer. A null at 5 s does not mean
+// the host is gone, only that it has not answered yet.
+// m11: the race is 5 s but the background's native request timeout
+// is 30 s. A timed-out ping shows "waiting" until 30 s have passed
+// since the ping started, and only then "reconnecting" (see
+// notePingWaiting). A settled failure ({ ok: false } or a rejected
+// send) is final, so it never enters the waiting state: callers
+// send it straight to reconnecting, as base did. If the ping
+// answers after the race, the waiting or reconnecting state clears
+// (see the .then below).
 const PING_TIMEOUT_MS = 5000;
+const NATIVE_PING_SETTLE_MS = 30000;
+let nativeWaiting = false;
+let nativeWaitingTimer = null;
+let lastPingStartedAt = 0;
+let pingRun = 0;
 function pingNative() {
+  lastPingStartedAt = Date.now();
+  const run = ++pingRun;
+  const pingPromise = api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} });
+  pingPromise.then(
+    (result) => {
+      if (run !== pingRun) return;
+      if (result?.ok && (nativeWaiting || nativeReconnecting)) {
+        if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
+        nativeWaiting = false;
+        nativeReconnecting = false;
+        nativePermissionGranted = true;
+        render();
+      }
+    },
+    () => {}
+  );
   return Promise.race([
-    api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} }),
-    new Promise((resolve) => setTimeout(() => resolve(null), PING_TIMEOUT_MS))
+    pingPromise.then(
+      (result) => ({ ok: !!result?.ok, timedOut: false }),
+      () => ({ ok: false, timedOut: false })
+    ),
+    new Promise((resolve) => setTimeout(() => resolve({ ok: false, timedOut: true }), PING_TIMEOUT_MS))
   ]);
+}
+// Clear a pending waiting state (the ping definitively failed,
+// or no ping is being attempted): the 30 s timer must not flip
+// the note to "reconnecting" afterwards.
+function clearPingWaiting() {
+  nativeWaiting = false;
+  if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
+}
+// The ping timed out at 5 s: the host may still answer (the
+// background waits 30 s), so show "waiting" until 30 s have passed
+// since the ping started, then flip to "reconnecting". Only a
+// timed-out ping enters this state, never a settled failure.
+function notePingWaiting() {
+  nativeWaiting = true;
+  nativeReconnecting = false;
+  nativePermissionGranted = false;
+  render();
+  if (nativeWaitingTimer) clearTimeout(nativeWaitingTimer);
+  const remaining = Math.max(0, NATIVE_PING_SETTLE_MS - (Date.now() - lastPingStartedAt));
+  nativeWaitingTimer = setTimeout(() => {
+    nativeWaiting = false;
+    nativeReconnecting = true;
+    render();
+  }, remaining);
 }
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -214,12 +272,20 @@ function appendInterceptNote() {
 // the user can retry from here without reopening the popup.
 function appendNativePermissionNote() {
   if (nativePermissionGranted) return;
-  // Slice 3 (PR-3): the permission is granted but the desktop app
-  // is not answering yet — the worker is reloading to pick the
-  // grant up. Say reconnecting and offer a retry (which re-pings),
-  // not another permission prompt.
+  // m11: the ping has not answered in 5 s, but the background
+  // waits 30 s, so the host may still answer. Say waiting, not
+  // reconnecting, until the wait settles (notePingWaiting flips
+  // it to reconnecting at 30 s).
+  if (nativeWaiting) {
+    const note = el("div", "intercept-note", "Waiting for the desktop app…");
+    sourceList.append(note);
+    return;
+  }
+  // The desktop app is not answering (host not found, host died,
+  // or the 30 s wait settled). Say so plainly and offer a retry
+  // (which re-pings), not another permission prompt.
   if (nativeReconnecting) {
-    const note = el("div", "intercept-note", "Permission granted — reconnecting to the desktop app. Tap Retry if it doesn't connect in a few seconds.");
+    const note = el("div", "intercept-note", "ThunderLoad desktop app is not answering. Tap Retry if it doesn't connect in a few seconds.");
     const button = el("button", "primary primary-btn", "Retry connection");
     button.style.marginTop = "8px";
     button.addEventListener("click", async () => {
@@ -230,7 +296,7 @@ function appendNativePermissionNote() {
     sourceList.append(note);
     return;
   }
-  const note = el("div", "intercept-note", "ThunderLoad desktop app is not connected yet. Allow Native messaging so your browser can hand downloads to the desktop engine.");
+  const note = el("div", "intercept-note", "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.");
   const button = el("button", "primary primary-btn", "Connect desktop app");
   button.style.marginTop = "8px";
   button.addEventListener("click", async () => {
@@ -248,13 +314,21 @@ function appendNativePermissionNote() {
         nativeReconnecting = false;
         showToast("Connected to ThunderLoad desktop app.");
         await scanActiveTab();
+      } else if (ping?.timedOut) {
+        // The ping has not answered in 5 s. The worker may still
+        // be reloading to pick the permission up, and the
+        // background waits 30 s. Waiting state, not another
+        // prompt: the note below offers the retry once the wait
+        // settles into reconnecting.
+        notePingWaiting();
+        showToast("Waiting for the desktop app…");
       } else {
-        // Granted, but the ping died — the worker is reloading to
-        // pick the permission up. Reconnecting state, not another
-        // prompt: the note below offers the retry.
+        // The ping settled as a failure (host not found, or the
+        // send failed outright). Final, same as base: reconnecting
+        // with Retry right away, no 30 s wait.
         nativeReconnecting = true;
         nativePermissionGranted = false;
-        showToast("Permission granted — reconnecting to the desktop app…");
+        showToast("Could not reach the desktop app.");
         render();
       }
     } catch (error) {
@@ -411,16 +485,24 @@ function renderYtDlpCard() {
   const primaryBtn = el("button", "primary primary-btn", "Download this video · " + qualityLabel(ytdlpVariants[0]));
   primaryBtn.addEventListener("click", async () => {
     primaryBtn.disabled = true;
+    // m2: same status treatment as downloadPrimary. The yt-dlp
+    // download can take seconds to start, so the button says so
+    // while it runs instead of sitting disabled with a stale label.
+    const originalText = primaryBtn.textContent;
+    primaryBtn.textContent = "Starting download…";
     try {
       const result = await startYtDlpVariant(ytdlpVariants[0]);
       showToast(result.message || "Download started in ThunderLoad.");
     } catch (error) { showToast(nativeErrorMessage(error)); }
-    finally { primaryBtn.disabled = false; }
+    finally { primaryBtn.textContent = originalText; primaryBtn.disabled = false; }
   });
   card.append(primaryBtn);
   const list = el("div", "quality-list");
   renderYtDlpQualityRows(list, ytdlpVariants);
   card.append(list);
+  if (ytdlpGeneric) {
+    card.append(el("div", "ytdlp-note", "Generic formats from the page itself, not the video service."));
+  }
   if (ytdlpDenoMissing) {
     card.append(el("div", "ytdlp-note", "Deno is not installed — YouTube shows fewer formats without it."));
     card.append(ytdlpToolDownloadButton("deno", () => { ytdlpDenoMissing = false; render(); }));
@@ -493,6 +575,7 @@ async function inspectYtDlpPage() {
       ytdlpToolsMissing = normalizeMissingTool(result?.toolsMissing);
       if (!ytdlpToolsMissing) showToast(result?.error || "Could not inspect this page.");
       ytdlpVariants = null;
+      ytdlpGeneric = false;
       // Slice 6 fix (MINOR 1): the normal inspect found nothing
       // usable — try the GenericIE fallback. toolsMissing is the
       // exception: generic needs the same yt-dlp binary, so it
@@ -504,12 +587,14 @@ async function inspectYtDlpPage() {
       ytdlpVariants = variants;
       ytdlpTitle = result.title || "";
       ytdlpToolsMissing = null;
+      ytdlpGeneric = false;
       if (!variants.length) void inspectGenericPage(++genericInspectRun);
       else void checkYtDlpDeno();
     }
   } catch (error) {
     showToast(nativeErrorMessage(error));
     ytdlpVariants = null;
+    ytdlpGeneric = false;
     // A failed inspect is not the end — try the GenericIE fallback.
     void inspectGenericPage(++genericInspectRun);
   } finally {
@@ -536,6 +621,12 @@ function updatePrimaryCard() {
 }
 async function downloadPrimary(button) {
   button.disabled = true;
+  // m2: the primary download can take seconds (it re-inspects when
+  // no variants are known yet). Say so on the button itself while
+  // it runs, instead of leaving a disabled button with a stale
+  // label and no feedback. The original label is restored after.
+  const originalText = button.textContent;
+  button.textContent = "Starting download…";
   try {
     let result;
     if (primaryVariants?.length) {
@@ -550,7 +641,7 @@ async function downloadPrimary(button) {
     }
     showToast(result?.ok ? (result.message || "Download started.") : (result?.error || "Could not start this download."));
   } catch (error) { showToast(nativeErrorMessage(error)); }
-  finally { button.disabled = false; }
+  finally { button.textContent = originalText; button.disabled = false; }
 }
 async function downloadOne(source, askPermission = true) {
   // Single-item download core, shared by the primary button and the
@@ -645,12 +736,15 @@ async function scanActiveTab() {
       try {
         const ping = await pingNative();
         if (ping?.ok) nativeReconnecting = false;
-        else { nativePermissionGranted = false; nativeReconnecting = true; }
+        else if (ping?.timedOut) notePingWaiting();
+        else { clearPingWaiting(); nativePermissionGranted = false; nativeReconnecting = true; }
       } catch (_) {
+        clearPingWaiting();
         nativePermissionGranted = false;
         nativeReconnecting = true;
       }
     } else {
+      clearPingWaiting();
       nativeReconnecting = false;
     }
     if (run !== scanRun) return;
@@ -673,6 +767,7 @@ async function scanActiveTab() {
       ytdlpTitle = result.ytdlp.title || "";
       ytdlpInspecting = false;
       ytdlpToolsMissing = null;
+      ytdlpGeneric = false;
       render();
       // Slice 6 fix (MINOR 1): a cached inspect that found nothing
       // usable is not the end — try the GenericIE fallback.
@@ -684,10 +779,12 @@ async function scanActiveTab() {
       // stops a re-open from re-spawning yt-dlp).
       ytdlpInspecting = true;
       ytdlpVariants = null;
+      ytdlpGeneric = false;
       render();
       await inspectYtDlpPage();
     } else {
       ytdlpVariants = null;
+      ytdlpGeneric = false;
       ytdlpInspecting = false;
       ytdlpToolsMissing = null;
       render();
@@ -721,6 +818,7 @@ async function inspectGenericPage(run) {
     ytdlpVariants = variants;
     ytdlpTitle = result.title || "";
     ytdlpToolsMissing = null;
+    ytdlpGeneric = true;
     render();
   } catch (_) { /* A failed generic inspect leaves the empty state. */ }
 }

@@ -1589,25 +1589,16 @@ fn windows_native_registry_path(browser: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the manifest on disk actually authorises this extension ID
-/// and points at a host binary that still exists. A stale manifest
-/// (different ID, deleted host) does not count as registered.
-fn native_host_manifest_matches(
-    manifest_path: &Path,
-    family: NativeBrowserFamily,
-    extension_id: &str,
-) -> bool {
-    native_host_manifest_matches_expected(manifest_path, family, extension_id, None)
-}
-
 /// Same check, gated on the host binary the current build ships: when
 /// `expected_host` is given, the manifest must point at exactly that
 /// hash-named file, not merely at a file that exists — otherwise an
 /// update leaves the browser running the old host binary (the stale-host
-/// defect). `None` keeps the old "any existing file" behaviour for the
-/// callers that cannot know the expected binary; `check_native_host`
-/// always passes `Some` and fails closed when the bundled binary cannot
-/// be read, so an unverifiable manifest never counts as registered.
+/// defect). `check_native_host` always passes `Some` and fails closed
+/// when the bundled binary cannot be read, so an unverifiable manifest
+/// never counts as registered. `None` keeps the old "any existing file"
+/// behaviour and is test-only: no production caller passes it (the old
+/// un-gated wrapper is gone, so the fail-open path is unreachable
+/// outside tests).
 fn native_host_manifest_matches_expected(
     manifest_path: &Path,
     family: NativeBrowserFamily,
@@ -1839,7 +1830,7 @@ async fn register_native_host(
             // install dir.
             let _ = std::fs::remove_file(&legacy_opera_manifest);
         }
-        Ok(format!("{browser} native host registered. Restart the browser and grant Native messaging permission in the extension popup."))
+        Ok(format!("{browser} native host registered. Restart the browser. The extension already has the permission it needs and connects on its own."))
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1880,7 +1871,7 @@ async fn register_native_host(
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
         std::fs::write(&manifest_path, bytes)
             .map_err(|error| format!("Could not write native host manifest: {error}"))?;
-        Ok(format!("{browser} native host registered. Restart the browser and grant Native messaging permission in the extension popup."))
+        Ok(format!("{browser} native host registered. Restart the browser. The extension already has the permission it needs and connects on its own."))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -1909,6 +1900,21 @@ fn expected_native_host_path(app: &tauri::AppHandle, install_dir: &Path) -> Opti
         &native_host_content_hash(&bytes),
         cfg!(target_os = "windows"),
     )))
+}
+
+/// Compare two Windows paths the way the registry check needs:
+/// separators, case and a trailing separator do not matter: a
+/// stored value that names the same file in a different form is
+/// still the same registration.
+fn normalize_windows_path(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn same_windows_path(a: &str, b: &str) -> bool {
+    normalize_windows_path(a) == normalize_windows_path(b)
 }
 
 /// Whether the native host is currently registered for this browser and
@@ -1986,7 +1992,15 @@ async fn check_native_host(
         if let Ok(out) = output {
             if out.status.success() {
                 let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(actual.eq_ignore_ascii_case(&wanted));
+                if same_windows_path(&actual, &wanted) {
+                    return Ok(true);
+                }
+                // A PowerShell value that does not match is not the
+                // last word: fall through to `reg query` below
+                // instead of reporting "not registered" on one
+                // strict comparison (a stored value in a different
+                // form, or a PowerShell output quirk, used to fail
+                // this check even though the host was registered).
             }
         }
         let fallback = hidden_command("reg")
@@ -1994,9 +2008,11 @@ async fn check_native_host(
             .output()
             .map_err(|error| format!("Could not read native host registration: {error}"))?;
         let stdout_lower = String::from_utf8_lossy(&fallback.stdout).to_ascii_lowercase();
-        let wanted_lower = wanted.to_ascii_lowercase();
+        let wanted_normalized = normalize_windows_path(&wanted);
         Ok(fallback.status.success()
-            && stdout_lower.lines().any(|line| line.trim().ends_with(&wanted_lower)))
+            && stdout_lower
+                .lines()
+                .any(|line| normalize_windows_path(line).ends_with(&wanted_normalized)))
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -3396,7 +3412,7 @@ mod native_host_tests {
         install_native_host_binary, is_chrome_key_browser, manifest_allowed_origins,
         manifest_host_path, merged_chrome_key_origins, native_browser_family,
         native_host_binary_name, native_host_content_hash, native_host_locked_message,
-        native_host_manifest, native_host_manifest_chromium, native_host_manifest_matches,
+        native_host_manifest, native_host_manifest_chromium,
         native_host_manifest_matches_expected, remove_chrome_key_origin,
         validate_native_extension_id, ConnectedBrowser, NativeBrowserFamily,
     };
@@ -3554,23 +3570,26 @@ mod native_host_tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        assert!(native_host_manifest_matches(
+        assert!(native_host_manifest_matches_expected(
             &manifest_path,
             NativeBrowserFamily::Chromium,
-            "abcdefghijklmnopabcdefghijklmnop"
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&host)
         ));
         // A different extension ID is not authorised by this manifest.
-        assert!(!native_host_manifest_matches(
+        assert!(!native_host_manifest_matches_expected(
             &manifest_path,
             NativeBrowserFamily::Chromium,
-            "ponmlkjihgfedcbaponmlkjihgfedcba"
+            "ponmlkjihgfedcbaponmlkjihgfedcba",
+            Some(&host)
         ));
         // A manifest pointing at a deleted host is not a live registration.
         std::fs::remove_file(&host).unwrap();
-        assert!(!native_host_manifest_matches(
+        assert!(!native_host_manifest_matches_expected(
             &manifest_path,
             NativeBrowserFamily::Chromium,
-            "abcdefghijklmnopabcdefghijklmnop"
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&host)
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3604,13 +3623,6 @@ mod native_host_tests {
             NativeBrowserFamily::Chromium,
             "abcdefghijklmnopabcdefghijklmnop",
             Some(&new_host),
-        ));
-        // The un-gated check still accepts it (backwards-compatible
-        // behaviour for callers that cannot know the expected binary).
-        assert!(native_host_manifest_matches(
-            &manifest_path,
-            NativeBrowserFamily::Chromium,
-            "abcdefghijklmnopabcdefghijklmnop"
         ));
         // Pointing at the expected binary passes the gate.
         std::fs::write(
@@ -3695,15 +3707,17 @@ mod native_host_tests {
             serde_json::to_vec_pretty(&native_host_manifest_chromium(&merged, &host)).unwrap(),
         )
         .unwrap();
-        assert!(native_host_manifest_matches(
+        assert!(native_host_manifest_matches_expected(
             &manifest_path,
             NativeBrowserFamily::Chromium,
-            "abcdefghijklmnopabcdefghijklmnop"
+            "abcdefghijklmnopabcdefghijklmnop",
+            Some(&host)
         ));
-        assert!(native_host_manifest_matches(
+        assert!(native_host_manifest_matches_expected(
             &manifest_path,
             NativeBrowserFamily::Chromium,
-            "ponmlkjihgfedcbaponmlkjihgfedcba"
+            "ponmlkjihgfedcbaponmlkjihgfedcba",
+            Some(&host)
         ));
         // Merging the merged manifest again is stable — the startup
         // re-register writes the same origins, so it is a no-op.

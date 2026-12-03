@@ -1686,7 +1686,17 @@ pub fn failure_label(stderr: &str) -> &'static str {
     {
         return "Protected — not downloadable.";
     }
-    if text.contains("extractor") || text.contains("unable to extract") || text.contains("failed to extract") {
+    // Anchored on the actual failure phrases, not the bare word
+    // "extractor": yt-dlp WARNING lines mention the extractor too
+    // (e.g. a WARNING about the extractor on a page whose real
+    // failure is an SSL error), and the bare match wrongly blamed
+    // "YouTube changed" for those. "extracterror" covers tracebacks
+    // naming the ExtractorError exception.
+    if text.contains("unable to extract")
+        || text.contains("failed to extract")
+        || text.contains("extracterror")
+        || text.contains("extractor error")
+    {
         return "YouTube changed how this video works. Update yt-dlp from Settings and retry.";
     }
     "The download helper reported an error. Try again, or update it from Settings."
@@ -2314,6 +2324,11 @@ mod tests {
         assert!(failure_label("ERROR: HTTP Error 403: Forbidden").starts_with("YouTube refused"));
         assert!(failure_label("ERROR: Unsupported URL: https://example.com/").starts_with("This page is not"));
         assert!(failure_label("ERROR: [youtube] abc: Failed to extract player response").starts_with("YouTube changed"));
+        // A WARNING that merely mentions the extractor must not win
+        // the label when the real failure is elsewhere (an SSL
+        // error here): the bare "extractor" match used to blame
+        // "YouTube changed" for those.
+        assert!(failure_label("WARNING: [youtube] abc: falling back to the generic extractor\nERROR: [youtube] abc: Unable to download API page: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed").contains("download helper"));
         assert!(failure_label("something totally new").contains("download helper"));
     }
 
