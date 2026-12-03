@@ -84,7 +84,7 @@ async function getActiveTab() {
 // desktop app, not here).
 const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
 function isNativeConnectionError(message) {
-  return /permission has not been granted|disconnected|timed out|native messaging host not found/i.test(String(message || ""));
+  return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(message) {
   const text = String(message || "");

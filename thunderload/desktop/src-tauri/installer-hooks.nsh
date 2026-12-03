@@ -80,8 +80,6 @@ Function un.ThunderloadRemoveChoice
   nsDialogs::Create 1018
   Pop $0
   StrCmp $0 "error" thunderload_choice_skip
-  ${NSD_CreateLabel} 0 0 100% 12u "Choose what should be removed with ThunderLoad."
-  Pop $1
   ${NSD_CreateRadioButton} 10u 18u 100% 10u "Only the ThunderLoad app"
   Pop $ThunderloadRadioAppOnly
   ${NSD_CreateLabel} 28u 30u -10u 24u "Removes the app, its shortcuts and the Add or remove$\nprograms entry. yt-dlp, Deno, the browser extension,$\nthe native-messaging host and your jobs stay."

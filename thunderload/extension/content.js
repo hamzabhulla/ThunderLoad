@@ -81,26 +81,22 @@
   const PILL_AUTO_HIDE_MS = 3000;
   let autoHideTimer = null;
   // Slice 1b: shown when the nativeMessaging permission cannot be
-  // requested or is denied — one short sentence, no raw errors. The
-  // extensions page differs per browser: about:addons on Firefox,
-  // edge://extensions on Edge, opera://extensions on Opera, and
-  // chrome://extensions everywhere else Chromium.
+  // requested or is denied. Only Firefox has a manual path: the
+  // permission is revocable there, so the steps name the real toggle
+  // (about:addons → Details → Permissions). On Chromium
+  // nativeMessaging is a required permission since 0.3.13, so there
+  // is no toggle to enable and no manual steps are shown. The
+  // constant is null there and the call sites skip it.
+  // Chrome 148 exposes every extension API under `browser` too,
+  // so `typeof browser !== "undefined"` is NOT a Firefox signal
+  // anymore. It showed the Firefox about:addons steps on
+  // Chrome. Guard on runtime.getBrowserInfo, the Firefox-only
+  // API, as background.js does.
   const MANUAL_PERMISSION_STEPS = (() => {
-    // Chrome 148 exposes every extension API under `browser` too,
-    // so `typeof browser !== "undefined"` is NOT a Firefox signal
-    // anymore — it showed the Firefox about:addons steps on
-    // Chrome. Guard on runtime.getBrowserInfo, the Firefox-only
-    // API, as background.js does.
     if (typeof globalThis.browser?.runtime?.getBrowserInfo === "function") {
       return "Allow it manually: about:addons → ThunderLoad → Details → Permissions → enable native messaging, then reload.";
     }
-    const userAgent = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-    const extensionsPage = /Edg\//.test(userAgent)
-      ? "edge://extensions"
-      : /OPR\//.test(userAgent)
-        ? "opera://extensions"
-        : "chrome://extensions";
-    return "Allow it manually: " + extensionsPage + " → ThunderLoad → Details → Permissions → enable native messaging, then reload.";
+    return null;
   })();
   let buttonHost = null;
   let button = null;
@@ -237,7 +233,6 @@
     button = document.createElement("button");
     button.type = "button";
     button.className = "tl-btn";
-    button.title = "Download this video with ThunderLoad";
     button.setAttribute("aria-label", "Download this video with ThunderLoad");
     button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 7 10-12h-7l1-7z" fill="#3ce165"/></svg><span>Download this video</span>';
     status = document.createElement("div");
@@ -308,13 +303,18 @@
   // next to this note is contradictory — the app IS connected, the
   // inspect just failed — so the button below reads "Try again"
   // instead of "Connect desktop app" in that state.
-  const CONNECTED_NOTE = "Desktop app connected. You can download now.";
+  const CONNECTED_NOTE = "Desktop app connected.";
 
   // Mirror of background.js isNativeConnectionError: a permission /
   // disconnect / timeout failure is a connection failure, not a
   // media failure, and the connect button is the way out of it.
+  // The two regexes carry the same list: "forbidden" is Chrome's
+  // answer when the extension ID does not match the manifest
+  // (extension-ID mismatch), and "Native host has exited." is
+  // Chrome's answer when the host process died. Both are
+  // connection failures, not media failures.
   function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found/i.test(String(message || ""));
+    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
   }
 
   // The background reloads the extension once when it finds a worker
@@ -694,13 +694,13 @@
           applyConnectNote(CONNECTED_NOTE);
           if (typeof onGranted === "function") onGranted();
         } else {
-          applyConnectNote(MANUAL_PERMISSION_STEPS);
+          if (MANUAL_PERMISSION_STEPS) applyConnectNote(MANUAL_PERMISSION_STEPS);
         }
       } catch (error) {
         // The background reloaded the extension to pick up the grant;
         // this script's runtime is invalidated until the page refreshes.
         if (isExtensionInvalidated(error)) applyConnectNote(EXTENSION_RELOADED_NOTE);
-        else applyConnectNote(MANUAL_PERMISSION_STEPS);
+        else if (MANUAL_PERMISSION_STEPS) applyConnectNote(MANUAL_PERMISSION_STEPS);
       } finally {
         note.classList.add("show");
         connect.disabled = false;
@@ -898,6 +898,16 @@
       const scroll = document.createElement("div");
       scroll.className = "p-scroll";
       if (variants.length) {
+        // m3: these rows came from the GenericIE fallback, not the
+        // normal inspect. Say so, so the user knows why the list
+        // may look sparse. The flag rides on panelYtDlp (set by
+        // tryGenericInspect); a normal inspect leaves it unset.
+        if (panelYtDlp.generic) {
+          const genericNote = document.createElement("div");
+          genericNote.className = "p-empty";
+          genericNote.textContent = "Generic formats from the page itself, not the video service.";
+          scroll.append(genericNote);
+        }
         const list = document.createElement("div");
         list.className = "p-qualities";
         for (const [index, variant] of variants.entries()) list.append(ytdlpVariantRow(variant, panelTarget, index === 0));
@@ -995,6 +1005,19 @@
     })();
   }
 
+  // m1: while a download is starting (the async handshake with the
+  // background), the panel's row Download buttons are disabled. A
+  // second click in that window used to start a duplicate download.
+  // The pill button is already disabled by the callers; the rows
+  // need the same treatment. Only `.p-dl` row buttons are touched:
+  // the Connect button and the tool-download buttons stay enabled.
+  // Re-enabled when the start settles (see the finally blocks).
+  function setPanelRowButtonsDisabled(disabled) {
+    const panel = panelEl();
+    if (!panel) return;
+    for (const rowButton of panel.querySelectorAll(".p-dl")) rowButton.disabled = disabled;
+  }
+
   async function startYtDlpDownload(variant, target) {
     if (!variant || !target || !button) return;
     // Slice 5: the panel stays open with live progress instead of
@@ -1006,6 +1029,7 @@
     panelDownloadSource = location.href;
     progressSection();
     button.disabled = true;
+    setPanelRowButtonsDisabled(true);
     try {
       const formatSelector = variant.audioRepresentationId
         ? variant.representationId + "+" + variant.audioRepresentationId
@@ -1031,6 +1055,7 @@
       else showStatus(error?.message || String(error));
     } finally {
       button.disabled = false;
+      setPanelRowButtonsDisabled(false);
     }
   }
 
@@ -1224,6 +1249,7 @@
     panelDownloadSource = source.url;
     progressSection();
     button.disabled = true;
+    setPanelRowButtonsDisabled(true);
     try {
       const result = await api.runtime.sendMessage({
         type: "QUICK_DOWNLOAD_MEDIA",
@@ -1248,6 +1274,7 @@
       else showStatus(error?.message || String(error));
     } finally {
       button.disabled = false;
+      setPanelRowButtonsDisabled(false);
     }
   }
 
