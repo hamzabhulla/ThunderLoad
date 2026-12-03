@@ -39,6 +39,12 @@ let primaryVariants = null;
 let ytdlpVariants = null;
 let ytdlpTitle = "";
 let ytdlpInspecting = false;
+// PR 2: the last yt-dlp inspect failure text, kept on the card
+// persistently (like the panel's panelYtDlp.error) instead of a
+// 4.2 s toast that leaves the card saying "No media found". The
+// text is what the host returned; a later successful inspect (or
+// the generic fallback finding formats) clears it.
+let ytdlpInspectError = null;
 let ytdlpToolsMissing = null;
 let ytdlpDenoMissing = false;
 let ytdlpGeneric = false;
@@ -432,7 +438,7 @@ function render() {
   // loading, consent, or formats — with the sniffed sources below
   // it (already suppressed by the background when formats exist;
   // the sniffed manifest stays as the fallback when they do not).
-  if (ytdlpInspecting || ytdlpVariants !== null || ytdlpToolsMissing) {
+  if (ytdlpInspecting || ytdlpVariants !== null || ytdlpToolsMissing || ytdlpInspectError) {
     renderYtDlpCard();
     const others = sources.filter((source) => source !== primarySource);
     const otherSection = renderOtherMedia(others);
@@ -474,6 +480,14 @@ function renderYtDlpCard() {
     const name = ytdlpToolsMissing === "deno" ? "Deno" : "yt-dlp";
     card.append(el("div", "ytdlp-note", name + " is not installed yet. Download it to get formats from this page."));
     card.append(ytdlpToolDownloadButton(ytdlpToolsMissing, () => { void inspectYtDlpPage(); }));
+    sourceList.append(card);
+    return;
+  }
+  // PR 2: the inspect failed and the generic fallback found nothing
+  // either. Keep the host's error text on the card instead of the
+  // generic "No downloadable formats" line.
+  if (ytdlpInspectError) {
+    card.append(el("div", "ytdlp-note", ytdlpInspectError));
     sourceList.append(card);
     return;
   }
@@ -569,11 +583,14 @@ async function startYtDlpVariant(variant) {
 }
 async function inspectYtDlpPage() {
   ytdlpInspecting = true;
+  ytdlpInspectError = null;
   try {
     const result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT", pageUrl, tabId: activeTabId });
     if (!result?.ok) {
       ytdlpToolsMissing = normalizeMissingTool(result?.toolsMissing);
-      if (!ytdlpToolsMissing) showToast(result?.error || "Could not inspect this page.");
+      // PR 2: keep the host's error text for the card instead of a
+      // toast that vanishes while the card says something else.
+      if (!ytdlpToolsMissing) ytdlpInspectError = result?.error || "Could not inspect this page.";
       ytdlpVariants = null;
       ytdlpGeneric = false;
       // Slice 6 fix (MINOR 1): the normal inspect found nothing
@@ -587,12 +604,14 @@ async function inspectYtDlpPage() {
       ytdlpVariants = variants;
       ytdlpTitle = result.title || "";
       ytdlpToolsMissing = null;
+      ytdlpInspectError = null;
       ytdlpGeneric = false;
       if (!variants.length) void inspectGenericPage(++genericInspectRun);
       else void checkYtDlpDeno();
     }
   } catch (error) {
-    showToast(nativeErrorMessage(error));
+    // PR 2: same persistent treatment for a thrown inspect failure.
+    ytdlpInspectError = nativeErrorMessage(error);
     ytdlpVariants = null;
     ytdlpGeneric = false;
     // A failed inspect is not the end — try the GenericIE fallback.
@@ -716,6 +735,9 @@ async function autoInspectPrimary() {
 }
 async function scanActiveTab() {
   const run = ++scanRun;
+  // PR 2: a fresh scan clears the previous inspect error; a new
+  // failure sets it again from the fresh result.
+  ytdlpInspectError = null;
   rescanBtn.disabled = true;
   sourceList.replaceChildren(el("div", "empty", "Scanning this tab…"));
   try {
@@ -818,6 +840,9 @@ async function inspectGenericPage(run) {
     ytdlpVariants = variants;
     ytdlpTitle = result.title || "";
     ytdlpToolsMissing = null;
+    // PR 2: the generic fallback found formats, so the earlier
+    // inspect error no longer applies.
+    ytdlpInspectError = null;
     ytdlpGeneric = true;
     render();
   } catch (_) { /* A failed generic inspect leaves the empty state. */ }

@@ -613,7 +613,10 @@
 
   function progressText(state) {
     if (state.phase === "error") return state.text || "Download failed.";
-    if (state.phase === "complete") return "Download complete";
+    // PR 2: a finished download that carries its own text (the
+    // standalone browser fallback) shows that text, so the panel
+    // labels it a browser download instead of an engine download.
+    if (state.phase === "complete") return state.text || "Download complete";
     if (state.phase === "preparing") return "Preparing download…";
     const percent = typeof state.percent === "number" ? Math.max(0, Math.min(100, Math.round(state.percent))) : null;
     const downloaded = formatBytes(state.downloaded);
@@ -995,7 +998,10 @@
         if (isExtensionInvalidated(error)) {
           panelYtDlp = { error: EXTENSION_RELOADED_NOTE, needsRefresh: true };
         } else {
-          panelYtDlp = { error: "Could not inspect this page." };
+          // PR 2: keep the real failure text (e.g. the host's
+          // yt-dlp error) instead of the generic string, so the
+          // panel shows why the inspect failed and it stays.
+          panelYtDlp = { error: error?.message || "Could not inspect this page." };
           // Slice 6 fix (MINOR 1): a failed inspect is not the end —
           // try the GenericIE fallback before settling on the error.
           tryGenericInspect(target);
@@ -1262,7 +1268,14 @@
       });
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       panelDownloadJobId = result.jobId || null;
-      if (!panelDownloadJobId) {
+      if (result.browserDownload) {
+        // PR 2: standalone browser fallback. The desktop app is not
+        // connected, so this direct file downloaded in the browser
+        // instead of the engine. Keep the label in the panel like
+        // any finished download state, so it stays visible.
+        panelDownloadState = { label, percent: 100, phase: "complete", text: result.message || "Downloaded in the browser." };
+        progressSection();
+      } else if (!panelDownloadJobId) {
         // No jobId to track (older host): fall back to the toast.
         panelDownloadState = null;
         progressSection();
@@ -1280,17 +1293,50 @@
 
   function positionOverlay(video) {
     if (!buttonHost || !overlayRoot?.wrap || !video?.isConnected) return;
-    const rect = video.getBoundingClientRect();
+    const rect = anchorRectFor(video);
     if (rect.width < 64 || rect.height < 48 || rect.bottom < 0 || rect.top > innerHeight) {
       overlayRoot.wrap.style.display = "none";
       return;
     }
     const right = Math.min(innerWidth - 8, rect.right - 10);
-    const top = Math.max(8, rect.top + 10);
+    // Clamp inside the viewport and inside the visible player: the
+    // pill never sits above the player top or below its bottom edge.
+    const bottomLimit = Math.min(innerHeight - 48, rect.bottom - 40);
+    const top = bottomLimit <= 8 ? 8 : Math.min(Math.max(8, rect.top + 10), bottomLimit);
     overlayRoot.wrap.style.display = "block";
     overlayRoot.wrap.style.left = "auto";
     overlayRoot.wrap.style.right = Math.max(8, innerWidth - right) + "px";
     overlayRoot.wrap.style.top = top + "px";
+  }
+
+  // PR 2: a parked <video> has a rect that does not match what the
+  // user sees. YouTube parks the element off-screen (top -491px)
+  // before playback, so anchoring the pill to the video rect puts
+  // it at the top of the viewport, over the masthead. Anchor to the
+  // visible player instead when the video rect is unusable: the
+  // player box on YouTube, else the nearest visible ancestor.
+  function visibleRect(element) {
+    if (!element?.isConnected) return null;
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 64 || rect.height < 48) return null;
+    if (rect.bottom < 0 || rect.top > innerHeight) return null;
+    return rect;
+  }
+
+  function anchorRectFor(video) {
+    const videoRect = video.getBoundingClientRect();
+    const parked = videoRect.top < 0 || videoRect.height === 0 || video.readyState === 0;
+    if (!parked) return videoRect;
+    const player = document.querySelector("#movie_player");
+    const playerRect = player ? visibleRect(player) : null;
+    if (playerRect) return playerRect;
+    let ancestor = video.parentElement;
+    while (ancestor) {
+      const rect = visibleRect(ancestor);
+      if (rect) return rect;
+      ancestor = ancestor.parentElement;
+    }
+    return videoRect;
   }
 
   function isPanelOpen() {

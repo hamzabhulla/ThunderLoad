@@ -308,6 +308,52 @@ function withExtension(name, extension) {
 async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false }) {
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
+  // PR 2: standalone browser-download fallback. When the desktop
+  // app is not connected, a direct single-file download may still
+  // go through the browser: the file itself is the download, so
+  // there is no segment or manifest to get wrong. HLS/DASH
+  // manifests and yt-dlp formats stay engine-only: a browser fetch
+  // of those is a fragment or a playlist, not the video. The gate
+  // is the URL itself, a real media file extension on the path,
+  // never a googlevideo segment (no file extension, mime/itag
+  // params) and never a playlist. The connected check is the one
+  // this function already makes (permission, then a native request
+  // failing as a connection error); nothing new is probed.
+  const SINGLE_FILE_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+  // A DASH/HLS fragment is often served as .mp4 from a non-googlevideo
+  // CDN, so the extension alone cannot prove a single file. A
+  // segment shaped path (seg-3, chunk_12) or a segment or sequence
+  // query param (?seq=, &seg=, range=) is a fragment, not the video.
+  const SEGMENT_PATH = /(seg|segment|chunk|part)[-_ ]?\d+/i;
+  const SEGMENT_QUERY = /(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i;
+  function isSingleFileUrl(candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (!/^https?:$/i.test(parsed.protocol)) return false;
+      if (parseGoogleVideoSegment(candidate)) return false;
+      if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(parsed.pathname)) return false;
+      if (SEGMENT_PATH.test(parsed.pathname)) return false;
+      if (SEGMENT_QUERY.test(parsed.search)) return false;
+      return SINGLE_FILE_EXT.test(parsed.pathname);
+    } catch (_) { return false; }
+  }
+  async function browserFallbackDownload(candidate, fallbackName) {
+    // The intercept guard reads byExtensionId, but Chrome leaves
+    // that empty on the onCreated snapshot (verified live: a probe
+    // download showed byExtensionId null at creation, and the
+    // interceptor cancelled it). The fallbackUrls mark is the only
+    // guard that works here, so mark the URL BEFORE the download
+    // starts, exactly as tryIntercept does for its own fallback.
+    fallbackUrls.add(candidate);
+    const downloaded = await browserDownload(candidate, fallbackName);
+    setTimeout(() => fallbackUrls.delete(candidate), 60000);
+    if (!downloaded?.ok) return { ok: false, error: downloaded?.error || NATIVE_NOT_CONNECTED_ERROR };
+    return { ok: true, browserDownload: true, message: "Downloaded in the browser. Connect the desktop app for engine downloads." };
+  }
+  function mayBrowserFallback(candidate) {
+    return kind === "Direct media" && !selectedVariant && isSingleFileUrl(candidate);
+  }
+
   // Fix 3: no silent browser fallback. A "Direct media" entry is
   // often one googlevideo DASH segment — a single audio or video
   // chunk, not the video — so downloading it in the browser produced
@@ -316,8 +362,14 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   // error telling the user the desktop app / native host is not
   // connected and to complete the one-time Browser setup in the
   // desktop app. There is no explicit "Download in browser" action
-  // in the overlay, so no browser-download path remains here.
+  // in the overlay; the only browser-download path left is the PR 2
+  // standalone fallback for a direct single file, above.
   if (!(await hasNativePermission())) {
+    // PR 2: the one exception to Fix 3. A direct single file is
+    // the whole download, not a segment, so the browser may take
+    // it while the app is not connected. Anything else keeps the
+    // not-connected error.
+    if (mayBrowserFallback(url)) return browserFallbackDownload(url, name);
     return { ok: false, error: NATIVE_NOT_CONNECTED_ERROR };
   }
   // Slice 3 (PR-3): the inspect is skipped only when a variant is
@@ -335,6 +387,11 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   if (!selected) {
     const inspected = await requestNative("video.inspect", { url, referer: pageUrl || "" });
     if (!inspected?.ok) {
+      // PR 2: the inspect failed because the host is not reachable,
+      // not because the media is bad. A direct single file may
+      // fall back to the browser; any other failure keeps the
+      // error, so a manifest never falls back.
+      if (isNativeConnectionError(inspected?.error) && mayBrowserFallback(url)) return browserFallbackDownload(url, name);
       return { ok: false, error: nativeErrorMessage(inspected?.error || "Could not inspect this media source.") };
     }
     variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
@@ -368,6 +425,13 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     return { ok: true, jobId: result.data?.jobId || null, message: selected.quality && variants.length > 1
       ? "Downloading " + selected.quality + " in ThunderLoad."
       : "Download started in ThunderLoad." };
+  }
+  // PR 2: the host died between the inspect and the start. A direct
+  // single-file start (download.start, never an HLS/DASH action,
+  // kind Direct media, no selected variant) may fall back to the
+  // browser; anything else keeps the error.
+  if (isNativeConnectionError(result?.error) && action === "download.start" && mayBrowserFallback(selected.url)) {
+    return browserFallbackDownload(selected.url, safeFilenameFromUrl(selected.url, name));
   }
   return { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download.") };
 }
