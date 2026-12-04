@@ -694,17 +694,28 @@ async fn main() -> Result<()> {
                                 state = load_native_job_state(&job_id, state).await;
                                 state["status"] = json!("Failed");
                                 state["error"] = json!(error_text(&error));
+                                // 1b M-A1: the detail rides beside the label, as the
+                                // yt-dlp job does below, so the popup can show the
+                                // real cause instead of the bare label.
+                                if let Some(detail) = error_detail(&error) {
+                                    state["errorDetail"] = json!(detail);
+                                }
                                 state["detail"] = json!("Transfer interrupted · partial checkpoint kept");
                                 state["targetPath"] = json!(target.to_string_lossy().to_string());
                                 state["updatedAt"] = json!(timestamp_ms());
                                 let _ = save_native_job_state(&state).await;
-                                let _ = tx.send(json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)}));
+                                let mut error_event = json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)});
+                                if let Some(detail) = error_detail(&error) {
+                                    error_event["detail"] = json!(detail);
+                                }
+                                let _ = tx.send(error_event);
                                 // Retain the native control channel so the desktop
                                 // queue can ask this browser job to Resume its checkpoint.
                                 match wait_native_job_control(&mut control_rx, &mut state, false).await {
                                     Some(DownloadControl::Running) => {
                                         state["status"] = json!("Downloading");
                                         state["error"] = Value::Null;
+                                        state["errorDetail"] = Value::Null;
                                         state["detail"] = json!("Retrying from saved checkpoint");
                                         state["updatedAt"] = json!(timestamp_ms());
                                         let _ = save_native_job_state(&state).await;
@@ -939,11 +950,21 @@ async fn main() -> Result<()> {
                                 state = load_native_job_state(&job_id, state).await;
                                 state["status"] = json!("Failed");
                                 state["error"] = json!(error_text(&error));
+                                // 1b M-A1: the detail rides beside the label, as the
+                                // yt-dlp job does below, so the popup can show the
+                                // real cause instead of the bare label.
+                                if let Some(detail) = error_detail(&error) {
+                                    state["errorDetail"] = json!(detail);
+                                }
                                 state["detail"] = json!("Video download interrupted · partial checkpoint kept");
                                 state["targetPath"] = json!(target.to_string_lossy().to_string());
                                 state["updatedAt"] = json!(timestamp_ms());
                                 let _ = save_native_job_state(&state).await;
-                                let _ = tx.send(json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)}));
+                                let mut error_event = json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)});
+                                if let Some(detail) = error_detail(&error) {
+                                    error_event["detail"] = json!(detail);
+                                }
+                                let _ = tx.send(error_event);
                                 // Live: there is no checkpoint to retry
                                 // from — a failed recording just fails,
                                 // and the partial file stays where it is.
@@ -957,6 +978,7 @@ async fn main() -> Result<()> {
                                     Some(DownloadControl::Running) => {
                                         state["status"] = json!("Downloading");
                                         state["error"] = Value::Null;
+                                        state["errorDetail"] = Value::Null;
                                         state["detail"] = json!("Retrying from saved checkpoint");
                                         state["updatedAt"] = json!(timestamp_ms());
                                         let _ = save_native_job_state(&state).await;
@@ -1171,17 +1193,28 @@ async fn main() -> Result<()> {
                                 state = load_native_job_state(&job_id, state).await;
                                 state["status"] = json!("Failed");
                                 state["error"] = json!(error_text(&error));
+                                // 1b M-A1: the detail rides beside the label, as the
+                                // yt-dlp job does below, so the popup can show the
+                                // real cause instead of the bare label.
+                                if let Some(detail) = error_detail(&error) {
+                                    state["errorDetail"] = json!(detail);
+                                }
                                 state["detail"] = json!("DASH download interrupted · partial checkpoint kept");
                                 state["targetPath"] = json!(target.to_string_lossy().to_string());
                                 state["updatedAt"] = json!(timestamp_ms());
                                 let _ = save_native_job_state(&state).await;
-                                let _ = tx.send(json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)}));
+                                let mut error_event = json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)});
+                                if let Some(detail) = error_detail(&error) {
+                                    error_event["detail"] = json!(detail);
+                                }
+                                let _ = tx.send(error_event);
                                 // Retain the native control channel so the desktop
                                 // queue can ask this browser job to Resume its checkpoint.
                                 match wait_native_job_control(&mut control_rx, &mut state, false).await {
                                     Some(DownloadControl::Running) => {
                                         state["status"] = json!("Downloading");
                                         state["error"] = Value::Null;
+                                        state["errorDetail"] = Value::Null;
                                         state["detail"] = json!("Retrying from saved checkpoint");
                                         state["updatedAt"] = json!(timestamp_ms());
                                         let _ = save_native_job_state(&state).await;
@@ -1472,6 +1505,7 @@ async fn main() -> Result<()> {
                                     Some(DownloadControl::Running) => {
                                         state["status"] = json!("Downloading");
                                         state["error"] = Value::Null;
+                                        state["errorDetail"] = Value::Null;
                                         state["detail"] = json!("Retrying with yt-dlp");
                                         state["updatedAt"] = json!(timestamp_ms());
                                         let _ = save_native_job_state(&state).await;

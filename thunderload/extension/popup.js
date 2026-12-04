@@ -49,6 +49,13 @@ let ytdlpInspectError = null;
 // stderr line, capped in the engine), rendered under the label on
 // the card. Null when the host sent no detail.
 let ytdlpInspectDetail = null;
+// 1b M-A1: the last download-job failure, kept on the popup
+// persistently like the inspect error above instead of a 4.2 s
+// toast that leaves no trace of why it failed. The label is the
+// host's error text; the detail is the raw underlying cause when
+// the host sent one. Cleared when a download completes.
+let lastDownloadError = null;
+let lastDownloadDetail = null;
 let ytdlpToolsMissing = null;
 let ytdlpDenoMissing = false;
 let ytdlpGeneric = false;
@@ -159,23 +166,40 @@ let pingRun = 0;
 // cause instead of saying "reconnecting" for a host that was never
 // registered, where retrying can never succeed.
 let nativeFailureCause = null;
+// 1b m-1: the cause of a ping that settled AFTER the 5 s race
+// fired (for example the host died while the popup was waiting).
+// The waiting timer labels the failure with this cause instead of
+// calling every late settle a timeout. Null when the ping has not
+// settled late, or settled with no classifiable cause.
+let settledPingCause = null;
 function pingNative() {
   lastPingStartedAt = Date.now();
+  settledPingCause = null;
   const run = ++pingRun;
   const pingPromise = api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} });
   pingPromise.then(
     (result) => {
       if (run !== pingRun) return;
-      if (result?.ok && (nativeWaiting || nativeReconnecting)) {
-        if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
-        nativeWaiting = false;
-        nativeReconnecting = false;
-        nativeFailureCause = null;
-        nativePermissionGranted = true;
-        render();
+      if (result?.ok) {
+        if (nativeWaiting || nativeReconnecting) {
+          if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
+          nativeWaiting = false;
+          nativeReconnecting = false;
+          nativeFailureCause = null;
+          nativePermissionGranted = true;
+          render();
+        }
+      } else {
+        // 1b m-1: the ping settled after the 5 s race (the host
+        // died while waiting, or the background's own timeout
+        // fired). Remember the real cause for the waiting timer.
+        settledPingCause = nativeConnectionCause(result?.error || "") || null;
       }
     },
-    () => {}
+    (error) => {
+      // 1b m-1: same as above for a rejected ping send.
+      if (run === pingRun) settledPingCause = nativeConnectionCause(error?.message || "") || null;
+    }
   );
   return Promise.race([
     pingPromise.then(
@@ -190,6 +214,7 @@ function pingNative() {
 // the note to "reconnecting" afterwards.
 function clearPingWaiting() {
   nativeWaiting = false;
+  settledPingCause = null;
   if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
 }
 // The ping timed out at 5 s: the host may still answer (the
@@ -209,7 +234,9 @@ function notePingWaiting() {
     nativeReconnecting = true;
     // M6: the background's own 30 s timeout has now elapsed, so a
     // host that still has not answered is a timeout, not a mystery.
-    nativeFailureCause = "timeout";
+    // 1b m-1: unless the ping settled late with a real cause (the
+    // host died while waiting), which names the failure instead.
+    nativeFailureCause = settledPingCause || "timeout";
     render();
   }, remaining);
 }
@@ -429,6 +456,14 @@ function appendTruncatedNote() {
   sourceList.append(el("div", "truncated-note",
     "Showing the first " + sources.length + " of more media on this page."));
 }
+// 1b M-A1: a failed download stays visible (label, plus the raw
+// detail on its own line) until another download completes. A
+// toast alone vanished after 4.2 s and left no trace of the cause.
+function appendDownloadErrorNote() {
+  if (!lastDownloadError) return;
+  sourceList.append(el("div", "ytdlp-note", "Download failed: " + lastDownloadError));
+  if (lastDownloadDetail) sourceList.append(el("div", "ytdlp-note", lastDownloadDetail));
+}
 function otherLabel(source) {
   const name = filenameFromUrl(source.url, "");
   if (name) return name;
@@ -482,6 +517,7 @@ function render() {
   sourceList.replaceChildren();
   appendNativePermissionNote();
   appendHostPermissionNote();
+  appendDownloadErrorNote();
   primarySource = null;
   primaryVariants = null;
   // Slice 3: a yt-dlp page gets the yt-dlp card as its primary —
@@ -942,8 +978,21 @@ interceptToggle.addEventListener("change", () => {
 api.runtime.onMessage.addListener((message) => {
   if (message?.type === "NATIVE_EVENT") {
     const event = message.event;
-    if (event?.event === "download.complete") showToast("Download complete: " + event.path);
-    if (event?.event === "download.error") showToast("Download failed: " + event.error);
+    if (event?.event === "download.complete") {
+      lastDownloadError = null;
+      lastDownloadDetail = null;
+      showToast("Download complete: " + event.path);
+      render();
+    }
+    if (event?.event === "download.error") {
+      // 1b M-A1: keep the label and the detail on the popup, not
+      // just in the toast. The host sends the detail beside the
+      // label for direct, HLS, DASH and yt-dlp job failures.
+      lastDownloadError = event.error || "Download failed.";
+      lastDownloadDetail = event.detail || null;
+      showToast("Download failed: " + event.error);
+      render();
+    }
     // Slice 3: tool-download progress — the line names the tool.
     if (event?.event === "ytdlp.tool_progress") {
       const tool = event.tool === "deno" ? "Deno" : "yt-dlp";

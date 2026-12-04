@@ -861,12 +861,15 @@
         if (result?.ok) {
           if (typeof onDone === "function") onDone();
         } else {
-          note.textContent = result?.error || "Download failed.";
+          // 1b m-2: a connection failure shows its cause message
+          // (host died, timeout, not installed), not the raw host
+          // error. Other errors pass through unchanged.
+          note.textContent = nativeConnectionMessage(result?.error || "Download failed.");
           note.classList.add("show");
           downloadBtn.disabled = false;
         }
       } catch (error) {
-        note.textContent = error?.message || String(error);
+        note.textContent = nativeConnectionMessage(error?.message || String(error));
         note.classList.add("show");
         downloadBtn.disabled = false;
       }
