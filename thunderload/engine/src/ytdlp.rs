@@ -1382,7 +1382,7 @@ pub async fn inspect_page_with(
     drop(cookies);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("{}", failure_label(&stderr)));
+        return Err(YtDlpFailure::from_stderr(&stderr).into());
     }
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)
         .or_else(|_| {
@@ -1701,6 +1701,72 @@ pub fn failure_label(stderr: &str) -> &'static str {
     }
     "The download helper reported an error. Try again, or update it from Settings."
 }
+
+/// Cap for the raw detail carried with a yt-dlp failure: long enough
+/// to name the cause (a TLS error, a DNS failure, HTTP 429), short
+/// enough to render under the label.
+pub const YTDLP_DETAIL_MAX_CHARS: usize = 500;
+
+/// The one raw line of yt-dlp stderr that names the failure, for the
+/// detail channel. yt-dlp stderr usually opens with WARNING lines,
+/// so the last ERROR line wins; without one, the last non-empty line
+/// does. Whitespace is collapsed to one line and the result is capped
+/// at YTDLP_DETAIL_MAX_CHARS. Empty when stderr said nothing.
+pub fn stderr_detail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let picked = lines
+        .iter()
+        .rev()
+        .find(|line| line.to_ascii_lowercase().contains("error"))
+        .or_else(|| lines.last());
+    let Some(line) = picked else {
+        return String::new();
+    };
+    let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(YTDLP_DETAIL_MAX_CHARS).collect()
+}
+
+/// A yt-dlp failure carrying both the plain-language label (Display)
+/// and the raw stderr detail. anyhow's Display shows only the
+/// outermost context, so a bare anyhow!("{label}") dropped the
+/// stderr entirely: TLS, DNS, HTTP 429/500, age-gate, geo-block and
+/// cookie failures all collapsed to one generic line. The label is
+/// unchanged (failure_label stays); the detail rides alongside it
+/// and the host forwards it as a separate `detail` field.
+pub struct YtDlpFailure {
+    pub label: &'static str,
+    pub detail: String,
+}
+
+impl YtDlpFailure {
+    pub fn from_stderr(stderr: &str) -> Self {
+        Self {
+            label: failure_label(stderr),
+            detail: stderr_detail(stderr),
+        }
+    }
+}
+
+impl std::fmt::Display for YtDlpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label)
+    }
+}
+
+impl std::fmt::Debug for YtDlpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YtDlpFailure")
+            .field("label", &self.label)
+            .field("detail", &self.detail)
+            .finish()
+    }
+}
+
+impl std::error::Error for YtDlpFailure {}
 
 /// Parse one yt-dlp progress line. With `--progress-template` the
 /// line is `download: 45.2%|123456|234567|1.23MiB/s|00:30`. Anything
@@ -2119,11 +2185,16 @@ async fn finish_download(
         stderr_task,
     )
     .await;
+    // The 500 ms drain cap can truncate the stderr (see the note
+    // above): a truncated-but-present detail is acceptable, the
+    // label is what the user acts on and the detail only names the
+    // cause. The drain is never unbounded: an orphaned child holding
+    // the pipe open must not wedge the return.
     let stderr = stderr_text
         .lock()
         .map(|text| text.clone())
         .unwrap_or_default();
-    Err(anyhow!("{}", failure_label(&stderr)))
+    Err(YtDlpFailure::from_stderr(&stderr).into())
 }
 
 /// Media containers yt-dlp can produce for a download. Sibling files
@@ -2312,6 +2383,41 @@ mod tests {
         // Total unknown: yt-dlp can report a bare downloaded count.
         let no_total = parse_progress_line("download: 10.0%|500|").unwrap();
         assert_eq!(no_total.total, None);
+    }
+
+    #[test]
+    fn stderr_detail_picks_last_error_line_and_caps() {
+        // WARNING lines open the stderr; the real failure is the
+        // last ERROR line, and it is what the detail must carry.
+        let detail = stderr_detail(
+            "WARNING: [youtube] abc: falling back to the generic extractor\nERROR: [youtube] abc: Unable to download API page: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n",
+        );
+        assert!(detail.contains("CERTIFICATE_VERIFY_FAILED"), "detail lost the cause: {detail}");
+        assert!(!detail.contains("falling back"), "detail picked a WARNING line: {detail}");
+        assert!(!detail.contains('\n'), "detail must be one line: {detail}");
+        // No ERROR line: the last non-empty line is the detail.
+        assert_eq!(stderr_detail("WARNING: something odd\n"), "WARNING: something odd");
+        assert_eq!(stderr_detail(""), "");
+        assert_eq!(stderr_detail("  \n  \n"), "");
+        // Capped at 500 chars.
+        let long = format!("ERROR: {}", "x".repeat(2000));
+        assert_eq!(stderr_detail(&long).chars().count(), YTDLP_DETAIL_MAX_CHARS);
+    }
+
+    #[test]
+    fn ytdlp_failure_keeps_label_and_carries_detail() {
+        let failure = YtDlpFailure::from_stderr(
+            "ERROR: HTTP Error 429: Too Many Requests",
+        );
+        // Display is the label only, so every existing to_string()
+        // caller keeps reading the label.
+        assert_eq!(failure.to_string(), failure_label("ERROR: HTTP Error 429: Too Many Requests"));
+        assert!(failure.detail.contains("429"), "detail lost the status: {}", failure.detail);
+        // The failure survives anyhow: the host downcasts it back out.
+        let error = anyhow::Error::new(YtDlpFailure::from_stderr("ERROR: HTTP Error 429: Too Many Requests"));
+        let back = error.downcast_ref::<YtDlpFailure>().expect("downcast lost the failure");
+        assert!(back.detail.contains("429"));
+        assert_eq!(error.to_string(), failure_label("ERROR: HTTP Error 429: Too Many Requests"));
     }
 
     #[test]

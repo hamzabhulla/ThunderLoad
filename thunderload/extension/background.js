@@ -82,12 +82,36 @@ async function getActiveTab() {
 // surfaces this error instead, pointing at the desktop app's
 // one-time Browser setup (the setup steps themselves live in the
 // desktop app, not here).
+// X3: one "not connected" string used to cover five unrelated
+// causes (permission gate, host not found, forbidden extension ID,
+// host died, timeout), so the user could not tell which one had
+// happened. Each cause gets its own plain, actionable message.
+// The messages name the cause and the next step, nothing else.
 const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
+const NATIVE_CONNECTION_MESSAGES = {
+  permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+  forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
+  died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
+  timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
+};
+function nativeConnectionCause(message) {
+  const text = String(message || "");
+  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+  if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
+  if (/forbidden/i.test(text)) return "forbidden";
+  if (/native host has exited|native host disconnected/i.test(text)) return "died";
+  if (/timed out/i.test(text)) return "timeout";
+  if (/disconnected/i.test(text)) return "died";
+  return null;
+}
 function isNativeConnectionError(message) {
   return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(message) {
   const text = String(message || "");
+  const cause = nativeConnectionCause(text);
+  if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
   return isNativeConnectionError(text) ? NATIVE_NOT_CONNECTED_ERROR : text;
 }
 
@@ -370,7 +394,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // it while the app is not connected. Anything else keeps the
     // not-connected error.
     if (mayBrowserFallback(url)) return browserFallbackDownload(url, name);
-    return { ok: false, error: NATIVE_NOT_CONNECTED_ERROR };
+    return { ok: false, error: NATIVE_CONNECTION_MESSAGES.permission };
   }
   // Slice 3 (PR-3): the inspect is skipped only when a variant is
   // already chosen, or on an explicit "Download anyway"
@@ -798,7 +822,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     requestNative("video.inspect", { url: message.url, referer: message.pageUrl || "" }).then((result) => {
       sendResponse(result?.ok
         ? { ok: true, variants: Array.isArray(result.data?.variants) ? result.data.variants : [] }
-        : { ok: false, error: result?.error || "The desktop engine could not inspect this stream." });
+        : { ok: false, error: nativeErrorMessage(result?.error || "The desktop engine could not inspect this stream."), detail: result?.detail || null });
     });
     return true;
   }
@@ -836,7 +860,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // requestNative; only the referer was missing here.)
       const result = await requestNative("ytdlp.inspect", { url: pageUrl, referer: pageUrl }, 90000);
       if (!result?.ok) {
-        sendResponse({ ok: false, error: result?.error || "yt-dlp could not inspect this page.", toolsMissing: normalizeMissingTool(result?.toolsMissing) });
+        sendResponse({ ok: false, error: nativeErrorMessage(result?.error || "yt-dlp could not inspect this page."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
         return;
       }
       const variants = Array.isArray(result.data?.variants) ? result.data.variants : [];
@@ -869,7 +893,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const result = await requestNative("ytdlp.inspect", { url: pageUrl, referer: pageUrl, generic: true }, 90000);
       if (!result?.ok) {
-        sendResponse({ ok: false, error: result?.error || "yt-dlp could not inspect this page.", toolsMissing: normalizeMissingTool(result?.toolsMissing) });
+        sendResponse({ ok: false, error: nativeErrorMessage(result?.error || "yt-dlp could not inspect this page."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
         return;
       }
       const variants = Array.isArray(result.data?.variants) ? result.data.variants : [];
@@ -897,7 +921,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (jobId && typeof senderTabId === "number") jobTabById.set(jobId, senderTabId);
       sendResponse(result?.ok
         ? { ok: true, jobId, message: result.message || "Download started in ThunderLoad." }
-        : { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download.") });
+        : { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null });
     });
     return true;
   }

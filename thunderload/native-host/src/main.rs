@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
 use serde_json::{json, Value};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::{mpsc, watch}};
-use thunderload_engine::{check_ytdlp_update, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable, ensure_tool, error_text, hls_output_extension, hls_work_dir, inspect_page_with, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, set_ffmpeg_override, tool_status, tools_dir, DownloadControl, DownloadOutcome, GlobalRateLimiter, HlsSelection, SessionHeaders, ToolDownloadProgress, ToolsMissing, YtDlpTool, DEFAULT_RESUMABLE_CONNECTIONS};
+use thunderload_engine::{check_ytdlp_update, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable, ensure_tool, error_detail, error_text, hls_output_extension, hls_work_dir, inspect_page_with, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, set_ffmpeg_override, tool_status, tools_dir, DownloadControl, DownloadOutcome, GlobalRateLimiter, HlsSelection, SessionHeaders, ToolDownloadProgress, ToolsMissing, YtDlpTool, DEFAULT_RESUMABLE_CONNECTIONS};
 
 const MAX_INCOMING_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_OUTGOING_MESSAGE: usize = 1024 * 1024;
@@ -56,6 +56,18 @@ async fn write_message<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: 
     writer.write_all(&body).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Error response for one native request: `error` is the plain
+/// label, `detail` (when present) is the raw underlying cause from
+/// the engine, capped at 500 chars. Additive only: older extensions
+/// ignore the extra field, newer ones render it under the label.
+fn error_response(id: &str, error: &anyhow::Error) -> Value {
+    let mut response = json!({"id": id, "ok": false, "error": error.to_string()});
+    if let Some(detail) = error_detail(error) {
+        response["detail"] = json!(detail);
+    }
+    response
 }
 
 fn output_name(value: Option<&Value>, fallback: &str) -> String {
@@ -550,7 +562,7 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move {
                     match inspect_video(&url, session.as_ref()).await {
                         Ok(variants) => { let _ = tx.send(json!({"id": id, "ok": true, "data": {"variants": variants}})); }
-                        Err(error) => { let _ = tx.send(json!({"id": id, "ok": false, "error": error.to_string()})); }
+                        Err(error) => { let _ = tx.send(error_response(&id, &error)); }
                     }
                 });
             }
@@ -774,7 +786,7 @@ async fn main() -> Result<()> {
                         match hls_output_extension(&master_url, &selection, session.as_ref()).await {
                             Ok(extension) => extension,
                             Err(error) => {
-                                let _ = tx.send(json!({"id": id, "ok": false, "error": error.to_string()}));
+                                let _ = tx.send(error_response(&id, &error));
                                 return;
                             }
                         }
@@ -1228,9 +1240,11 @@ async fn main() -> Result<()> {
                         Err(error) => {
                             if let Some(missing) = error.downcast_ref::<ToolsMissing>() {
                                 let tools: Vec<&str> = missing.tools.iter().map(|tool| tool.id()).collect();
-                                let _ = tx.send(json!({"id": id, "ok": false, "toolsMissing": tools, "error": error.to_string()}));
+                                let mut response = error_response(&id, &error);
+                                response["toolsMissing"] = json!(tools);
+                                let _ = tx.send(response);
                             } else {
-                                let _ = tx.send(json!({"id": id, "ok": false, "error": error.to_string()}));
+                                let _ = tx.send(error_response(&id, &error));
                             }
                         }
                     }
@@ -1287,9 +1301,11 @@ async fn main() -> Result<()> {
                         Err(error) => {
                             if let Some(missing) = error.downcast_ref::<ToolsMissing>() {
                                 let tools: Vec<&str> = missing.tools.iter().map(|tool| tool.id()).collect();
-                                let _ = tx.send(json!({"id": id, "ok": false, "toolsMissing": tools, "error": error.to_string()}));
+                                let mut response = error_response(&id, &error);
+                                response["toolsMissing"] = json!(tools);
+                                let _ = tx.send(response);
                             } else {
-                                let _ = tx.send(json!({"id": id, "ok": false, "error": error.to_string()}));
+                                let _ = tx.send(error_response(&id, &error));
                             }
                         }
                     }
@@ -1437,11 +1453,21 @@ async fn main() -> Result<()> {
                                 state = load_native_job_state(&job_id, state).await;
                                 state["status"] = json!("Failed");
                                 state["error"] = json!(error_text(&error));
+                                // Detail rides beside the label, never in
+                                // place of it: state["detail"] stays the
+                                // phase text ("Download interrupted...").
+                                if let Some(detail) = error_detail(&error) {
+                                    state["errorDetail"] = json!(detail);
+                                }
                                 state["detail"] = json!("Download interrupted · partial files kept");
                                 state["targetPath"] = json!(target.to_string_lossy().to_string());
                                 state["updatedAt"] = json!(timestamp_ms());
                                 let _ = save_native_job_state(&state).await;
-                                let _ = tx.send(json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)}));
+                                let mut error_event = json!({"event": "download.error", "jobId": job_id, "error": error_text(&error)});
+                                if let Some(detail) = error_detail(&error) {
+                                    error_event["detail"] = json!(detail);
+                                }
+                                let _ = tx.send(error_event);
                                 match wait_native_job_control(&mut control_rx, &mut state, false).await {
                                     Some(DownloadControl::Running) => {
                                         state["status"] = json!("Downloading");
