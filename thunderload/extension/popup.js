@@ -45,6 +45,10 @@ let ytdlpInspecting = false;
 // text is what the host returned; a later successful inspect (or
 // the generic fallback finding formats) clears it.
 let ytdlpInspectError = null;
+// X4: the raw detail for the inspect failure above (one yt-dlp
+// stderr line, capped in the engine), rendered under the label on
+// the card. Null when the host sent no detail.
+let ytdlpInspectDetail = null;
 let ytdlpToolsMissing = null;
 let ytdlpDenoMissing = false;
 let ytdlpGeneric = false;
@@ -79,11 +83,36 @@ const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 // one-time Browser setup (the setup steps themselves live in the
 // desktop app, not here).
 const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
+// X3: same cause split as background.js. One generic string hid
+// whether the permission, the host registration, the extension ID,
+// a dead host, or a timeout was the cause. Keep the two copies in
+// sync; the popup maps what it receives, the background maps what
+// it sends, and a message already mapped matches no cause pattern,
+// so double-mapping is a no-op.
+const NATIVE_CONNECTION_MESSAGES = {
+  permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+  forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
+  died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
+  timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
+};
+function nativeConnectionCause(message) {
+  const text = String(message || "");
+  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+  if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
+  if (/forbidden/i.test(text)) return "forbidden";
+  if (/native host has exited|native host disconnected/i.test(text)) return "died";
+  if (/timed out/i.test(text)) return "timeout";
+  if (/disconnected/i.test(text)) return "died";
+  return null;
+}
 function isNativeConnectionError(message) {
   return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(error) {
   const text = error?.message || String(error || "");
+  const cause = nativeConnectionCause(text);
+  if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
   return isNativeConnectionError(text) ? NATIVE_NOT_CONNECTED_ERROR : text;
 }
 
@@ -124,6 +153,12 @@ let nativeWaiting = false;
 let nativeWaitingTimer = null;
 let lastPingStartedAt = 0;
 let pingRun = 0;
+// M1: the cause of the last settled ping failure, from the X3 split
+// (permission, not-found, forbidden, died, timeout), or null when
+// the failure carried no classifiable cause. The note names this
+// cause instead of saying "reconnecting" for a host that was never
+// registered, where retrying can never succeed.
+let nativeFailureCause = null;
 function pingNative() {
   lastPingStartedAt = Date.now();
   const run = ++pingRun;
@@ -135,6 +170,7 @@ function pingNative() {
         if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
         nativeWaiting = false;
         nativeReconnecting = false;
+        nativeFailureCause = null;
         nativePermissionGranted = true;
         render();
       }
@@ -143,10 +179,10 @@ function pingNative() {
   );
   return Promise.race([
     pingPromise.then(
-      (result) => ({ ok: !!result?.ok, timedOut: false }),
-      () => ({ ok: false, timedOut: false })
+      (result) => ({ ok: !!result?.ok, timedOut: false, cause: result?.ok ? null : nativeConnectionCause(result?.error || ""), error: result?.error || null }),
+      (error) => ({ ok: false, timedOut: false, cause: nativeConnectionCause(error?.message || ""), error: error?.message || null })
     ),
-    new Promise((resolve) => setTimeout(() => resolve({ ok: false, timedOut: true }), PING_TIMEOUT_MS))
+    new Promise((resolve) => setTimeout(() => resolve({ ok: false, timedOut: true, cause: null, error: null }), PING_TIMEOUT_MS))
   ]);
 }
 // Clear a pending waiting state (the ping definitively failed,
@@ -163,6 +199,7 @@ function clearPingWaiting() {
 function notePingWaiting() {
   nativeWaiting = true;
   nativeReconnecting = false;
+  nativeFailureCause = null;
   nativePermissionGranted = false;
   render();
   if (nativeWaitingTimer) clearTimeout(nativeWaitingTimer);
@@ -170,6 +207,9 @@ function notePingWaiting() {
   nativeWaitingTimer = setTimeout(() => {
     nativeWaiting = false;
     nativeReconnecting = true;
+    // M6: the background's own 30 s timeout has now elapsed, so a
+    // host that still has not answered is a timeout, not a mystery.
+    nativeFailureCause = "timeout";
     render();
   }, remaining);
 }
@@ -287,22 +327,29 @@ function appendNativePermissionNote() {
     sourceList.append(note);
     return;
   }
-  // The desktop app is not answering (host not found, host died,
-  // or the 30 s wait settled). Say so plainly and offer a retry
-  // (which re-pings), not another permission prompt.
+  // M1: the note names the actual failure (nativeFailureCause,
+  // from the X3 split) instead of "reconnecting" for every cause.
+  // A host that was never registered cannot be fixed by retrying,
+  // so not-found and forbidden point at Settings and offer only a
+  // re-check after setup; died and timeout offer a retry. A
+  // permission failure falls through to the permission note below:
+  // the fix is a grant, not a retry.
   if (nativeReconnecting) {
-    const note = el("div", "intercept-note", "ThunderLoad desktop app is not answering. Tap Retry if it doesn't connect in a few seconds.");
-    const button = el("button", "primary primary-btn", "Retry connection");
-    button.style.marginTop = "8px";
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      await scanActiveTab();
-    });
-    note.append(button);
-    sourceList.append(note);
-    return;
+    if (nativeFailureCause !== "permission") {
+      const causeText = nativeFailureCause ? NATIVE_CONNECTION_MESSAGES[nativeFailureCause] : null;
+      const note = el("div", "intercept-note", causeText || "ThunderLoad desktop app is not answering. Tap Retry if it doesn't connect in a few seconds.");
+      const button = el("button", "primary primary-btn", nativeFailureCause === "not-found" || nativeFailureCause === "forbidden" ? "Check again" : "Retry connection");
+      button.style.marginTop = "8px";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        await scanActiveTab();
+      });
+      note.append(button);
+      sourceList.append(note);
+      return;
+    }
   }
-  const note = el("div", "intercept-note", "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.");
+  const note = el("div", "intercept-note", NATIVE_CONNECTION_MESSAGES.permission);
   const button = el("button", "primary primary-btn", "Connect desktop app");
   button.style.marginTop = "8px";
   button.addEventListener("click", async () => {
@@ -318,6 +365,7 @@ function appendNativePermissionNote() {
       if (ping?.ok) {
         nativePermissionGranted = true;
         nativeReconnecting = false;
+        nativeFailureCause = null;
         showToast("Connected to ThunderLoad desktop app.");
         await scanActiveTab();
       } else if (ping?.timedOut) {
@@ -331,9 +379,11 @@ function appendNativePermissionNote() {
       } else {
         // The ping settled as a failure (host not found, or the
         // send failed outright). Final, same as base: reconnecting
-        // with Retry right away, no 30 s wait.
+        // with Retry right away, no 30 s wait. The note names the
+        // cause (M1) instead of a bare "reconnecting".
         nativeReconnecting = true;
         nativePermissionGranted = false;
+        nativeFailureCause = ping?.cause || null;
         showToast("Could not reach the desktop app.");
         render();
       }
@@ -485,9 +535,12 @@ function renderYtDlpCard() {
   }
   // PR 2: the inspect failed and the generic fallback found nothing
   // either. Keep the host's error text on the card instead of the
-  // generic "No downloadable formats" line.
+  // generic "No downloadable formats" line. X4: the raw detail
+  // rides under the label on its own line, so a TLS, DNS, or 429
+  // failure does not read the same as any other failure.
   if (ytdlpInspectError) {
     card.append(el("div", "ytdlp-note", ytdlpInspectError));
+    if (ytdlpInspectDetail) card.append(el("div", "ytdlp-note", ytdlpInspectDetail));
     sourceList.append(card);
     return;
   }
@@ -584,13 +637,20 @@ async function startYtDlpVariant(variant) {
 async function inspectYtDlpPage() {
   ytdlpInspecting = true;
   ytdlpInspectError = null;
+  ytdlpInspectDetail = null;
   try {
     const result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT", pageUrl, tabId: activeTabId });
     if (!result?.ok) {
       ytdlpToolsMissing = normalizeMissingTool(result?.toolsMissing);
       // PR 2: keep the host's error text for the card instead of a
       // toast that vanishes while the card says something else.
-      if (!ytdlpToolsMissing) ytdlpInspectError = result?.error || "Could not inspect this page.";
+      // X3: the error is mapped to its cause here (the background
+      // maps it too; double-mapping is a no-op). X4: the detail
+      // rides alongside it for the card.
+      if (!ytdlpToolsMissing) {
+        ytdlpInspectError = nativeErrorMessage(result?.error || "Could not inspect this page.");
+        ytdlpInspectDetail = result?.detail || null;
+      }
       ytdlpVariants = null;
       ytdlpGeneric = false;
       // Slice 6 fix (MINOR 1): the normal inspect found nothing
@@ -605,6 +665,7 @@ async function inspectYtDlpPage() {
       ytdlpTitle = result.title || "";
       ytdlpToolsMissing = null;
       ytdlpInspectError = null;
+      ytdlpInspectDetail = null;
       ytdlpGeneric = false;
       if (!variants.length) void inspectGenericPage(++genericInspectRun);
       else void checkYtDlpDeno();
@@ -612,6 +673,7 @@ async function inspectYtDlpPage() {
   } catch (error) {
     // PR 2: same persistent treatment for a thrown inspect failure.
     ytdlpInspectError = nativeErrorMessage(error);
+    ytdlpInspectDetail = null;
     ytdlpVariants = null;
     ytdlpGeneric = false;
     // A failed inspect is not the end — try the GenericIE fallback.
@@ -738,6 +800,7 @@ async function scanActiveTab() {
   // PR 2: a fresh scan clears the previous inspect error; a new
   // failure sets it again from the fresh result.
   ytdlpInspectError = null;
+  ytdlpInspectDetail = null;
   rescanBtn.disabled = true;
   sourceList.replaceChildren(el("div", "empty", "Scanning this tab…"));
   try {
@@ -757,17 +820,19 @@ async function scanActiveTab() {
     if (nativePermissionGranted) {
       try {
         const ping = await pingNative();
-        if (ping?.ok) nativeReconnecting = false;
+        if (ping?.ok) { nativeReconnecting = false; nativeFailureCause = null; }
         else if (ping?.timedOut) notePingWaiting();
-        else { clearPingWaiting(); nativePermissionGranted = false; nativeReconnecting = true; }
-      } catch (_) {
+        else { clearPingWaiting(); nativePermissionGranted = false; nativeReconnecting = true; nativeFailureCause = ping?.cause || null; }
+      } catch (error) {
         clearPingWaiting();
         nativePermissionGranted = false;
         nativeReconnecting = true;
+        nativeFailureCause = nativeConnectionCause(error?.message || "") || null;
       }
     } else {
       clearPingWaiting();
       nativeReconnecting = false;
+      nativeFailureCause = null;
     }
     if (run !== scanRun) return;
     const result = await api.runtime.sendMessage({ type: "GET_ACTIVE_SOURCES" });
@@ -843,6 +908,7 @@ async function inspectGenericPage(run) {
     // PR 2: the generic fallback found formats, so the earlier
     // inspect error no longer applies.
     ytdlpInspectError = null;
+    ytdlpInspectDetail = null;
     ytdlpGeneric = true;
     render();
   } catch (_) { /* A failed generic inspect leaves the empty state. */ }

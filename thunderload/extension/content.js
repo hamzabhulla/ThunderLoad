@@ -292,6 +292,9 @@
   let panelTarget = null;
   let panelVariants = null;
   let panelInspectError = null;
+  // X4: the raw detail for the inspect failure above (one engine
+  // stderr / transport line), rendered under the label in the panel.
+  let panelInspectDetail = null;
 
   // Slice 1b follow-up: the last connect result, re-applied whenever
   // the connect fragment is rebuilt — so an in-flight inspect
@@ -312,9 +315,42 @@
   // answer when the extension ID does not match the manifest
   // (extension-ID mismatch), and "Native host has exited." is
   // Chrome's answer when the host process died. Both are
-  // connection failures, not media failures.
+  // connection failures, not media failures. The mapped X3 messages
+  // match too: the panel stores the mapped text (see
+  // nativeConnectionMessage), and the "Try again" button label
+  // below decides from it, so a mapped timeout must still read as
+  // a connection failure, not a media failure.
   function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
+    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited|needs the desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
+  }
+
+  // X3: same cause split as background.js/popup.js. One generic
+  // "not connected" string hid which of the five causes had
+  // happened. nativeConnectionMessage maps a raw failure to its
+  // cause message; a message already mapped matches no cause
+  // pattern, so double-mapping is a no-op.
+  const NATIVE_CONNECTION_MESSAGES = {
+    permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+    "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+    forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
+    died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
+    timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
+  };
+  function nativeConnectionCause(message) {
+    const text = String(message || "");
+    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+    if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
+    if (/forbidden/i.test(text)) return "forbidden";
+    if (/native host has exited|native host disconnected/i.test(text)) return "died";
+    if (/timed out/i.test(text)) return "timeout";
+    if (/disconnected/i.test(text)) return "died";
+    return null;
+  }
+  function nativeConnectionMessage(message) {
+    const text = String(message || "");
+    const cause = nativeConnectionCause(text);
+    if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
+    return text;
   }
 
   // The background reloads the extension once when it finds a worker
@@ -435,7 +471,7 @@
       panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "complete" };
       progressSection();
     } catch (error) {
-      panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "error", text: error?.message || String(error) };
+      panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
     }
   }
@@ -725,6 +761,7 @@
     panelOthers = [];
     panelVariants = [];
     panelInspectError = null;
+    panelInspectDetail = null;
     resetPanelDownloadStateFor(null);
     const panel = panelEl();
     if (!panel) return;
@@ -874,6 +911,15 @@
       empty.className = "p-empty";
       empty.textContent = panelYtDlp.error;
       panel.append(empty);
+      // X4: the raw detail (one yt-dlp stderr line) under the label,
+      // so a TLS, DNS, or 429 failure does not read the same as any
+      // other failure.
+      if (panelYtDlp.detail) {
+        const detail = document.createElement("div");
+        detail.className = "p-empty";
+        detail.textContent = panelYtDlp.detail;
+        panel.append(detail);
+      }
       // The background reloaded the extension to pick up the grant, so
       // this panel's runtime is invalidated until the page refreshes:
       // offer a refresh, not another connect that cannot go through.
@@ -949,6 +995,7 @@
     panelOthers = [];
     panelVariants = null;
     panelInspectError = null;
+    panelInspectDetail = null;
     resetPanelDownloadStateFor(location.href);
     panelYtDlp = null;
     ytdlpDenoMissing = false;
@@ -964,7 +1011,7 @@
           const missingTool = normalizeMissingTool(result?.toolsMissing);
           panelYtDlp = missingTool
             ? { toolsMissing: missingTool }
-            : { error: result?.error || "Could not inspect this page." };
+            : { error: nativeConnectionMessage(result?.error || "Could not inspect this page."), detail: result?.detail || null };
           // Slice 6 fix (MINOR 1): the normal inspect found nothing
           // usable — try the GenericIE fallback before settling on
           // the error state. toolsMissing is the exception: generic
@@ -1001,7 +1048,8 @@
           // PR 2: keep the real failure text (e.g. the host's
           // yt-dlp error) instead of the generic string, so the
           // panel shows why the inspect failed and it stays.
-          panelYtDlp = { error: error?.message || "Could not inspect this page." };
+          // X3: a connection failure maps to its cause message.
+          panelYtDlp = { error: nativeConnectionMessage(error?.message || "Could not inspect this page.") };
           // Slice 6 fix (MINOR 1): a failed inspect is not the end —
           // try the GenericIE fallback before settling on the error.
           tryGenericInspect(target);
@@ -1056,9 +1104,9 @@
         showStatus(result.message || "Download added.");
       }
     } catch (error) {
-      panelDownloadState = { label: qualityLabel(variant), phase: "error", text: error?.message || String(error) };
+      panelDownloadState = { label: qualityLabel(variant), phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
-      else showStatus(error?.message || String(error));
+      else showStatus(nativeConnectionMessage(error?.message || String(error)));
     } finally {
       button.disabled = false;
       setPanelRowButtonsDisabled(false);
@@ -1099,6 +1147,13 @@
         empty.className = "p-empty";
         empty.textContent = panelInspectError || "No downloadable qualities are exposed.";
         list.append(empty);
+        // X4: the raw detail under the label.
+        if (panelInspectDetail) {
+          const detail = document.createElement("div");
+          detail.className = "p-empty";
+          detail.textContent = panelInspectDetail;
+          list.append(detail);
+        }
         // The reloaded note means this script's runtime is dead
         // until the page refreshes — "Download anyway" cannot go
         // through either, so it is not offered here (the Refresh
@@ -1201,6 +1256,7 @@
     panelOthers = others || [];
     panelVariants = null;
     panelInspectError = null;
+    panelInspectDetail = null;
     resetPanelDownloadStateFor(source.url);
     renderPanel();
     if (source.kind === "Direct media") return;
@@ -1224,11 +1280,13 @@
         // anyway" fallback instead of the generic empty text.
         // Do not re-open the panel if the user already closed it.
         panelVariants = [];
-        panelInspectError = !result?.ok ? (result?.error || "Could not inspect this stream.") : null;
+        panelInspectError = !result?.ok ? nativeConnectionMessage(result?.error || "Could not inspect this stream.") : null;
+        panelInspectDetail = !result?.ok ? (result?.detail || null) : null;
         if (panelEl()?.classList.contains("show")) renderPanel();
         return;
       }
       panelInspectError = null;
+      panelInspectDetail = null;
       variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
       panelVariants = variants;
       if (panelEl()?.classList.contains("show")) renderPanel();
@@ -1238,7 +1296,8 @@
       // The background reloaded the extension to pick up the grant,
       // invalidating this script's runtime: show the refresh state,
       // not the raw "Extension context invalidated" text.
-      panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : (error?.message || "Could not inspect this stream.");
+      panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : nativeConnectionMessage(error?.message || "Could not inspect this stream.");
+      panelInspectDetail = null;
       if (panelEl()?.classList.contains("show")) renderPanel();
     }
   }
@@ -1282,9 +1341,9 @@
         showStatus(result.message || "Download added.");
       }
     } catch (error) {
-      panelDownloadState = { label, phase: "error", text: error?.message || String(error) };
+      panelDownloadState = { label, phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
-      else showStatus(error?.message || String(error));
+      else showStatus(nativeConnectionMessage(error?.message || String(error)));
     } finally {
       button.disabled = false;
       setPanelRowButtonsDisabled(false);
@@ -1520,7 +1579,8 @@
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
       } else if (event.event === "download.error") {
-        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: event.error || "Download failed." };
+        // X4: the host's detail rides on the event beside the label.
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: (event.error || "Download failed.") + (event.detail ? " (" + event.detail + ")" : "") };
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
       }

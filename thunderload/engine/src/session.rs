@@ -336,6 +336,52 @@ pub fn error_text(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
+/// Raw underlying cause for a failed engine call, for the detail
+/// channel next to the plain-language label from error_text. anyhow's
+/// Display shows only the outermost context, so a probe that failed
+/// on DNS, TLS, connect-refused or timeout read as one generic
+/// "could not inspect" line. The detail is the deepest cause in the
+/// chain: the yt-dlp stderr line for a YtDlpFailure, the deepest
+/// transport error for a reqwest failure, otherwise the deepest chain
+/// entry when it differs from the outermost message. Collapsed to
+/// one line and capped at 500 chars. None when there is nothing more
+/// specific to say than the label itself.
+pub fn error_detail(error: &anyhow::Error) -> Option<String> {
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<crate::ytdlp::YtDlpFailure>() {
+            if !failure.detail.is_empty() {
+                return Some(failure.detail.clone());
+            }
+        }
+        if let Some(request_error) = cause.downcast_ref::<reqwest::Error>() {
+            let mut current: &dyn std::error::Error = request_error;
+            while let Some(source) = current.source() {
+                current = source;
+            }
+            let text = truncate_detail_text(&current.to_string());
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    let causes: Vec<_> = error.chain().collect();
+    if causes.len() > 1 {
+        let deepest = truncate_detail_text(&causes[causes.len() - 1].to_string());
+        if !deepest.is_empty() && deepest != truncate_detail_text(&error.to_string()) {
+            return Some(deepest);
+        }
+    }
+    None
+}
+
+fn truncate_detail_text(text: &str) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .chars()
+        .take(crate::ytdlp::YTDLP_DETAIL_MAX_CHARS)
+        .collect()
+}
+
 /// Plain-language labels for the failure shapes whose cause is known
 /// (Slice 6), checked after auth. A 404 is a gone file, a 416 is a
 /// resume the server will not honour, a 5xx is the server's fault, and
@@ -587,6 +633,28 @@ mod tests {
             user_agent: Some("Mozilla/5.0 (test)".to_string()),
             origin: Some("https://example.com".to_string()),
         }
+    }
+
+    #[test]
+    fn error_detail_keeps_ytdlp_stderr_and_deepest_cause() {
+        // A yt-dlp failure: the detail is the stderr line, not the label.
+        let error = anyhow::Error::new(crate::ytdlp::YtDlpFailure::from_stderr(
+            "ERROR: [youtube] abc: Unable to download API page: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed",
+        ));
+        let detail = error_detail(&error).expect("no detail for a yt-dlp failure");
+        assert!(detail.contains("CERTIFICATE_VERIFY_FAILED"), "detail: {detail}");
+        assert_ne!(detail, error.to_string(), "detail must not be the label");
+        // A wrapped probe error: the deepest cause names the transport
+        // fault instead of the outermost "could not inspect" context.
+        let chained = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "dns error: failed to lookup address information",
+        ))
+        .context("Could not inspect the URL response headers with HEAD or a one-byte GET");
+        let detail = error_detail(&chained).expect("no detail for a chained probe error");
+        assert!(detail.contains("dns error"), "detail: {detail}");
+        // A bare message with no chain has no detail beyond itself.
+        assert_eq!(error_detail(&anyhow!("boom")), None);
     }
 
     #[test]
