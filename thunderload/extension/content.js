@@ -54,6 +54,31 @@
     const normalized = Array.isArray(tool) ? (tool[0] || "ytdlp") : tool;
     return normalized === "deno" ? "Deno" : "yt-dlp";
   }
+  // X7: every awaited runtime.sendMessage races against a timeout
+  // (same shape as popup.js pingNative's 5 s race). A background
+  // that never answers, a stuck worker or a dead listener, used to
+  // hang the UI on "Getting formats…", "Checking qualities…" or a
+  // disabled Download button forever. Each call passes the
+  // background's own timeout for that call plus margin, so the
+  // background's own answer (including its timeout error) normally
+  // wins; this race only fires when no answer comes at all. The
+  // error text carries "timed out", so the cause mapping below
+  // turns it into the timeout message. Fire-and-forget sends
+  // (VIDEO_SOURCES_FOUND, GET_INTERCEPT_STATUS, manual page) are
+  // not awaited anywhere, so they need no race.
+  function sendMessageTimeout(message, timeoutMs) {
+    let send;
+    try {
+      send = api.runtime.sendMessage(message);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    send.catch(() => {});
+    return Promise.race([
+      send,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("ThunderLoad timed out waiting for the desktop app.")), timeoutMs))
+    ]);
+  }
   // The grabber caps at 100 items per page (same cap as the engine);
   // `truncated` tells the popup the page held more.
   const MAX_FOUND = 100;
@@ -454,18 +479,19 @@
     progressSection();
     try {
       if (subtitle.format === "m3u8") {
-        const result = await api.runtime.sendMessage({
+        // X7: background waits 30 s for a native call; 45 s here.
+        const result = await sendMessageTimeout({
           type: "NATIVE_REQUEST",
           action: "hls.subtitles.download",
           payload: { playlistUrl: subtitle.url, url: subtitle.url, filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + ".vtt"), referer: location.href }
-        });
+        }, 45000);
         if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
       } else {
-        const result = await api.runtime.sendMessage({
+        const result = await sendMessageTimeout({
           type: "BROWSER_DOWNLOAD",
           url: subtitle.url,
           filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + "." + (subtitle.format || "vtt"))
-        });
+        }, 30000);
         if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
       }
       panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "complete" };
@@ -620,6 +646,53 @@
   let panelDownloadState = null; // { label, percent, downloaded, total, phase, text } | null
   let panelDownloadSource = null; // URL of the download the panel is tracking, or null
 
+  // X6: watchdog for a panel download gone quiet. A download that
+  // started sets phase "preparing" and only a matching NATIVE_EVENT
+  // ever moves it; a service-worker restart wipes the background's
+  // jobTabById, after which no progress, complete or error event
+  // ever reaches the panel, so it sat on "Preparing download…"
+  // forever. The timer arms while a tracked download is in flight
+  // and resets on every progress event (see progressSection and the
+  // NATIVE_EVENT handler); a full silence window fires the
+  // re-check below instead of erroring outright.
+  let panelDownloadWatchdogTimer = null;
+  const PANEL_DOWNLOAD_SILENCE_MS = 30000;
+  function syncPanelDownloadWatchdog() {
+    clearTimeout(panelDownloadWatchdogTimer);
+    panelDownloadWatchdogTimer = null;
+    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadJobId) {
+      panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
+    }
+  }
+  async function onPanelDownloadSilent() {
+    panelDownloadWatchdogTimer = null;
+    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || !panelDownloadJobId) return;
+    const jobId = panelDownloadJobId;
+    // Re-check with the background: a download the worker still
+    // tracks is alive (slow start, big file), so the wait
+    // continues. One the worker lost, a worker restart wiped
+    // jobTabById or the terminal event never arrived, can never
+    // report into this panel again, so the panel says so instead
+    // of sitting on "Preparing download…" forever.
+    let tracked = false;
+    try {
+      const status = await sendMessageTimeout({ type: "GET_DOWNLOAD_STATUS", jobId }, 10000);
+      tracked = status?.tracked === true;
+    } catch (_) {
+      // The background itself did not answer: the worker is gone,
+      // so the job is lost with it.
+      tracked = false;
+    }
+    if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadJobId !== jobId) return;
+    if (tracked) {
+      panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
+    } else {
+      panelDownloadJobId = null;
+      panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: "Download interrupted. ThunderLoad lost track of this download, so its progress stopped. Check the desktop app for the file, then try again if it is not there." };
+      if (isPanelOpen()) progressSection();
+    }
+  }
+
   // Slice 5 fix: progress state belongs to one download on one
   // source. A terminal state (complete/error) never carries over to
   // the next panel open, and an in-flight download's progress never
@@ -670,6 +743,9 @@
   // whole panel. Returns the section, or null when no download is
   // in flight for this panel.
   function progressSection() {
+    // X6: progressSection runs after every state change, so this
+    // is the one place the watchdog stays in sync with the state.
+    syncPanelDownloadWatchdog();
     const panel = panelEl();
     if (!panel) return null;
     let section = panel.querySelector(".p-progress");
@@ -728,7 +804,10 @@
       connect.disabled = true;
       note.classList.remove("show");
       try {
-        const result = await api.runtime.sendMessage({ type: "REQUEST_NATIVE_PERMISSION" });
+        // X7: a permission prompt waits on the user, so this race
+        // is long; it only fires when the background itself never
+        // answers.
+        const result = await sendMessageTimeout({ type: "REQUEST_NATIVE_PERMISSION" }, 120000);
         if (result?.granted) {
           applyConnectNote(CONNECTED_NOTE);
           if (typeof onGranted === "function") onGranted();
@@ -789,7 +868,8 @@
     const inspectedUrl = location.href;
     let result;
     try {
-      result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT_GENERIC", pageUrl: inspectedUrl });
+      // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+      result = await sendMessageTimeout({ type: "YTDLP_INSPECT_GENERIC", pageUrl: inspectedUrl }, 100000);
     } catch (_) { return; }
     if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target || panelPrimary !== null || !panelEl()?.classList.contains("show")) return;
     if (!result?.ok) return;
@@ -857,7 +937,8 @@
       downloadBtn.disabled = true;
       note.classList.remove("show");
       try {
-        const result = await api.runtime.sendMessage({ type: "YTDLP_ENSURE_TOOL", tool: toolId });
+        // X7: background waits 600 s for a tool download; 630 s here.
+        const result = await sendMessageTimeout({ type: "YTDLP_ENSURE_TOOL", tool: toolId }, 630000);
         if (result?.ok) {
           if (typeof onDone === "function") onDone();
         } else {
@@ -1008,7 +1089,8 @@
     const inspectedUrl = location.href;
     (async () => {
       try {
-        const result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT", pageUrl: inspectedUrl });
+        // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+        const result = await sendMessageTimeout({ type: "YTDLP_INSPECT", pageUrl: inspectedUrl }, 100000);
         if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target || !panelEl()?.classList.contains("show")) return;
         if (!result?.ok) {
           const missingTool = normalizeMissingTool(result?.toolsMissing);
@@ -1033,7 +1115,8 @@
             // means YouTube fell back to fewer formats — offer the
             // download right here instead of failing silently.
             try {
-              const toolStatus = await api.runtime.sendMessage({ type: "YTDLP_TOOLS_STATUS" });
+              // X7: background waits 30 s for a native call; 45 s here.
+              const toolStatus = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
               if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
               if (toolStatus?.ok && toolStatus.deno && toolStatus.deno.present === false) ytdlpDenoMissing = true;
             } catch (_) { /* Tools status is best-effort here. */ }
@@ -1092,12 +1175,13 @@
         ? variant.representationId + "+" + variant.audioRepresentationId
         : variant.representationId;
       const filename = panelYtDlp?.title ? panelYtDlp.title + ".mp4" : "video.mp4";
-      const result = await api.runtime.sendMessage({
+      // X7: background waits 30 s for a native call; 45 s here.
+      const result = await sendMessageTimeout({
         type: "YTDLP_DOWNLOAD",
         pageUrl: location.href,
         formatSelector,
         filename
-      });
+      }, 45000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       panelDownloadJobId = result.jobId || null;
       if (!panelDownloadJobId) {
@@ -1268,11 +1352,12 @@
 
   async function inspectPanelVariants(source, target) {
     try {
-      const result = await api.runtime.sendMessage({
+      // X7: background waits 30 s for a native call; 45 s here.
+      const result = await sendMessageTimeout({
         type: "INSPECT_MEDIA",
         url: source.url,
         pageUrl: location.href
-      });
+      }, 45000);
       // The user may have switched sources while inspecting.
       if (panelPrimary !== source) return;
       const variants = (result?.variants || []).filter((item) => item?.downloadable && item?.url);
@@ -1319,7 +1404,9 @@
     button.disabled = true;
     setPanelRowButtonsDisabled(true);
     try {
-      const result = await api.runtime.sendMessage({
+      // X7: quickDownloadMedia can run two 30 s native calls back
+      // to back (inspect, then start), so 75 s here.
+      const result = await sendMessageTimeout({
         type: "QUICK_DOWNLOAD_MEDIA",
         url: source.url,
         kind: source.kind,
@@ -1327,7 +1414,7 @@
         forceDirect: !!source.forceDirect,
         pageUrl: location.href,
         filename: target.getAttribute("data-filename") || ""
-      });
+      }, 75000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       panelDownloadJobId = result.jobId || null;
       if (result.browserDownload) {
@@ -1545,6 +1632,21 @@
       sendResponse({ sources: Array.from(found.values()), truncated });
       return false;
     }
+    // X6: the host died (the background broadcasts this to every
+    // tab on disconnect; runtime.sendMessage alone never reaches
+    // content scripts). A download still in flight can never
+    // report progress now, so clear it to a real error instead of
+    // leaving "Preparing download…" on screen. A download that
+    // already settled (complete/error) is untouched, and a tracked
+    // job already got its download.error event just before this.
+    if (message?.type === "NATIVE_DISCONNECTED") {
+      if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error") {
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: NATIVE_CONNECTION_MESSAGES.died };
+        panelDownloadJobId = null;
+        if (isPanelOpen()) progressSection();
+      }
+      return false;
+    }
     // Slice 3: tool-download progress forwarded by the background
     // (NATIVE_EVENT from the native host's ytdlp.tool_progress).
     // The line names the tool, per the FINAL requirement.
@@ -1577,15 +1679,20 @@
           phase: "downloading"
         };
         if (isPanelOpen()) progressSection();
+        // X6: a progress event resets the silence clock even with
+        // the panel closed (progressSection above only runs open).
+        syncPanelDownloadWatchdog();
       } else if (event.event === "download.complete") {
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "complete", percent: 100 };
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
+        syncPanelDownloadWatchdog();
       } else if (event.event === "download.error") {
         // X4: the host's detail rides on the event beside the label.
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: (event.error || "Download failed.") + (event.detail ? " (" + event.detail + ")" : "") };
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
+        syncPanelDownloadWatchdog();
       }
       return false;
     }
