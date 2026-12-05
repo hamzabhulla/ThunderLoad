@@ -17,6 +17,19 @@ const pendingRequests = new Map();
 // port disconnect) can cancel the timer instead of letting it fire
 // later against an already-resolved request.
 const pendingRequestTimers = new Map();
+// 2b: ids of requests whose caller already got a timeout answer.
+// A late reply for one of these is dropped by the port listener
+// instead of being broadcast as a NATIVE_EVENT. Bounded: once the
+// set passes the cap the oldest id is dropped, so a host that
+// never answers cannot grow it without bound.
+const timedOutRequestIds = new Set();
+const MAX_TIMED_OUT_IDS = 100;
+function noteTimedOutRequest(id) {
+  timedOutRequestIds.add(id);
+  if (timedOutRequestIds.size > MAX_TIMED_OUT_IDS) {
+    timedOutRequestIds.delete(timedOutRequestIds.values().next().value);
+  }
+}
 const jobTabById = new Map();
 const sourcesByTab = new Map();
 const truncatedByTab = new Map();
@@ -200,6 +213,13 @@ function ensureNativePort() {
   }
   nativePort = api.runtime.connectNative(HOST_NAME);
   nativePort.onMessage.addListener((message) => {
+    if (message && message.id && timedOutRequestIds.has(message.id)) {
+      // 2b: the caller already got its timeout answer and the
+      // pending entry is gone, so this reply is late. Drop it
+      // instead of broadcasting it as a NATIVE_EVENT.
+      timedOutRequestIds.delete(message.id);
+      return;
+    }
     if (message && message.id && pendingRequests.has(message.id)) {
       const resolve = pendingRequests.get(message.id);
       pendingRequests.delete(message.id);
@@ -264,20 +284,51 @@ function ensureNativePort() {
 // timer is armed here, before any of that work starts, and the
 // whole call races against it. The inner work still carries its
 // own timer, which cleans up the pending request when it fires.
+// 2b: the outer timeout used to only release the caller. The
+// inner work kept running, posted to the host anyway, and left
+// its pending request behind until the inner timer fired. The race
+// now shares a cancellation flag with the work: the timeout marks
+// the call cancelled and drops any pending request the work
+// already posted (resolving it, so no promise is left unsettled),
+// and the work checks the flag after each pre-flight await and
+// never posts once cancelled. Two limits stay, by design. The host
+// side of an already-posted request cannot be recalled, native
+// messaging has no cancel, so its late reply is dropped by the
+// port listener via timedOutRequestIds. And the pre-flight awaits
+// themselves (permissions, cookies) take no AbortSignal, so the
+// cancellation there is cooperative at the checkpoints. Either way
+// the waiting caller is released by the race and no pending
+// request or timer is left behind.
 async function requestNative(action, payload = {}, timeoutMs = 30000) {
+  const cancelState = { cancelled: false, requestId: null };
   let timer;
   const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve({ ok: false, error: "Native host timed out" }), timeoutMs);
+    timer = setTimeout(() => {
+      cancelState.cancelled = true;
+      if (cancelState.requestId) {
+        const id = cancelState.requestId;
+        if (pendingRequests.has(id)) {
+          const resolvePending = pendingRequests.get(id);
+          pendingRequests.delete(id);
+          clearTimeout(pendingRequestTimers.get(id));
+          pendingRequestTimers.delete(id);
+          noteTimedOutRequest(id);
+          resolvePending({ id, ok: false, error: "Native host timed out" });
+        }
+      }
+      resolve({ ok: false, error: "Native host timed out" });
+    }, timeoutMs);
   });
   try {
-    return await Promise.race([requestNativeWork(action, payload, timeoutMs), timeout])
+    return await Promise.race([requestNativeWork(action, payload, timeoutMs, cancelState), timeout])
       .catch((error) => ({ ok: false, error: error?.message || String(error) }));
   } finally {
     clearTimeout(timer);
   }
 }
-async function requestNativeWork(action, payload = {}, timeoutMs = 30000) {
+async function requestNativeWork(action, payload = {}, timeoutMs = 30000, cancelState = null) {
   if (!(await hasNativePermission())) return { ok: false, error: "Optional desktop-engine permission has not been granted" };
+  if (cancelState?.cancelled) return { ok: false, error: "Native host timed out" };
   // Cookie/header handoff (Slice 6): a browser-started download carries
   // the session its own URL needs — the browser's cookies for that URL
   // only, plus the browser user-agent. The referer stays a top-level
@@ -289,11 +340,21 @@ async function requestNativeWork(action, payload = {}, timeoutMs = 30000) {
   if (["download.start", "video.download", "dash.download", "video.inspect", "ytdlp.inspect", "ytdlp.download", "hls.subtitles.download"].includes(action) && payload?.url) {
     payload = { ...payload, session: await sessionForUrl(payload.url) };
   }
+  if (cancelState?.cancelled) return { ok: false, error: "Native host timed out" };
   return new Promise((resolve) => {
     const id = "ext-" + Date.now() + "-" + nextRequestId++;
     try {
       const port = ensureNativePort();
       pendingRequests.set(id, resolve);
+      if (cancelState) cancelState.requestId = id;
+      if (cancelState?.cancelled) {
+        // The outer timeout fired while the port was being opened:
+        // never post, drop the pending entry at once. No reply can
+        // arrive for a message that was never sent.
+        pendingRequests.delete(id);
+        resolve({ id, ok: false, error: "Native host timed out" });
+        return;
+      }
       port.postMessage({ ...payload, id, action });
       // Slice 3: tool downloads (22 MB yt-dlp + 41 MB Deno) outlast
       // the 30 s default, so ensure_tool passes a 10-minute timeout.
@@ -733,7 +794,17 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           api.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }),
           new Promise((resolve) => setTimeout(resolve, 10000))
         ]);
-        const scanResult = await api.tabs.sendMessage(tab.id, { type: "SCAN_NOW" }).catch(() => null);
+        // 2b: SCAN_NOW was the one wait left unbounded here. A tab
+        // whose content script takes the message but never answers
+        // (a hung renderer) left the scan hanging on "Scanning this
+        // tab…". Bound at 10 s like the injection above; a tab that
+        // slow is not going to answer, and the scan below still runs
+        // from the rehydrated sources and the scanned-media pull, so
+        // a timeout reads as "no sources", never as a hang.
+        const scanResult = await Promise.race([
+          api.tabs.sendMessage(tab.id, { type: "SCAN_NOW" }).catch(() => null),
+          new Promise((resolve) => setTimeout(() => resolve(null), 10000))
+        ]);
         await new Promise((resolve) => setTimeout(resolve, 250));
         // Pull the content script's own scanned media (audit F1/F6):
         // add() only ever reports NEW items, so SCAN_NOW's count and
