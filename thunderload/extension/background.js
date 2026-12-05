@@ -241,13 +241,42 @@ function ensureNativePort() {
     for (const timer of pendingRequestTimers.values()) clearTimeout(timer);
     pendingRequestTimers.clear();
     api.runtime.sendMessage({ type: "NATIVE_DISCONNECTED" }).catch(() => {});
+    // X6: runtime.sendMessage never reaches content scripts, so a
+    // panel with an in-flight download would never learn the host
+    // died. Tell every tab directly; content.js clears a
+    // non-terminal panel download to a real error on this message.
+    if (typeof api.tabs?.query === "function") {
+      api.tabs.query({}).then((tabs) => {
+        for (const tab of tabs || []) {
+          if (typeof tab?.id === "number") api.tabs?.sendMessage?.(tab.id, { type: "NATIVE_DISCONNECTED" })?.catch?.(() => {});
+        }
+      }).catch(() => {});
+    }
   });
   // Slice 6: the port is back — retry any intercepted download that
   // was waiting for the desktop app.
   setTimeout(() => { flushInterceptQueue(); }, 0);
   return nativePort;
 }
+// M4: the timeout used to be armed only AFTER the two pre-flight
+// awaits below (hasNativePermission, sessionForUrl), so a stall
+// there left the caller hanging with no timer running at all. The
+// timer is armed here, before any of that work starts, and the
+// whole call races against it. The inner work still carries its
+// own timer, which cleans up the pending request when it fires.
 async function requestNative(action, payload = {}, timeoutMs = 30000) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ ok: false, error: "Native host timed out" }), timeoutMs);
+  });
+  try {
+    return await Promise.race([requestNativeWork(action, payload, timeoutMs), timeout])
+      .catch((error) => ({ ok: false, error: error?.message || String(error) }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function requestNativeWork(action, payload = {}, timeoutMs = 30000) {
   if (!(await hasNativePermission())) return { ok: false, error: "Optional desktop-engine permission has not been granted" };
   // Cookie/header handoff (Slice 6): a browser-started download carries
   // the session its own URL needs — the browser's cookies for that URL
@@ -692,7 +721,18 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // VIDEO_SOURCES_FOUND messages that arrive during the settle
         // wait.
         truncatedByTab.delete(tab.id);
-        await api.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+        // M4: same shape as requestNative's pre-flights, an
+        // unbounded await on a tab that never answers (a hung
+        // renderer, a discarded tab) left the scan hanging on
+        // "Scanning this tab…". Bound at 10 s; a tab that slow is
+        // not going to answer SCAN_NOW either, and the scan below
+        // still runs from the rehydrated sources. A fast failure
+        // (a page the extension cannot touch) still throws into
+        // the handler's catch below, as before.
+        await Promise.race([
+          api.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }),
+          new Promise((resolve) => setTimeout(resolve, 10000))
+        ]);
         const scanResult = await api.tabs.sendMessage(tab.id, { type: "SCAN_NOW" }).catch(() => null);
         await new Promise((resolve) => setTimeout(resolve, 250));
         // Pull the content script's own scanned media (audit F1/F6):
@@ -903,6 +943,14 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, variants, title, cached: false, generic: true });
     })();
     return true;
+  }
+  // X6: the panel's watchdog re-check. jobTabById is the worker's
+  // only record of a started download; after a worker restart it
+  // is empty, so a panel still waiting on a jobId from before the
+  // restart learns the worker lost the job and can stop waiting.
+  if (message?.type === "GET_DOWNLOAD_STATUS") {
+    sendResponse({ ok: true, tracked: typeof message.jobId === "string" && jobTabById.has(message.jobId) });
+    return false;
   }
   // Slice 6: the panel's live view of the intercept queue — how many
   // downloads are waiting for the desktop app right now.

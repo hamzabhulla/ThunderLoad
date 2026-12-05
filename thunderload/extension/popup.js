@@ -122,6 +122,29 @@ function nativeErrorMessage(error) {
   if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
   return isNativeConnectionError(text) ? NATIVE_NOT_CONNECTED_ERROR : text;
 }
+// X7: every awaited runtime.sendMessage races against a timeout
+// (same shape as content.js sendMessageTimeout and the pingNative
+// 5 s race below). A background that never answers, a stuck worker
+// or a dead listener, used to hang the popup on "Scanning this
+// tab…" or a disabled button forever. Each call passes the
+// background's own timeout for that call plus margin, so the
+// background's own answer (including its timeout error) normally
+// wins; this race only fires when no answer comes at all. The
+// error text carries "timed out", so the cause mapping above
+// turns it into the timeout message.
+function sendMessageTimeout(message, timeoutMs) {
+  let send;
+  try {
+    send = api.runtime.sendMessage(message);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  send.catch(() => {});
+  return Promise.race([
+    send,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("ThunderLoad timed out waiting for the desktop app.")), timeoutMs))
+  ]);
+}
 
 function showToast(text) {
   toast.textContent = text;
@@ -137,7 +160,9 @@ async function requestNative(action, payload, askPermission = false) {
       if (!granted) throw new Error("Desktop engine permission was not granted.");
     }
   }
-  return api.runtime.sendMessage({ type: "NATIVE_REQUEST", action, payload });
+  // X7: the background waits 30 s for a native call; 45 s here so
+  // its own answer normally wins.
+  return sendMessageTimeout({ type: "NATIVE_REQUEST", action, payload }, 45000);
 }
 // Slice 3 (PR-3): a grant on a stale worker reloads the background
 // once, which kills the in-flight ping — the message may never
@@ -307,18 +332,19 @@ function renderSubtitleRows(list, variants) {
 async function downloadSubtitle(subtitle) {
   try {
     if (subtitle.format === "m3u8") {
-      const result = await api.runtime.sendMessage({
+      // X7: background waits 30 s for a native call; 45 s here.
+      const result = await sendMessageTimeout({
         type: "NATIVE_REQUEST",
         action: "hls.subtitles.download",
         payload: { playlistUrl: subtitle.url, url: subtitle.url, filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + ".vtt"), referer: pageUrl }
-      });
+      }, 45000);
       if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
     } else {
-      const result = await api.runtime.sendMessage({
+      const result = await sendMessageTimeout({
         type: "BROWSER_DOWNLOAD",
         url: subtitle.url,
         filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + "." + (subtitle.format || "vtt"))
-      });
+      }, 30000);
       if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
     }
     showToast("Subtitles saved.");
@@ -442,7 +468,10 @@ function appendHostPermissionNote() {
       }
     } catch (_) { /* Fall through to the background path. */ }
     try {
-      const result = await api.runtime.sendMessage({ type: "REQUEST_HOST_PERMISSION" });
+      // X7: a permission prompt waits on the user, so this race
+      // is long; it only fires when the background itself never
+      // answers.
+      const result = await sendMessageTimeout({ type: "REQUEST_HOST_PERMISSION" }, 120000);
       hostPermissionGranted = result?.granted === true;
     } catch (_) { /* Stays revoked; the notice remains. */ }
     button.disabled = false;
@@ -647,7 +676,8 @@ function ytdlpToolDownloadButton(tool, onDone) {
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
-      const result = await api.runtime.sendMessage({ type: "YTDLP_ENSURE_TOOL", tool: toolId });
+      // X7: background waits 600 s for a tool download; 630 s here.
+      const result = await sendMessageTimeout({ type: "YTDLP_ENSURE_TOOL", tool: toolId }, 630000);
       if (!result?.ok) throw new Error(result?.error || "Download failed.");
       if (typeof onDone === "function") onDone();
     } catch (error) {
@@ -666,7 +696,8 @@ async function startYtDlpVariant(variant) {
     ? variant.representationId + "+" + variant.audioRepresentationId
     : variant.representationId;
   const filename = ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4";
-  const result = await api.runtime.sendMessage({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename });
+  // X7: background waits 30 s for a native call; 45 s here.
+  const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 45000);
   if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start this download."));
   return { ok: true, message: result.message || "Download started in ThunderLoad." };
 }
@@ -675,7 +706,8 @@ async function inspectYtDlpPage() {
   ytdlpInspectError = null;
   ytdlpInspectDetail = null;
   try {
-    const result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT", pageUrl, tabId: activeTabId });
+    // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+    const result = await sendMessageTimeout({ type: "YTDLP_INSPECT", pageUrl, tabId: activeTabId }, 100000);
     if (!result?.ok) {
       ytdlpToolsMissing = normalizeMissingTool(result?.toolsMissing);
       // PR 2: keep the host's error text for the card instead of a
@@ -721,7 +753,8 @@ async function inspectYtDlpPage() {
 }
 async function checkYtDlpDeno() {
   try {
-    const status = await api.runtime.sendMessage({ type: "YTDLP_TOOLS_STATUS" });
+    // X7: background waits 30 s for a native call; 45 s here.
+    const status = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
     if (status?.ok && status.deno && status.deno.present === false) {
       ytdlpDenoMissing = true;
       render();
@@ -871,7 +904,9 @@ async function scanActiveTab() {
       nativeFailureCause = null;
     }
     if (run !== scanRun) return;
-    const result = await api.runtime.sendMessage({ type: "GET_ACTIVE_SOURCES" });
+    // X7: the scan injects a script, waits 250 ms, then pulls
+    // results; 30 s bounds a scan whose background never answers.
+    const result = await sendMessageTimeout({ type: "GET_ACTIVE_SOURCES" }, 30000);
     if (run !== scanRun) return;
     if (!result?.ok) throw new Error(result?.error || "Cannot scan this page");
     pageUrl = result.pageUrl || "";
@@ -932,7 +967,8 @@ async function scanActiveTab() {
 let genericInspectRun = 0;
 async function inspectGenericPage(run) {
   try {
-    const result = await api.runtime.sendMessage({ type: "YTDLP_INSPECT_GENERIC", pageUrl });
+    // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+    const result = await sendMessageTimeout({ type: "YTDLP_INSPECT_GENERIC", pageUrl }, 100000);
     if (run !== genericInspectRun) return;
     if (!result?.ok) return;
     const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
