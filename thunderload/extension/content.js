@@ -657,6 +657,16 @@
   // re-check below instead of erroring outright.
   let panelDownloadWatchdogTimer = null;
   const PANEL_DOWNLOAD_SILENCE_MS = 30000;
+  // 2b: cap on consecutive silent re-checks. A job the worker
+  // still tracks but that never sends progress re-armed the
+  // watchdog forever, so the panel sat on "Preparing download…"
+  // with no way out. Ten silent re-checks is 10 x 30 s, about
+  // 5 minutes of total silence; the tenth silent re-check errors
+  // the job instead of re-arming. The count resets on every real progress
+  // event (see the NATIVE_EVENT handler) and when a new download
+  // starts, so a slow-but-alive download never trips it.
+  let panelDownloadSilentRechecks = 0;
+  const PANEL_DOWNLOAD_MAX_SILENT_RECHECKS = 10;
   function syncPanelDownloadWatchdog() {
     clearTimeout(panelDownloadWatchdogTimer);
     panelDownloadWatchdogTimer = null;
@@ -685,7 +695,17 @@
     }
     if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadJobId !== jobId) return;
     if (tracked) {
-      panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
+      panelDownloadSilentRechecks += 1;
+      if (panelDownloadSilentRechecks >= PANEL_DOWNLOAD_MAX_SILENT_RECHECKS) {
+        // 2b: tracked but silent for about 5 minutes. The job is
+        // stuck, not slow: stop re-arming and show a real terminal
+        // error instead of waiting on "Preparing download…" forever.
+        panelDownloadJobId = null;
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: "Download stalled. ThunderLoad heard nothing from this download for 5 minutes, so it stopped waiting. Check the desktop app for the file, then try again if it is not there." };
+        if (isPanelOpen()) progressSection();
+      } else {
+        syncPanelDownloadWatchdog();
+      }
     } else {
       panelDownloadJobId = null;
       panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: "Download interrupted. ThunderLoad lost track of this download, so its progress stopped. Check the desktop app for the file, then try again if it is not there." };
@@ -1165,6 +1185,7 @@
     // native jobId; download.progress/complete/error events for that
     // jobId update the section (see the NATIVE_EVENT handler).
     panelDownloadJobId = null;
+    panelDownloadSilentRechecks = 0;
     panelDownloadState = { label: qualityLabel(variant), percent: 0, phase: "preparing" };
     panelDownloadSource = location.href;
     progressSection();
@@ -1184,6 +1205,12 @@
       }, 45000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       panelDownloadJobId = result.jobId || null;
+      // 2b: arm the silence clock as soon as the job exists. Before
+      // this, nothing re-armed the watchdog until the first progress
+      // event or panel re-render, so a job that never reported
+      // progress could sit on "Preparing download…" with the timer
+      // never even armed, and the cap below could never fire.
+      syncPanelDownloadWatchdog();
       if (!panelDownloadJobId) {
         // No jobId to track (older host): fall back to the toast.
         panelDownloadState = null;
@@ -1398,6 +1425,7 @@
       ? qualityLabel(source.selectedVariant)
       : source.kind === "Direct media" ? otherLabel(source) : source.kind || "Download";
     panelDownloadJobId = null;
+    panelDownloadSilentRechecks = 0;
     panelDownloadState = { label, percent: 0, phase: "preparing" };
     panelDownloadSource = source.url;
     progressSection();
@@ -1417,6 +1445,10 @@
       }, 75000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       panelDownloadJobId = result.jobId || null;
+      // 2b: arm the silence clock as soon as the job exists (same
+      // reason as in startYtDlpDownload: a job that never reports
+      // progress must still reach the total-silence cap).
+      syncPanelDownloadWatchdog();
       if (result.browserDownload) {
         // PR 2: standalone browser fallback. The desktop app is not
         // connected, so this direct file downloaded in the browser
@@ -1671,6 +1703,10 @@
       const event = message.event;
       if (event.event === "download.progress" && event.progress) {
         const progress = event.progress;
+        // 2b: real progress resets the silence count with the
+        // silence clock, so a slow-but-alive download never
+        // trips the total-silence cap.
+        panelDownloadSilentRechecks = 0;
         panelDownloadState = {
           label: panelDownloadState?.label || "Download",
           percent: typeof progress.percent === "number" ? progress.percent : null,
