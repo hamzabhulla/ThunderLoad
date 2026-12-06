@@ -284,8 +284,8 @@
       }
       if (!candidates.length) {
         // Slice 1b: the panel still opens — with the reason plus the
-        // "Connect desktop app" button — so the permission prompt is
-        // reachable even when nothing is detected.
+        // connect button when disconnected, so the permission
+        // prompt is reachable even when nothing is detected.
         openEmptyPanel(target);
       } else {
         // Best-ranked source first (DASH, then HLS, then Direct media);
@@ -325,6 +325,29 @@
   // the connect fragment is rebuilt — so an in-flight inspect
   // resolving after a click does not wipe the feedback.
   let lastConnectNote = "";
+
+  // M3: the host told this tab it died (NATIVE_DISCONNECTED,
+  // broadcast by the background to every tab). A formats list that
+  // loaded while the app was alive must not keep hiding the
+  // connect button after the app is gone, so the flag survives
+  // until something proves the app is back: a successful grant, a
+  // successful inspect, or a download the host accepted.
+  let nativeDisconnected = false;
+
+  // M3: which panel the last render built ("empty", "ytdlp", or
+  // "direct"), so the disconnect handler can re-render the same
+  // one instead of guessing from the panel state.
+  let panelKind = null;
+
+  // M3: the connect button is only for a disconnected panel. The
+  // host's death sets the flag; anything else goes by the last
+  // inspect failure, which must itself be a connection failure. A
+  // listed format set means the last inspect succeeded, and a media
+  // failure (login-gated manifest, no qualities) cannot be fixed by
+  // connecting, so neither shows the button.
+  function panelNeedsConnect(error) {
+    return nativeDisconnected || (!!error && isNativeConnectionError(error));
+  }
 
   // The note a successful permission grant writes. Compared by
   // value, not by re-reading the DOM: a stale inspect error shown
@@ -393,6 +416,9 @@
   // note the handler closed over is already detached.
   function applyConnectNote(text) {
     lastConnectNote = text;
+    // M3: a successful grant proves the app is back, so a
+    // disconnect flag from an earlier host death no longer applies.
+    if (text === CONNECTED_NOTE) nativeDisconnected = false;
     const live = panelEl()?.querySelector(".p-note");
     if (live) {
       live.textContent = text;
@@ -798,10 +824,11 @@
     return section;
   }
 
-  // Slice 1b: the permission action, reachable in both panel
-  // states (media found and no media found). The note below it
-  // reports the result — granted, denied, or the manual steps — and
-  // stays in the panel so the user can retry or follow the steps.
+  // Slice 1b: the permission action. Callers append it only when
+  // panelNeedsConnect says the panel is disconnected; a healthy
+  // panel never shows it (M3). The note below it reports the
+  // result (granted, denied, or the manual steps) and stays in
+  // the panel so the user can retry or follow the steps.
   // Returns a fragment (button + note) for the caller to append.
   // onGranted (optional) runs after a successful grant only — e.g.
   // to re-run the inspect that failed for lack of the permission,
@@ -853,7 +880,8 @@
   // a status message here, which left the permission prompt
   // unreachable — the popup has no Download button when nothing is
   // detected, so the prompt could never appear. The panel opens
-  // instead, with the reason plus the connect button.
+  // instead, with the reason plus the connect button when
+  // disconnected (M3).
   function openEmptyPanel(target) {
     panelPrimary = null;
     panelTarget = target;
@@ -861,7 +889,21 @@
     panelVariants = [];
     panelInspectError = null;
     panelInspectDetail = null;
+    panelYtDlp = null;
     resetPanelDownloadStateFor(null);
+    renderEmptyPanel();
+    // Slice 6: GenericIE fallback. Nothing was detected, so ask
+    // yt-dlp's generic extractor what the page itself exposes. If it
+    // finds formats the panel becomes the formats panel; if not (or
+    // the user closed the panel meanwhile) the empty panel stays.
+    tryGenericInspect(target);
+  }
+
+  // M3: the no-media panel on its own, so a failed generic inspect
+  // or a host disconnect can re-render it without resetting the
+  // state openEmptyPanel already set up.
+  function renderEmptyPanel() {
+    panelKind = "empty";
     const panel = panelEl();
     if (!panel) return;
     panel.replaceChildren();
@@ -870,16 +912,19 @@
     empty.className = "p-empty";
     empty.textContent = "No downloadable media URL is exposed by this player. DRM or protected streams may not be accessible.";
     panel.append(empty);
-    panel.append(connectButton());
+    // M3: the button is the way to grant the permission when the
+    // app is not connected, so it shows here only then. A connected
+    // app with nothing detected shows no button: there is nothing
+    // to connect to. The grant retries the generic inspect: it is
+    // what failed for lack of the permission, and a success turns
+    // this panel into the formats panel (or hides the button).
+    if (panelNeedsConnect(panelInspectError)) panel.append(connectButton(() => {
+      if (panelTarget) tryGenericInspect(panelTarget);
+    }));
     appendInterceptNote(panel);
     status?.classList.remove("show");
     panel.classList.add("show");
     clearTimeout(autoHideTimer);
-    // Slice 6: GenericIE fallback — nothing was detected, so ask
-    // yt-dlp's generic extractor what the page itself exposes. If it
-    // finds formats the panel becomes the formats panel; if not (or
-    // the user closed the panel meanwhile) the empty panel stays.
-    tryGenericInspect(target);
   }
 
   let ytdlpInspectRun = 0;
@@ -892,9 +937,35 @@
       result = await sendMessageTimeout({ type: "YTDLP_INSPECT_GENERIC", pageUrl: inspectedUrl }, 100000);
     } catch (_) { return; }
     if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target || panelPrimary !== null || !panelEl()?.classList.contains("show")) return;
-    if (!result?.ok) return;
+    if (!result?.ok) {
+      // M3: the generic inspect failed with a connection failure,
+      // so the empty panel gains the connect button it hid while
+      // the inspect was in flight. The panelKind guard keeps this
+      // off the yt-dlp error panel, which runs the same fallback
+      // after its own failed inspect.
+      if (panelKind === "empty" && isNativeConnectionError(result?.error)) {
+        panelInspectError = nativeConnectionMessage(result?.error || "Could not inspect this page.");
+        renderEmptyPanel();
+      }
+      return;
+    }
+    // M3: a live inspect answered, so the app is back. A cached
+    // answer proves nothing about the host: the background serves
+    // it with zero host contact, so it must not clear a disconnect
+    // flag set by a host death.
+    if (!result.cached) nativeDisconnected = false;
     const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
-    if (!variants.length) return;
+    if (!variants.length) {
+      // M3: connected, but the page exposes nothing. Clear the
+      // connection error the empty panel showed and re-render so
+      // the button hides. The yt-dlp error panel runs this same
+      // fallback, so only the empty panel is touched here.
+      if (panelKind === "empty") {
+        panelInspectError = null;
+        if (panelEl()?.classList.contains("show")) renderEmptyPanel();
+      }
+      return;
+    }
     variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
     panelYtDlp = { variants, title: result.title || "", generic: true };
     renderYtDlpPanel();
@@ -989,10 +1060,12 @@
   function renderYtDlpPanel() {
     const panel = panelEl();
     if (!panel) return;
+    panelKind = "ytdlp";
     panel.replaceChildren();
     // Slice 5: the video title at the top, the quality list as the
     // primary rows (best first, one Download per row), live progress
-    // under the header, Connect at the bottom. The layout matches
+    // under the header, Connect at the bottom only while
+    // disconnected (M3). The layout matches
     // thunderload/extension/panel-mockup.html.
     panel.append(panelHead(panelYtDlp?.title || undefined));
     progressSection();
@@ -1034,7 +1107,7 @@
         refresh.textContent = "Refresh page";
         refresh.addEventListener("click", () => location.reload());
         panel.append(refresh);
-      } else {
+      } else if (panelNeedsConnect(panelYtDlp.error)) {
         // A successful grant re-runs the inspect for this panel — the
         // same onDone pattern as the tool-download fragment — so the
         // stale permission error clears and the formats load. The
@@ -1042,6 +1115,8 @@
         // When the error is itself a connection failure (e.g. a timed-out
         // inspect) and the note already says connected, the app IS
         // connected — the button reads "Try again", same click behaviour.
+        // M3: a media failure shows no button at all here:
+        // connecting cannot fix it, and the app is connected.
         panel.append(connectButton(() => {
           if (panelTarget) openYtDlpPanel(panelTarget);
         }, isNativeConnectionError(panelYtDlp.error) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
@@ -1085,7 +1160,14 @@
         }));
       }
       if (scroll.childElementCount) panel.append(scroll);
-      panel.append(connectButton());
+      // M3: formats listed means the inspect succeeded, so the app
+      // is connected and the button stays hidden, unless the host
+      // died after the formats loaded. The grant re-runs the panel:
+      // without an onGranted the button would stay after a
+      // successful grant even though the app is back.
+      if (panelNeedsConnect()) panel.append(connectButton(() => {
+        if (panelTarget) openYtDlpPanel(panelTarget);
+      }));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1125,6 +1207,12 @@
         } else {
           const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
           variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
+          // M3: a live inspect answered, so the app is back: a
+          // disconnect flag from an earlier host death no longer
+          // applies, even if this inspect found no formats. A
+          // cached answer proves nothing about the host, so it
+          // must not clear the flag.
+          if (!result.cached) nativeDisconnected = false;
           panelYtDlp = { variants, title: result.title || "" };
           if (!variants.length) {
             // Slice 6 fix (MINOR 1): no usable formats from the normal
@@ -1204,6 +1292,8 @@
         filename
       }, 45000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
+      // M3: the host accepted the download, so it is back.
+      nativeDisconnected = false;
       panelDownloadJobId = result.jobId || null;
       // 2b: arm the silence clock as soon as the job exists. Before
       // this, nothing re-armed the watchdog until the first progress
@@ -1230,12 +1320,14 @@
   function renderPanel() {
     const panel = panelEl();
     if (!panel || !panelPrimary) return;
+    panelKind = "direct";
     panel.replaceChildren();
     // Slice 5: the video/page title at the top, the quality list as
     // the primary rows (best first, one Download per row), live
-    // progress under the header, Connect at the bottom. Header +
-    // progress + connect stay visible; only the lists scroll, inside
-    // the panel, so the panel fits one viewport. The layout matches
+    // progress under the header, Connect at the bottom only while
+    // disconnected (M3). Header + progress stay visible; only the
+    // lists scroll, inside the panel, so the panel fits one
+    // viewport. The layout matches
     // thunderload/extension/panel-mockup.html.
     panel.append(panelHead());
     progressSection();
@@ -1346,16 +1438,22 @@
       refresh.textContent = "Refresh page";
       refresh.addEventListener("click", () => location.reload());
       panel.append(refresh);
-    } else {
+    } else if (panelNeedsConnect(panelInspectError)) {
       // Same stale-error pattern as the yt-dlp panel: a manifest
       // inspect that failed for lack of the permission leaves its
       // error text here, so a successful grant re-runs that inspect —
       // only when an inspect error is actually showing. And as there:
       // a connection error shown next to the connected note gets
       // "Try again", not "Connect desktop app" for an app that is
-      // already connected.
+      // already connected. M3: formats listed, or a media failure,
+      // shows no button at all: the app is connected, or connecting
+      // cannot fix the failure. The grant re-proves the connection
+      // instead of keeping a button that now means disconnected:
+      // a failed inspect re-runs, and a healthy panel just
+      // re-renders (the grant already cleared the disconnect flag).
       panel.append(connectButton(() => {
         if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
+        else if (panelPrimary) renderPanel();
       }, isNativeConnectionError(panelInspectError) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
     }
     appendInterceptNote(panel);
@@ -1397,6 +1495,11 @@
         panelVariants = [];
         panelInspectError = !result?.ok ? nativeConnectionMessage(result?.error || "Could not inspect this stream.") : null;
         panelInspectDetail = !result?.ok ? (result?.detail || null) : null;
+        // M3: INSPECT_MEDIA is uncached, so any ok here is live
+        // contact: the app is back even when the manifest exposes
+        // no usable qualities. Clear the flag here too, mirroring
+        // the other inspect paths.
+        if (result?.ok) nativeDisconnected = false;
         if (panelEl()?.classList.contains("show")) renderPanel();
         return;
       }
@@ -1404,6 +1507,8 @@
       panelInspectDetail = null;
       variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
       panelVariants = variants;
+      // M3: the inspect answered, so the app is back.
+      nativeDisconnected = false;
       if (panelEl()?.classList.contains("show")) renderPanel();
     } catch (error) {
       if (panelPrimary !== source) return;
@@ -1444,6 +1549,10 @@
         filename: target.getAttribute("data-filename") || ""
       }, 75000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
+      // M3: the host accepted the download, so it is back. The
+      // browser fallback does not count: it runs exactly when the
+      // app is not connected.
+      if (!result.browserDownload) nativeDisconnected = false;
       panelDownloadJobId = result.jobId || null;
       // 2b: arm the silence clock as soon as the job exists (same
       // reason as in startYtDlpDownload: a job that never reports
@@ -1672,10 +1781,32 @@
     // already settled (complete/error) is untouched, and a tracked
     // job already got its download.error event just before this.
     if (message?.type === "NATIVE_DISCONNECTED") {
+      // M3: the grant that wrote the "connected" note is no longer
+      // true. Clear the note, or the panel shows the stale note next
+      // to a failing inspect. Clearing it also flips the button
+      // label back from "Try again" to "Connect desktop app": the
+      // label logic reads lastConnectNote === CONNECTED_NOTE.
+      lastConnectNote = "";
+      nativeDisconnected = true;
+      const liveNote = panelEl()?.querySelector(".p-note");
+      if (liveNote) {
+        liveNote.textContent = "";
+        liveNote.classList.remove("show");
+      }
       if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error") {
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: NATIVE_CONNECTION_MESSAGES.died };
         panelDownloadJobId = null;
         if (isPanelOpen()) progressSection();
+      }
+      // M3: re-render the open panel so it shows the disconnect
+      // state (connect button, no stale note) instead of the healthy
+      // layout the host's death just invalidated. An in-flight
+      // inspect, if any, resolves with the disconnect error next
+      // and re-renders again from that error.
+      if (isPanelOpen()) {
+        if (panelKind === "direct") renderPanel();
+        else if (panelKind === "ytdlp") renderYtDlpPanel();
+        else if (panelKind === "empty") renderEmptyPanel();
       }
       return false;
     }
