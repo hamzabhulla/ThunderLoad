@@ -2,14 +2,14 @@ const api = globalThis.browser ?? chrome;
 const HOST_NAME = "com.thunderload.host";
 let nativePort = null;
 // Chrome snapshots runtime.connectNative at context creation: a worker
-// that started without the nativeMessaging permission never gains the
-// function, even after a real grant (permissions.contains() goes
-// live-true, the binding does not — reproduced on Chrome 158). The
-// only cure is a fresh worker, so a stale one reloads the extension
-// once; the next worker starts with the permission and the function
-// present. The reload kills this worker mid-call, so the in-flight
-// request never resolves — callers see their message fail and the
-// panel offers a page refresh.
+// that started before the nativeMessaging permission was present
+// never gains the function, even once the permission is present
+// (permissions.contains() goes live-true, the binding does not,
+// reproduced on Chrome 158). The only cure is a fresh worker, so a
+// stale one reloads the extension once; the next worker starts with
+// the permission and the function present. The reload kills this
+// worker mid-call, so the in-flight request never resolves. Callers
+// see their message fail and the panel offers a page refresh.
 let didStalePermissionReload = false;
 let nextRequestId = 1;
 const pendingRequests = new Map();
@@ -102,7 +102,7 @@ async function getActiveTab() {
 // The messages name the cause and the next step, nothing else.
 const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
 const NATIVE_CONNECTION_MESSAGES = {
-  permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+  permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
   "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
   forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
   died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
@@ -110,7 +110,7 @@ const NATIVE_CONNECTION_MESSAGES = {
 };
 function nativeConnectionCause(message) {
   const text = String(message || "");
-  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
   if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
   if (/forbidden/i.test(text)) return "forbidden";
   if (/native host has exited|native host disconnected/i.test(text)) return "died";
@@ -150,10 +150,10 @@ async function browserDownload(url, filename) {
 // Slice 3 (PR-3): the Firefox intercept gate needs the permission
 // state synchronously, but permissions.contains() is async — so the
 // background keeps a cache. It is NEVER seeded true: a stale-true
-// cache would cancel downloads after the permission was revoked,
+// cache would cancel downloads if the permission were absent,
 // and a stale-false one under-intercepts. It starts false, is
 // filled at startup, is refreshed on every hasNativePermission()
-// call, and is kept fresh by the grant/revoke listeners below.
+// call, and is kept fresh by the permission-change listeners below.
 let nativePermissionKnown = false;
 async function hasNativePermission() {
   try {
@@ -193,8 +193,8 @@ async function hasHostPermission() {
 }
 function ensureNativePort() {
   if (nativePort) return nativePort;
-  // Chrome only exposes runtime.connectNative while the optional
-  // nativeMessaging permission is granted; without it the function
+  // Chrome only exposes runtime.connectNative while the required
+  // nativeMessaging permission is present; without it the function
   // is undefined and calling it throws a raw TypeError ("... is not
   // a function") that would reach the user as a toast. Check first
   // and fail with the clean permission error instead — requestNative's
@@ -209,7 +209,7 @@ function ensureNativePort() {
       didStalePermissionReload = true;
       try { api.runtime.reload(); } catch (_) { /* fall through to the error */ }
     }
-    throw new Error("Optional desktop-engine permission has not been granted");
+    throw new Error("Desktop-engine permission has not been granted");
   }
   nativePort = api.runtime.connectNative(HOST_NAME);
   nativePort.onMessage.addListener((message) => {
@@ -327,7 +327,7 @@ async function requestNative(action, payload = {}, timeoutMs = 30000) {
   }
 }
 async function requestNativeWork(action, payload = {}, timeoutMs = 30000, cancelState = null) {
-  if (!(await hasNativePermission())) return { ok: false, error: "Optional desktop-engine permission has not been granted" };
+  if (!(await hasNativePermission())) return { ok: false, error: "Desktop-engine permission has not been granted" };
   if (cancelState?.cancelled) return { ok: false, error: "Native host timed out" };
   // Cookie/header handoff (Slice 6): a browser-started download carries
   // the session its own URL needs — the browser's cookies for that URL
@@ -879,28 +879,6 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       sendResponse(result);
     });
-    return true;
-  }
-  // Slice 1b: the in-page panel's "Connect desktop app" button.
-  // The permission prompt is unreachable from the popup when no
-  // media is detected (no Download button to click) and the in-page
-  // Download never asks — so the panel asks explicitly. The request
-  // runs here: content scripts cannot call permissions.request
-  // themselves. MV3 may not carry the click's user gesture across
-  // the message round-trip, so a false/failed request is NOT an
-  // error — the panel shows the manual steps instead. The download
-  // path (requestNative) is untouched: it keeps failing clean,
-  // never prompting mid-download.
-  if (message?.type === "REQUEST_NATIVE_PERMISSION") {
-    (async () => {
-      try {
-        if (typeof api.permissions?.request !== "function") return sendResponse({ ok: true, granted: false });
-        const granted = await api.permissions.request({ permissions: ["nativeMessaging"] });
-        sendResponse({ ok: true, granted: !!granted });
-      } catch (error) {
-        sendResponse({ ok: true, granted: false, error: error?.message || String(error) });
-      }
-    })();
     return true;
   }
   // H7: host-permission status check and re-grant prompt. The
