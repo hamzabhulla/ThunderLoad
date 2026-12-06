@@ -16,11 +16,11 @@ let hostPermissionGranted = true;
 // answer its ping. The note stays up in both cases, with a button
 // to retry from here.
 let nativePermissionGranted = true;
-// Slice 3 (PR-3): the permission can be granted while the background
-// worker is stale — the worker reloads once to pick it up, which
-// kills the in-flight ping. Granted-but-no-ping is the reconnecting
-// state, not a missing permission: the note says reconnecting (with
-// a retry) instead of asking for the permission again.
+// Slice 3 (PR-3): the background worker can start before the
+// nativeMessaging permission is present, so the worker reloads once
+// to pick it up, which kills the in-flight ping. Present-but-no-ping
+// is the reconnecting state, not a missing permission: the note says
+// reconnecting (with a retry) while the worker reloads.
 let nativeReconnecting = false;
 let scanRun = 0;
 // Slice 7c (Gemini claim 8): the background caps the list at
@@ -97,7 +97,7 @@ const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the T
 // it sends, and a message already mapped matches no cause pattern,
 // so double-mapping is a no-op.
 const NATIVE_CONNECTION_MESSAGES = {
-  permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+  permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
   "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
   forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
   died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
@@ -105,7 +105,7 @@ const NATIVE_CONNECTION_MESSAGES = {
 };
 function nativeConnectionCause(message) {
   const text = String(message || "");
-  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
   if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
   if (/forbidden/i.test(text)) return "forbidden";
   if (/native host has exited|native host disconnected/i.test(text)) return "died";
@@ -152,21 +152,19 @@ function showToast(text) {
   window.clearTimeout(showToast.timer);
   showToast.timer = window.setTimeout(() => toast.classList.remove("show"), 4200);
 }
-async function requestNative(action, payload, askPermission = false) {
-  if (askPermission) {
-    const has = await api.permissions.contains({ permissions: ["nativeMessaging"] });
-    if (!has) {
-      const granted = await api.permissions.request({ permissions: ["nativeMessaging"] });
-      if (!granted) throw new Error("Desktop engine permission was not granted.");
-    }
-  }
+async function requestNative(action, payload) {
+  // No permission prompt here: nativeMessaging is a required
+  // permission, so there is no grant step to offer. A missing
+  // permission fails in the background with the permission error,
+  // which the caller maps to the re-enable message.
   // X7: the background waits 30 s for a native call; 45 s here so
   // its own answer normally wins.
   return sendMessageTimeout({ type: "NATIVE_REQUEST", action, payload }, 45000);
 }
-// Slice 3 (PR-3): a grant on a stale worker reloads the background
-// once, which kills the in-flight ping — the message may never
-// settle. Race the ping so the popup shows the reconnecting state
+// Slice 3 (PR-3): a stale worker reloads the background once when
+// the permission appears, which kills the in-flight ping, so the
+// message may never settle. Race the ping so the popup shows the
+// reconnecting state
 // instead of hanging on "Scanning this tab…" or a disabled button.
 // The race result is { ok, timedOut }: timedOut is true only when
 // the 5 s race fired before any answer. A null at 5 s does not mean
@@ -386,7 +384,8 @@ function appendNativePermissionNote() {
   // so not-found and forbidden point at Settings and offer only a
   // re-check after setup; died and timeout offer a retry. A
   // permission failure falls through to the permission note below:
-  // the fix is a grant, not a retry.
+  // the fix is a reload of the extension, and the button re-checks
+  // after that.
   if (nativeReconnecting) {
     if (nativeFailureCause !== "permission") {
       const causeText = nativeFailureCause ? NATIVE_CONNECTION_MESSAGES[nativeFailureCause] : null;
@@ -402,48 +401,16 @@ function appendNativePermissionNote() {
       return;
     }
   }
+  // No grant step here: nativeMessaging is a required permission,
+  // so there is nothing to ask for. The button re-checks the
+  // connection (scanActiveTab re-pings and re-renders); the note
+  // clears on its own once the permission is back.
   const note = el("div", "intercept-note", NATIVE_CONNECTION_MESSAGES.permission);
-  const button = el("button", "primary primary-btn", "Connect desktop app");
+  const button = el("button", "primary primary-btn", "Check again");
   button.style.marginTop = "8px";
   button.addEventListener("click", async () => {
     button.disabled = true;
-    try {
-      const granted = await api.permissions.request({ permissions: ["nativeMessaging"] });
-      if (!granted) {
-        showToast("Native messaging permission was not granted.");
-        button.disabled = false;
-        return;
-      }
-      const ping = await pingNative();
-      if (ping?.ok) {
-        nativePermissionGranted = true;
-        nativeReconnecting = false;
-        nativeFailureCause = null;
-        showToast("Connected to ThunderLoad desktop app.");
-        await scanActiveTab();
-      } else if (ping?.timedOut) {
-        // The ping has not answered in 5 s. The worker may still
-        // be reloading to pick the permission up, and the
-        // background waits 30 s. Waiting state, not another
-        // prompt: the note below offers the retry once the wait
-        // settles into reconnecting.
-        notePingWaiting();
-        showToast("Waiting for the desktop app…");
-      } else {
-        // The ping settled as a failure (host not found, or the
-        // send failed outright). Final, same as base: reconnecting
-        // with Retry right away, no 30 s wait. The note names the
-        // cause (M1) instead of a bare "reconnecting".
-        nativeReconnecting = true;
-        nativePermissionGranted = false;
-        nativeFailureCause = ping?.cause || null;
-        showToast("Could not reach the desktop app.");
-        render();
-      }
-    } catch (error) {
-      showToast(nativeErrorMessage(error));
-      button.disabled = false;
-    }
+    await scanActiveTab();
   });
   note.append(button);
   sourceList.append(note);
@@ -532,7 +499,7 @@ function renderOtherMedia(others) {
     const download = el("button", "download-btn", "Download");
     download.addEventListener("click", async () => {
       download.disabled = true;
-      const result = await downloadOne(source, true);
+      const result = await downloadOne(source);
       showToast(result?.ok ? (result.message || "Download started.") : (result?.error || "Could not start this download."));
       download.disabled = false;
     });
@@ -782,55 +749,52 @@ async function downloadPrimary(button) {
     if (primaryVariants?.length) {
       const best = primaryVariants[0];
       const action = best.kind === "hls" ? "video.download" : best.kind === "dash" ? "dash.download" : "download.start";
-      result = await startVariant(best, primarySource, action, true);
+      result = await startVariant(best, primarySource, action);
     } else {
       // No inspected variants (inspect failed, or a Direct media
-      // primary): downloadOne inspects again and picks the best, and
-      // prompts for the nativeMessaging permission if needed.
-      result = await downloadOne(primarySource, true);
+      // primary): downloadOne inspects again and picks the best.
+      result = await downloadOne(primarySource);
     }
     showToast(result?.ok ? (result.message || "Download started.") : (result?.error || "Could not start this download."));
   } catch (error) { showToast(nativeErrorMessage(error)); }
   finally { button.textContent = originalText; button.disabled = false; }
 }
-async function downloadOne(source, askPermission = true) {
+async function downloadOne(source) {
   // Single-item download core, shared by the primary button and the
   // other-media rows. Returns a result instead of touching the UI,
   // so the caller can summarize.
   //
   // Fix 3: no silent browser fallback for Direct media. Previously a
-  // missing nativeMessaging permission — or any native failure — fell
+  // missing nativeMessaging permission, or any native failure, fell
   // through to BROWSER_DOWNLOAD, and a googlevideo segment downloaded
   // that way is a single audio/video chunk (the audio-only bug), with
   // no error shown. Now every kind goes through the ThunderLoad
-  // engine: requestNative() prompts for the optional nativeMessaging
-  // permission on demand (askPermission, the existing
-  // optional-permission pattern), and a missing permission, a denied
-  // prompt, or a disconnected/erroring host returns the clear
-  // "app not connected" error pointing at the desktop app's one-time
-  // Browser setup. There is no explicit "Download in browser" action
-  // in the popup, so no browser-download path remains in this
-  // function. `askPermission` lets the caller prompt on click.
+  // engine, and a missing permission or a disconnected/erroring host
+  // returns the clear "app not connected" error pointing at the
+  // desktop app's one-time Browser setup. There is no explicit
+  // "Download in browser" action in the popup, so no browser-download
+  // path remains in this function. There is no permission prompt on
+  // click: nativeMessaging is a required permission.
   try {
     if (source.kind === "HLS playlist" || source.kind === "DASH manifest") {
-      const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl }, askPermission);
+      const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl });
       if (!inspected?.ok) throw new Error(nativeErrorMessage(inspected?.error || "Could not inspect this media source."));
       const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
       variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
       const selected = variants[0];
       if (!selected) throw new Error(inspected.data?.variants?.[0]?.note || "No downloadable quality is exposed.");
       const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
-      return await startVariant(selected, source, action, askPermission);
+      return await startVariant(selected, source, action);
     }
     const filename = filenameFromUrl(source.url, "download.bin");
-    const result = await requestNative("download.start", { url: source.url, filename, referer: pageUrl }, askPermission);
+    const result = await requestNative("download.start", { url: source.url, filename, referer: pageUrl });
     if (result?.ok) return { ok: true, message: "Download started in ThunderLoad." };
     throw new Error(nativeErrorMessage(result?.error || "Could not start this download."));
   } catch (error) {
     return { ok: false, error: nativeErrorMessage(error) };
   }
 }
-async function startVariant(variant, source, action, askPermission = false) {
+async function startVariant(variant, source, action) {
   const filename = filenameFromUrl(source.url, "video");
   const result = await requestNative(action, {
     url: variant.url,
@@ -844,7 +808,7 @@ async function startVariant(variant, source, action, askPermission = false) {
     audioRepresentationId: variant.audioRepresentationId || "",
     // Slice 6: a live row records the stream as it arrives.
     live: !!(variant.isLive || variant.is_live)
-  }, askPermission);
+  });
   if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start the selected quality."));
   return { ok: true, message: "Downloading " + (variant.quality || "media") + " in ThunderLoad." };
 }
@@ -853,9 +817,9 @@ async function autoInspectPrimary() {
   if (primarySource.kind !== "DASH manifest" && primarySource.kind !== "HLS playlist") return;
   const target = primarySource;
   try {
-    // No permission prompt here: if the permission is missing, the
-    // inspect fails quietly and the primary button prompts on click.
-    const inspected = await requestNative("video.inspect", { url: target.url, referer: pageUrl }, false);
+    // No prompt here: if the permission is missing, the inspect
+    // fails quietly and the download shows the error instead.
+    const inspected = await requestNative("video.inspect", { url: target.url, referer: pageUrl });
     if (primarySource !== target) return;
     if (!inspected?.ok) return;
     const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
@@ -878,8 +842,8 @@ async function scanActiveTab() {
     // reachable, so a failed ping keeps the note up and the user
     // can retry from it. (The host answers ping itself, so this
     // is a fast round-trip, not an engine inspect.)
-    // Slice 3 (PR-3): granted-but-no-ping is the reconnecting
-    // state — the worker may have reloaded to pick the grant up.
+    // Slice 3 (PR-3): present-but-no-ping is the reconnecting
+    // state: the worker may have reloaded to pick the permission up.
     // The scan below still runs; only the note changes.
     if (typeof api.permissions?.contains === "function") {
       try {

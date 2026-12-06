@@ -105,24 +105,11 @@
   // PILL_AUTO_HIDE_MS is the default (Hamza's number if he corrects).
   const PILL_AUTO_HIDE_MS = 3000;
   let autoHideTimer = null;
-  // Slice 1b: shown when the nativeMessaging permission cannot be
-  // requested or is denied. Only Firefox has a manual path: the
-  // permission is revocable there, so the steps name the real toggle
-  // (about:addons → Details → Permissions). On Chromium
-  // nativeMessaging is a required permission since 0.3.13, so there
-  // is no toggle to enable and no manual steps are shown. The
-  // constant is null there and the call sites skip it.
-  // Chrome 148 exposes every extension API under `browser` too,
-  // so `typeof browser !== "undefined"` is NOT a Firefox signal
-  // anymore. It showed the Firefox about:addons steps on
-  // Chrome. Guard on runtime.getBrowserInfo, the Firefox-only
-  // API, as background.js does.
-  const MANUAL_PERMISSION_STEPS = (() => {
-    if (typeof globalThis.browser?.runtime?.getBrowserInfo === "function") {
-      return "Allow it manually: about:addons → ThunderLoad → Details → Permissions → enable native messaging, then reload.";
-    }
-    return null;
-  })();
+  // Slice 1b: no manual permission steps. nativeMessaging is a
+  // required permission, so there is no toggle to enable and no
+  // grant step to offer on either browser; a missing permission
+  // is fixed by reloading the extension, which the permission
+  // message already says.
   let buttonHost = null;
   let button = null;
   let status = null;
@@ -330,7 +317,7 @@
   // broadcast by the background to every tab). A formats list that
   // loaded while the app was alive must not keep hiding the
   // connect button after the app is gone, so the flag survives
-  // until something proves the app is back: a successful grant, a
+  // until something proves the app is back: a successful retry, a
   // successful inspect, or a download the host accepted.
   let nativeDisconnected = false;
 
@@ -349,13 +336,6 @@
     return nativeDisconnected || (!!error && isNativeConnectionError(error));
   }
 
-  // The note a successful permission grant writes. Compared by
-  // value, not by re-reading the DOM: a stale inspect error shown
-  // next to this note is contradictory — the app IS connected, the
-  // inspect just failed — so the button below reads "Try again"
-  // instead of "Connect desktop app" in that state.
-  const CONNECTED_NOTE = "Desktop app connected.";
-
   // Mirror of background.js isNativeConnectionError: a permission /
   // disconnect / timeout failure is a connection failure, not a
   // media failure, and the connect button is the way out of it.
@@ -369,7 +349,7 @@
   // below decides from it, so a mapped timeout must still read as
   // a connection failure, not a media failure.
   function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited|needs the desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
+    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
   }
 
   // X3: same cause split as background.js/popup.js. One generic
@@ -378,7 +358,7 @@
   // cause message; a message already mapped matches no cause
   // pattern, so double-mapping is a no-op.
   const NATIVE_CONNECTION_MESSAGES = {
-    permission: "ThunderLoad needs the desktop app permission. Grant it from the extension popup or the browser extension settings, then try again.",
+    permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
     "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
     forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
     died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
@@ -386,7 +366,7 @@
   };
   function nativeConnectionCause(message) {
     const text = String(message || "");
-    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|optional desktop-engine permission/i.test(text)) return "permission";
+    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
     if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
     if (/forbidden/i.test(text)) return "forbidden";
     if (/native host has exited|native host disconnected/i.test(text)) return "died";
@@ -402,10 +382,11 @@
   }
 
   // The background reloads the extension once when it finds a worker
-  // that started before the nativeMessaging grant (Chrome never gives
-  // such a worker runtime.connectNative). The reload invalidates this
-  // content script's runtime, so its next message fails with this
-  // error — the panel must offer a page refresh, not another connect.
+  // that started before the nativeMessaging permission was present
+  // (Chrome never gives such a worker runtime.connectNative). The
+  // reload invalidates this content script's runtime, so its next
+  // message fails with this error. The panel must offer a page
+  // refresh, not another connect.
   const EXTENSION_RELOADED_NOTE = "ThunderLoad reloaded to activate the permission. Refresh this page and the formats will load.";
   function isExtensionInvalidated(error) {
     return /extension context invalidated/i.test(error?.message || String(error || ""));
@@ -416,9 +397,6 @@
   // note the handler closed over is already detached.
   function applyConnectNote(text) {
     lastConnectNote = text;
-    // M3: a successful grant proves the app is back, so a
-    // disconnect flag from an earlier host death no longer applies.
-    if (text === CONNECTED_NOTE) nativeDisconnected = false;
     const live = panelEl()?.querySelector(".p-note");
     if (live) {
       live.textContent = text;
@@ -824,19 +802,19 @@
     return section;
   }
 
-  // Slice 1b: the permission action. Callers append it only when
+  // Slice 1b: the reconnect action. Callers append it only when
   // panelNeedsConnect says the panel is disconnected; a healthy
   // panel never shows it (M3). The note below it reports the
-  // result (granted, denied, or the manual steps) and stays in
-  // the panel so the user can retry or follow the steps.
+  // result and stays in the panel so the user can retry.
   // Returns a fragment (button + note) for the caller to append.
-  // onGranted (optional) runs after a successful grant only — e.g.
-  // to re-run the inspect that failed for lack of the permission,
-  // so the panel re-renders from the fresh result instead of
-  // leaving the stale error on screen next to the "connected"
-  // note. A denied or failed grant never runs it: the manual
-  // steps stay, unchanged.
-  function connectButton(onGranted, label) {
+  // onRetry (optional) re-runs the check that failed, e.g. the
+  // inspect that failed for lack of the connection, so the panel
+  // re-renders from the fresh result instead of leaving the stale
+  // error on screen. There is no permission prompt here:
+  // nativeMessaging is a required permission, so a missing
+  // permission cannot be granted from the panel; the click only
+  // retries, and a still-failing check re-renders the same error.
+  function connectButton(onRetry, label) {
     const connect = document.createElement("button");
     connect.type = "button";
     connect.className = "p-connect";
@@ -851,21 +829,12 @@
       connect.disabled = true;
       note.classList.remove("show");
       try {
-        // X7: a permission prompt waits on the user, so this race
-        // is long; it only fires when the background itself never
-        // answers.
-        const result = await sendMessageTimeout({ type: "REQUEST_NATIVE_PERMISSION" }, 120000);
-        if (result?.granted) {
-          applyConnectNote(CONNECTED_NOTE);
-          if (typeof onGranted === "function") onGranted();
-        } else {
-          if (MANUAL_PERMISSION_STEPS) applyConnectNote(MANUAL_PERMISSION_STEPS);
-        }
+        if (typeof onRetry === "function") onRetry();
       } catch (error) {
-        // The background reloaded the extension to pick up the grant;
-        // this script's runtime is invalidated until the page refreshes.
+        // The background reloaded the extension to pick up the
+        // permission; this script's runtime is invalidated until
+        // the page refreshes.
         if (isExtensionInvalidated(error)) applyConnectNote(EXTENSION_RELOADED_NOTE);
-        else if (MANUAL_PERMISSION_STEPS) applyConnectNote(MANUAL_PERMISSION_STEPS);
       } finally {
         note.classList.add("show");
         connect.disabled = false;
@@ -877,11 +846,10 @@
   }
 
   // Slice 1b: the no-media panel. The pill click used to show only
-  // a status message here, which left the permission prompt
-  // unreachable — the popup has no Download button when nothing is
-  // detected, so the prompt could never appear. The panel opens
-  // instead, with the reason plus the connect button when
-  // disconnected (M3).
+  // a status message here, which left no way to retry from here:
+  // the popup has no Download button when nothing is detected. The
+  // panel opens instead, with the reason plus the connect button
+  // when disconnected (M3).
   function openEmptyPanel(target) {
     panelPrimary = null;
     panelTarget = target;
@@ -912,12 +880,12 @@
     empty.className = "p-empty";
     empty.textContent = "No downloadable media URL is exposed by this player. DRM or protected streams may not be accessible.";
     panel.append(empty);
-    // M3: the button is the way to grant the permission when the
-    // app is not connected, so it shows here only then. A connected
-    // app with nothing detected shows no button: there is nothing
-    // to connect to. The grant retries the generic inspect: it is
-    // what failed for lack of the permission, and a success turns
-    // this panel into the formats panel (or hides the button).
+    // M3: the button is the way to retry when the app is not
+    // connected, so it shows here only then. A connected app with
+    // nothing detected shows no button: there is nothing to connect
+    // to. The retry re-runs the generic inspect: it is what failed
+    // for lack of the connection, and a success turns this panel
+    // into the formats panel (or hides the button).
     if (panelNeedsConnect(panelInspectError)) panel.append(connectButton(() => {
       if (panelTarget) tryGenericInspect(panelTarget);
     }));
@@ -1097,7 +1065,7 @@
         detail.textContent = panelYtDlp.detail;
         panel.append(detail);
       }
-      // The background reloaded the extension to pick up the grant, so
+      // The background reloaded the extension to pick up the permission, so
       // this panel's runtime is invalidated until the page refreshes:
       // offer a refresh, not another connect that cannot go through.
       if (panelYtDlp.needsRefresh) {
@@ -1108,18 +1076,14 @@
         refresh.addEventListener("click", () => location.reload());
         panel.append(refresh);
       } else if (panelNeedsConnect(panelYtDlp.error)) {
-        // A successful grant re-runs the inspect for this panel — the
-        // same onDone pattern as the tool-download fragment — so the
-        // stale permission error clears and the formats load. The
-        // "connected" note survives the re-render via lastConnectNote.
-        // When the error is itself a connection failure (e.g. a timed-out
-        // inspect) and the note already says connected, the app IS
-        // connected — the button reads "Try again", same click behaviour.
+        // A retry re-runs the inspect for this panel, the same
+        // onDone pattern as the tool-download fragment, so the
+        // stale connection error clears and the formats load.
         // M3: a media failure shows no button at all here:
         // connecting cannot fix it, and the app is connected.
         panel.append(connectButton(() => {
           if (panelTarget) openYtDlpPanel(panelTarget);
-        }, isNativeConnectionError(panelYtDlp.error) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+        }));
       }
     } else {
       const variants = panelYtDlp.variants || [];
@@ -1162,9 +1126,9 @@
       if (scroll.childElementCount) panel.append(scroll);
       // M3: formats listed means the inspect succeeded, so the app
       // is connected and the button stays hidden, unless the host
-      // died after the formats loaded. The grant re-runs the panel:
-      // without an onGranted the button would stay after a
-      // successful grant even though the app is back.
+      // died after the formats loaded. The retry re-runs the panel:
+      // without an onRetry the button would stay after a
+      // successful retry even though the app is back.
       if (panelNeedsConnect()) panel.append(connectButton(() => {
         if (panelTarget) openYtDlpPanel(panelTarget);
       }));
@@ -1233,7 +1197,7 @@
         if (panelEl()?.classList.contains("show")) renderYtDlpPanel();
       } catch (error) {
         if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
-        // The background reloaded the extension to pick up the grant,
+        // The background reloaded the extension to pick up the permission,
         // invalidating this script's runtime: the generic fallback
         // cannot run either, so show the refresh state instead.
         if (isExtensionInvalidated(error)) {
@@ -1427,7 +1391,7 @@
       scroll.append(details);
     }
     if (scroll.childElementCount) panel.append(scroll);
-    // The background reloaded the extension to pick up the grant, so
+    // The background reloaded the extension to pick up the permission, so
     // this panel's runtime is invalidated until the page refreshes:
     // offer a refresh, not another connect that cannot go through
     // (same branch as the yt-dlp panel's needsRefresh state).
@@ -1440,21 +1404,19 @@
       panel.append(refresh);
     } else if (panelNeedsConnect(panelInspectError)) {
       // Same stale-error pattern as the yt-dlp panel: a manifest
-      // inspect that failed for lack of the permission leaves its
-      // error text here, so a successful grant re-runs that inspect —
-      // only when an inspect error is actually showing. And as there:
-      // a connection error shown next to the connected note gets
-      // "Try again", not "Connect desktop app" for an app that is
-      // already connected. M3: formats listed, or a media failure,
-      // shows no button at all: the app is connected, or connecting
-      // cannot fix the failure. The grant re-proves the connection
-      // instead of keeping a button that now means disconnected:
-      // a failed inspect re-runs, and a healthy panel just
-      // re-renders (the grant already cleared the disconnect flag).
+      // inspect that failed for lack of the connection leaves its
+      // error text here, so a successful retry re-runs that inspect,
+      // only when an inspect error is actually showing. M3: formats
+      // listed, or a media failure, shows no button at all: the app
+      // is connected, or connecting cannot fix the failure. The
+      // retry re-proves the connection instead of keeping a button
+      // that now means disconnected: a failed inspect re-runs, and
+      // a healthy panel just re-renders (the retry already cleared
+      // the disconnect flag).
       panel.append(connectButton(() => {
         if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
         else if (panelPrimary) renderPanel();
-      }, isNativeConnectionError(panelInspectError) && lastConnectNote === CONNECTED_NOTE ? "Try again" : undefined));
+      }));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1513,7 +1475,7 @@
     } catch (error) {
       if (panelPrimary !== source) return;
       panelVariants = [];
-      // The background reloaded the extension to pick up the grant,
+      // The background reloaded the extension to pick up the permission,
       // invalidating this script's runtime: show the refresh state,
       // not the raw "Extension context invalidated" text.
       panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : nativeConnectionMessage(error?.message || "Could not inspect this stream.");
@@ -1781,11 +1743,8 @@
     // already settled (complete/error) is untouched, and a tracked
     // job already got its download.error event just before this.
     if (message?.type === "NATIVE_DISCONNECTED") {
-      // M3: the grant that wrote the "connected" note is no longer
-      // true. Clear the note, or the panel shows the stale note next
-      // to a failing inspect. Clearing it also flips the button
-      // label back from "Try again" to "Connect desktop app": the
-      // label logic reads lastConnectNote === CONNECTED_NOTE.
+      // M3: the last connect note is no longer true. Clear it, or
+      // the panel shows the stale note next to a failing inspect.
       lastConnectNote = "";
       nativeDisconnected = true;
       const liveNote = panelEl()?.querySelector(".p-note");
