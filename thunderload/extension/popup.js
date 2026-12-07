@@ -56,6 +56,7 @@ let ytdlpInspectDetail = null;
 // the host sent one. Cleared when a download completes.
 let lastDownloadError = null;
 let lastDownloadDetail = null;
+let lastFallbackNotice = null;
 let ytdlpToolsMissing = null;
 let ytdlpDenoMissing = false;
 let ytdlpGeneric = false;
@@ -87,9 +88,9 @@ const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 // audio/video chunk, not the video, so there is no silent browser
 // fallback any more: a missing permission or a disconnected host
 // surfaces this error instead, pointing at the desktop app's
-// one-time Browser setup (the setup steps themselves live in the
-// desktop app, not here).
-const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
+// Settings → Browser connection step (the setup steps themselves
+// live in the desktop app, not here).
+const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app, go to Settings → Browser connection, and choose Connect browser, then try again.";
 // X3: same cause split as background.js. One generic string hid
 // whether the permission, the host registration, the extension ID,
 // a dead host, or a timeout was the cause. Keep the two copies in
@@ -98,7 +99,7 @@ const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the T
 // so double-mapping is a no-op.
 const NATIVE_CONNECTION_MESSAGES = {
   permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
-  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app, go to Settings → Browser connection, select this browser, and choose Connect browser, then try again.",
   forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
   died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
   timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
@@ -106,7 +107,7 @@ const NATIVE_CONNECTION_MESSAGES = {
 function nativeConnectionCause(message) {
   const text = String(message || "");
   if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
-  if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
+  if (/native messaging host not found|specified native messaging host not found|no such native application/i.test(text)) return "not-found";
   if (/forbidden/i.test(text)) return "forbidden";
   if (/native host has exited|native host disconnected/i.test(text)) return "died";
   if (/timed out/i.test(text)) return "timeout";
@@ -114,7 +115,7 @@ function nativeConnectionCause(message) {
   return null;
 }
 function isNativeConnectionError(message) {
-  return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
+  return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(error) {
   const text = error?.message || String(error || "");
@@ -161,11 +162,7 @@ async function requestNative(action, payload) {
   // its own answer normally wins.
   return sendMessageTimeout({ type: "NATIVE_REQUEST", action, payload }, 45000);
 }
-// Slice 3 (PR-3): a stale worker reloads the background once when
-// the permission appears, which kills the in-flight ping, so the
-// message may never settle. Race the ping so the popup shows the
-// reconnecting state
-// instead of hanging on "Scanning this tab…" or a disabled button.
+// The ping may never settle (a slow host, a stuck worker), so race it and show the reconnecting state instead of hanging on "Scanning this tab…" or a disabled button.
 // The race result is { ok, timedOut }: timedOut is true only when
 // the 5 s race fired before any answer. A null at 5 s does not mean
 // the host is gone, only that it has not answered yet.
@@ -460,6 +457,14 @@ function appendDownloadErrorNote() {
   sourceList.append(el("div", "ytdlp-note", "Download failed: " + lastDownloadError));
   if (lastDownloadDetail) sourceList.append(el("div", "ytdlp-note", lastDownloadDetail));
 }
+// m4/m5/m13: a browser-fallback outcome from an earlier open (the
+// intercept queue, the context menu, or a panel download) stays
+// visible like a download failure instead of vanishing with the
+// toast that reported it at the time.
+function appendFallbackNote() {
+  if (!lastFallbackNotice) return;
+  sourceList.append(el("div", "ytdlp-note", lastFallbackNotice));
+}
 function otherLabel(source) {
   const name = filenameFromUrl(source.url, "");
   if (name) return name;
@@ -514,6 +519,7 @@ function render() {
   appendNativePermissionNote();
   appendHostPermissionNote();
   appendDownloadErrorNote();
+  appendFallbackNote();
   primarySource = null;
   primaryVariants = null;
   // Slice 3: a yt-dlp page gets the yt-dlp card as its primary —
@@ -771,7 +777,7 @@ async function downloadOne(source) {
   // no error shown. Now every kind goes through the ThunderLoad
   // engine, and a missing permission or a disconnected/erroring host
   // returns the clear "app not connected" error pointing at the
-  // desktop app's one-time Browser setup. There is no explicit
+  // desktop app's Settings → Browser connection step. There is no explicit
   // "Download in browser" action in the popup, so no browser-download
   // path remains in this function. There is no permission prompt on
   // click: nativeMessaging is a required permission.
@@ -842,8 +848,7 @@ async function scanActiveTab() {
     // reachable, so a failed ping keeps the note up and the user
     // can retry from it. (The host answers ping itself, so this
     // is a fast round-trip, not an engine inspect.)
-    // Slice 3 (PR-3): present-but-no-ping is the reconnecting
-    // state: the worker may have reloaded to pick the permission up.
+    // Present-but-no-ping is the reconnecting state: the host may still be starting.
     // The scan below still runs; only the note changes.
     if (typeof api.permissions?.contains === "function") {
       try {
@@ -882,6 +887,24 @@ async function scanActiveTab() {
     hostPermissionGranted = result.hostPermissionGranted !== false;
     // Slice 6: downloads intercepted while the desktop app was down.
     pendingIntercepts = Array.isArray(result.pendingIntercepts) ? result.pendingIntercepts : [];
+    // m6: the stored failure/fallback from a previous open. A live
+    // error already on screen wins over the stored one.
+    const storedNotice = result.lastDownloadNotice || null;
+    if (storedNotice?.kind === "download-error") {
+      if (!lastDownloadError) {
+        lastDownloadError = storedNotice.error || "Download failed.";
+        lastDownloadDetail = storedNotice.detail || null;
+      }
+    } else if (storedNotice) {
+      // N1: a fallback carries no tabId, so the background passes it
+      // through for every tab. Match it against this tab first, or a
+      // fallback recorded for a video on tab A would show in the
+      // popup on tab B. The notice URL is the download URL, so it is
+      // matched against this tab's page URL or its sources, not the
+      // page URL alone. A notice with no URL still shows, as before.
+      const noticeForThisTab = !storedNotice.url || storedNotice.url === pageUrl || sources.some((source) => source.url === storedNotice.url);
+      if (noticeForThisTab && !lastFallbackNotice) lastFallbackNotice = storedNotice.ok ? (storedNotice.message || "Downloaded in the browser.") : ("Browser download failed: " + (storedNotice.error || "Unknown error."));
+    }
     if (result.ytdlp) {
       // An inspect already ran for this tab (this popup session or
       // the cached background entry): show its formats, no re-spawn.
@@ -981,6 +1004,7 @@ api.runtime.onMessage.addListener((message) => {
     if (event?.event === "download.complete") {
       lastDownloadError = null;
       lastDownloadDetail = null;
+      lastFallbackNotice = null;
       showToast("Download complete: " + event.path);
       render();
     }
@@ -992,6 +1016,12 @@ api.runtime.onMessage.addListener((message) => {
       lastDownloadDetail = event.detail || null;
       showToast("Download failed: " + event.error);
       render();
+    }
+    // Group 5: a host reply with no matching request (a malformed
+    // frame answered as id "unknown") is broadcast when nothing is
+    // waiting for it. Show it instead of dropping it silently.
+    if (event?.ok === false && typeof event?.error === "string") {
+      showToast(event.error);
     }
     // Slice 3: tool-download progress — the line names the tool.
     if (event?.event === "ytdlp.tool_progress") {
