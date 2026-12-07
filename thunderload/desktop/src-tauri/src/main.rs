@@ -1424,8 +1424,8 @@ fn chrome_key_manifest_path(install_dir: &Path) -> PathBuf {
 /// `allowed_origins` already recorded in a manifest file on disk, if
 /// the file exists and parses; anything else reads as "no origins yet".
 /// Never fails: a corrupt or missing file simply contributes nothing.
-/// Windows-only in production; the tests below exercise the merge.
-#[cfg(any(target_os = "windows", test))]
+/// Used by the shared-manifest merge and by registration discovery,
+/// so it is available on every platform, not only Windows.
 fn manifest_allowed_origins(manifest_path: &Path) -> Vec<String> {
     let text = match std::fs::read_to_string(manifest_path) {
         Ok(text) => text,
@@ -1446,6 +1446,89 @@ fn manifest_allowed_origins(manifest_path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `allowed_extensions` already recorded in a manifest file on disk, if
+/// the file exists and parses; anything else reads as "no IDs yet".
+/// The Firefox counterpart of `manifest_allowed_origins`, used by
+/// registration discovery. Never fails.
+fn manifest_allowed_extensions(manifest_path: &Path) -> Vec<String> {
+    let text = match std::fs::read_to_string(manifest_path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let manifest: Value = match serde_json::from_str(&text) {
+        Ok(manifest) => manifest,
+        Err(_) => return Vec::new(),
+    };
+    manifest["allowed_extensions"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The extension ID carried by one Chromium `allowed_origins` entry
+/// (`chrome-extension://<id>/`), or `None` when the entry is not a
+/// well-formed Chromium origin. Used by registration discovery.
+fn chromium_id_from_origin(origin: &str) -> Option<String> {
+    let id = origin
+        .strip_prefix("chrome-extension://")?
+        .strip_suffix('/')?;
+    if id.len() == 32 && id.chars().all(|ch| ('a'..='p').contains(&ch)) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extension IDs recorded in one manifest file on disk, for the browser
+/// that manifest belongs to. Never fails: a missing or corrupt file
+/// simply contributes nothing.
+fn manifest_extension_ids(manifest_path: &Path, family: NativeBrowserFamily) -> Vec<String> {
+    match family {
+        NativeBrowserFamily::Chromium => manifest_allowed_origins(manifest_path)
+            .into_iter()
+            .filter_map(|origin| chromium_id_from_origin(&origin))
+            .collect(),
+        NativeBrowserFamily::Firefox => manifest_allowed_extensions(manifest_path),
+    }
+}
+
+/// Record one discovered registration, unless the ID is invalid for
+/// that browser or the same browser and ID were already recorded.
+fn push_discovered(found: &mut Vec<DiscoveredNativeHost>, browser: &str, extension_id: String) {
+    let Some(family) = native_browser_family(browser) else {
+        return;
+    };
+    if validate_native_extension_id(family, &extension_id).is_err() {
+        return;
+    }
+    if found
+        .iter()
+        .any(|item| item.browser == browser && item.extension_id == extension_id)
+    {
+        return;
+    }
+    found.push(DiscoveredNativeHost {
+        browser: browser.to_string(),
+        extension_id,
+    });
+}
+
+/// The previous extension ID worth pruning from the shared
+/// Chrome-key manifest: the browser's old ID, when it is set and
+/// differs from the ID being registered now. Anything else prunes
+/// nothing (see `merged_chrome_key_origins`): an empty previous ID
+/// means the browser was never saved, and the current ID is already
+/// in the merge, so passing it would drop the ID just registered.
+fn previous_extension_id_to_prune<'a>(previous: Option<&'a str>, current: &str) -> Option<&'a str> {
+    previous
+        .map(str::trim)
+        .filter(|previous| !previous.is_empty() && *previous != current)
+}
+
 /// Merged `allowed_origins` for the shared Chrome-key manifest: the
 /// origin being registered now, plus every origin already recorded in
 /// the shared manifest and in the pre-fix per-browser Opera manifest
@@ -1453,22 +1536,33 @@ fn manifest_allowed_origins(manifest_path: &Path) -> Vec<String> {
 /// Sorted and de-duplicated, so registering the same IDs again writes
 /// byte-identical content — the startup re-register is a no-op in
 /// effect, and a run that only knows one browser's ID never drops the
-/// other's. One wart, accepted: when a user changes one browser's
-/// extension ID, the old ID's origin stays allowlisted (the manifest
-/// alone cannot tell which browser an origin belongs to). A stale
-/// origin is harmless — Chrome only connects an extension that is
-/// actually installed under that ID — and it disappears if the
-/// manifest is ever re-created from scratch.
+/// other's.
+///
+/// `prune_extension_id` is the browser's previous extension ID, when
+/// the user changed it: that origin is dropped from the merge, so a
+/// changed ID stops accumulating stale origins in the shared manifest.
+/// The caller must only pass a previous ID no other browser still uses
+/// (the frontend checks the saved IDs); the shared manifest alone
+/// cannot tell which browser an origin belongs to, so the backend
+/// trusts the caller here. Passing the ID being registered now, or
+/// `None`, prunes nothing.
 /// Windows-only in production; the tests below exercise the merge.
 #[cfg(any(target_os = "windows", test))]
 fn merged_chrome_key_origins(
     shared_manifest_path: &Path,
     legacy_opera_manifest_path: &Path,
     extension_id: &str,
+    prune_extension_id: Option<&str>,
 ) -> Vec<String> {
     let mut origins = vec![chrome_extension_origin(extension_id)];
     origins.extend(manifest_allowed_origins(shared_manifest_path));
     origins.extend(manifest_allowed_origins(legacy_opera_manifest_path));
+    if let Some(previous) = prune_extension_id {
+        if previous != extension_id {
+            let stale = chrome_extension_origin(previous);
+            origins.retain(|origin| origin != &stale);
+        }
+    }
     origins.sort();
     origins.dedup();
     origins
@@ -1764,10 +1858,19 @@ fn install_native_host_binary(
 async fn register_native_host(
     browser: String,
     extension_id: String,
+    previous_extension_id: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     let browser = browser.trim().to_ascii_lowercase();
     let extension_id = extension_id.trim();
+    // The previous ID for this browser, when the user changed it. The
+    // frontend passes it only when no other user-saved Chrome-key
+    // browser still uses that ID, so the shared Chrome-key manifest
+    // can drop the stale origin instead of accumulating it (see
+    // `merged_chrome_key_origins`). Other browsers write a fresh
+    // single-origin manifest, so they need no pruning.
+    let previous_extension_id =
+        previous_extension_id_to_prune(previous_extension_id.as_deref(), extension_id);
     #[cfg(target_os = "windows")]
     {
         let family = native_browser_family(&browser)
@@ -1796,8 +1899,12 @@ async fn register_native_host(
         let legacy_opera_manifest = install_dir.join("opera-native-host.json");
         let (manifest, manifest_path) = if is_chrome_key_browser(&browser) {
             let shared_path = chrome_key_manifest_path(&install_dir);
-            let origins =
-                merged_chrome_key_origins(&shared_path, &legacy_opera_manifest, extension_id);
+            let origins = merged_chrome_key_origins(
+                &shared_path,
+                &legacy_opera_manifest,
+                extension_id,
+                previous_extension_id,
+            );
             (
                 native_host_manifest_chromium(&origins, &host_path),
                 shared_path,
@@ -1834,6 +1941,10 @@ async fn register_native_host(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        // Each browser writes its own single-origin manifest here, so
+        // a changed ID already drops the old one; there is nothing to
+        // prune from a shared file.
+        let _ = previous_extension_id;
         let family = native_browser_family(&browser)
             .ok_or_else(|| "Choose Chrome, Edge, Brave, Opera, Vivaldi or Firefox.".to_string())?;
         validate_native_extension_id(family, extension_id)?;
@@ -1875,7 +1986,7 @@ async fn register_native_host(
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = (browser, extension_id, app);
+        let _ = (browser, extension_id, previous_extension_id, app);
         Err("Browser native-host setup is not supported on this platform.".into())
     }
 }
@@ -2046,6 +2157,175 @@ async fn check_native_host(
         let _ = (browser, extension_id, app);
         Err("Browser native-host setup is not supported on this platform.".into())
     }
+}
+
+/// One browser registration found on disk, as the Settings UI reports
+/// it: the browser id and the extension ID its manifest authorises.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredNativeHost {
+    browser: String,
+    extension_id: String,
+}
+
+/// One manifest file discovery reads, and the browsers it registers.
+/// Most manifests belong to one browser; the shared Chrome-key
+/// manifest registers both Chrome and Opera, because Opera reads
+/// Chrome's key and the shared file cannot tell which of them an
+/// origin belongs to (see `discover_native_host_ids`).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+struct DiscoveryManifest {
+    browsers: &'static [&'static str],
+    path: PathBuf,
+    family: NativeBrowserFamily,
+}
+
+/// Manifests discovery reads on Windows: one per browser in the
+/// install dir, plus the shared Chrome-key manifest (both Chrome and
+/// Opera) and the pre-fix per-browser Opera manifest (Opera only).
+#[cfg(target_os = "windows")]
+fn discovery_manifests_windows(install_dir: &Path) -> Vec<DiscoveryManifest> {
+    vec![
+        DiscoveryManifest {
+            browsers: &["edge"],
+            path: install_dir.join("edge-native-host.json"),
+            family: NativeBrowserFamily::Chromium,
+        },
+        DiscoveryManifest {
+            browsers: &["brave"],
+            path: install_dir.join("brave-native-host.json"),
+            family: NativeBrowserFamily::Chromium,
+        },
+        DiscoveryManifest {
+            browsers: &["vivaldi"],
+            path: install_dir.join("vivaldi-native-host.json"),
+            family: NativeBrowserFamily::Chromium,
+        },
+        DiscoveryManifest {
+            browsers: &["firefox"],
+            path: install_dir.join("firefox-native-host.json"),
+            family: NativeBrowserFamily::Firefox,
+        },
+        DiscoveryManifest {
+            browsers: &["chrome", "opera"],
+            path: install_dir.join("chrome-native-host.json"),
+            family: NativeBrowserFamily::Chromium,
+        },
+        DiscoveryManifest {
+            browsers: &["opera"],
+            path: install_dir.join("opera-native-host.json"),
+            family: NativeBrowserFamily::Chromium,
+        },
+    ]
+}
+
+/// Manifests discovery reads on Linux/macOS: each browser's own file
+/// in its NativeMessagingHosts directory. No Chromium here: the
+/// Settings UI offers no Chromium browser (see NATIVE_BROWSERS in
+/// App.tsx), so a discovered Chromium ID would become a hidden saved
+/// entry the gate checks forever and the user can never remove
+/// through the UI. The install script registers no Chromium browser
+/// either; Chromium stays a valid family for the extension package
+/// only (see `save_extension_file`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discovery_manifests_unix(home: &Path) -> Vec<DiscoveryManifest> {
+    let mut manifests = Vec::new();
+    for browser in ["chrome", "edge", "brave", "opera", "vivaldi", "firefox"] {
+        let Some(family) = native_browser_family(browser) else {
+            continue;
+        };
+        let Some(dir) = native_manifest_dir(browser, home) else {
+            continue;
+        };
+        let browsers: &'static [&'static str] = match browser {
+            "chrome" => &["chrome"],
+            "edge" => &["edge"],
+            "brave" => &["brave"],
+            "opera" => &["opera"],
+            "vivaldi" => &["vivaldi"],
+            "firefox" => &["firefox"],
+            _ => continue,
+        };
+        manifests.push(DiscoveryManifest {
+            browsers,
+            path: dir.join("com.thunderload.host.json"),
+            family,
+        });
+    }
+    manifests
+}
+
+/// Extension IDs found in the given manifests, in Settings
+/// (NATIVE_BROWSERS) order: the discovery core of
+/// `discover_native_host_ids`, split out so tests can drive it with
+/// manifests on disk instead of a live install dir. A missing, corrupt
+/// or invalid manifest simply contributes nothing.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+fn discover_native_host_ids_from(manifests: &[DiscoveryManifest]) -> Vec<DiscoveredNativeHost> {
+    let mut found: Vec<DiscoveredNativeHost> = Vec::new();
+    for manifest in manifests {
+        for id in manifest_extension_ids(&manifest.path, manifest.family) {
+            for browser in manifest.browsers {
+                push_discovered(&mut found, browser, id.clone());
+            }
+        }
+    }
+    // The Settings list renders in NATIVE_BROWSERS order; keep the
+    // discovery result in that same order so the merge is stable.
+    let rank = |browser: &str| match browser {
+        "chrome" => 0,
+        "edge" => 1,
+        "brave" => 2,
+        "opera" => 3,
+        "vivaldi" => 4,
+        "firefox" => 5,
+        _ => 6,
+    };
+    found.sort_by_key(|item| (rank(&item.browser), item.browser.clone()));
+    found
+}
+
+/// Browsers registered on disk by any path, not only by this desktop
+/// app. The install script (`register-native-host.ps1`) writes the
+/// same manifests and registry keys the desktop app writes, but the
+/// desktop app used to know only the IDs saved in its own Settings:
+/// a script-installed browser was never checked or repaired by the
+/// startup gate, so a browser reset or a host update silently broke
+/// it until the user pasted the ID into Settings. Discovery reads the
+/// IDs back out of the manifests on disk, so the frontend can persist
+/// them and the gate can verify and repair them like any other.
+///
+/// Windows: the per-browser manifests in the install dir, plus the
+/// shared Chrome-key manifest. Chrome and Opera share that one
+/// manifest and it cannot tell which of them an origin belongs to, so
+/// each shared origin is reported for both: Opera reads Chrome's key,
+/// so an origin in the shared manifest genuinely registers Opera too,
+/// and re-registering both is a merge no-op. The pre-fix per-browser
+/// Opera manifest, when it still exists, is Opera only.
+/// Linux/macOS: each browser's own manifest in its
+/// NativeMessagingHosts directory. A missing, corrupt or invalid
+/// manifest simply contributes nothing; discovery never fails the
+/// gate, it only adds what it can prove.
+#[tauri::command]
+async fn discover_native_host_ids(
+    app: tauri::AppHandle,
+) -> Result<Vec<DiscoveredNativeHost>, String> {
+    let _ = &app;
+    let mut found: Vec<DiscoveredNativeHost> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let install_dir = local_app_data.join("ThunderLoad").join("native-host");
+            found = discover_native_host_ids_from(&discovery_manifests_windows(&install_dir));
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if let Ok(home) = home_dir() {
+            found = discover_native_host_ids_from(&discovery_manifests_unix(&home));
+        }
+    }
+    Ok(found)
 }
 
 /// One browser that stays connected, as the Settings UI reports it:
@@ -3265,7 +3545,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
         .run(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
 }
@@ -3407,14 +3687,18 @@ mod scheduler_tests {
 
 #[cfg(test)]
 mod native_host_tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::discovery_manifests_unix;
     use super::{
-        chrome_extension_origin, chrome_key_origin_must_stay, describe_host_install_error,
-        install_native_host_binary, is_chrome_key_browser, manifest_allowed_origins,
-        manifest_host_path, merged_chrome_key_origins, native_browser_family,
-        native_host_binary_name, native_host_content_hash, native_host_locked_message,
-        native_host_manifest, native_host_manifest_chromium,
-        native_host_manifest_matches_expected, remove_chrome_key_origin,
-        validate_native_extension_id, ConnectedBrowser, NativeBrowserFamily,
+        chrome_extension_origin, chrome_key_origin_must_stay, chromium_id_from_origin,
+        describe_host_install_error, discover_native_host_ids_from, install_native_host_binary,
+        is_chrome_key_browser, manifest_allowed_extensions, manifest_allowed_origins,
+        manifest_extension_ids, manifest_host_path, merged_chrome_key_origins,
+        native_browser_family, native_host_binary_name, native_host_content_hash,
+        native_host_locked_message, native_host_manifest, native_host_manifest_chromium,
+        native_host_manifest_matches_expected, previous_extension_id_to_prune, push_discovered,
+        remove_chrome_key_origin, validate_native_extension_id, ConnectedBrowser,
+        DiscoveredNativeHost, DiscoveryManifest, NativeBrowserFamily,
     };
     use serde_json::json;
     use std::path::Path;
@@ -3684,8 +3968,12 @@ mod native_host_tests {
         )
         .unwrap();
         // Re-registering Chrome must keep Opera's origin, not drop it.
-        let merged =
-            merged_chrome_key_origins(&shared, &legacy_opera, "abcdefghijklmnopabcdefghijklmnop");
+        let merged = merged_chrome_key_origins(
+            &shared,
+            &legacy_opera,
+            "abcdefghijklmnopabcdefghijklmnop",
+            None,
+        );
         assert_eq!(
             merged,
             vec![
@@ -3695,8 +3983,12 @@ mod native_host_tests {
         );
         // Registering Opera (whose ID lived only in the legacy file)
         // must keep Chrome's origin too.
-        let merged =
-            merged_chrome_key_origins(&shared, &legacy_opera, "ponmlkjihgfedcbaponmlkjihgfedcba");
+        let merged = merged_chrome_key_origins(
+            &shared,
+            &legacy_opera,
+            "ponmlkjihgfedcbaponmlkjihgfedcba",
+            None,
+        );
         assert_eq!(merged.len(), 2);
         // A manifest built from the merged origins authorises both IDs.
         let host = dir.join("thunderload-host");
@@ -3725,6 +4017,7 @@ mod native_host_tests {
             &manifest_path,
             &legacy_opera,
             "abcdefghijklmnopabcdefghijklmnop",
+            None,
         );
         assert_eq!(merged_again, merged);
         // A missing or corrupt manifest contributes no origins.
@@ -3732,6 +4025,149 @@ mod native_host_tests {
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, b"{not json").unwrap();
         assert!(manifest_allowed_origins(&corrupt).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chrome_key_merge_prunes_the_replaced_id() {
+        // m14: changing one browser's extension ID used to leave the
+        // old origin allowlisted forever, because the merge only ever
+        // added origins. Passing the previous ID drops it, while the
+        // other browser's origin survives.
+        let dir = std::env::temp_dir().join("thunderload-chrome-key-prune-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = dir.join("chrome-native-host.json");
+        let legacy_opera = dir.join("opera-native-host.json");
+        let old_chrome = "abcdefghijklmnopabcdefghijklmnop";
+        let opera = "ponmlkjihgfedcbaponmlkjihgfedcba";
+        let new_chrome = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(
+            &shared,
+            serde_json::to_vec_pretty(&native_host_manifest_chromium(
+                &[
+                    chrome_extension_origin(old_chrome),
+                    chrome_extension_origin(opera),
+                ],
+                Path::new("C:\\host\\thunderload-host.exe"),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        // Chrome changes its ID: the old Chrome origin goes, Opera's stays.
+        let merged =
+            merged_chrome_key_origins(&shared, &legacy_opera, new_chrome, Some(old_chrome));
+        assert_eq!(
+            merged,
+            vec![
+                chrome_extension_origin(new_chrome),
+                chrome_extension_origin(opera),
+            ]
+        );
+        // Pruning the ID being registered now, or an unknown ID, drops
+        // nothing: a re-register is still a no-op.
+        let merged =
+            merged_chrome_key_origins(&shared, &legacy_opera, old_chrome, Some(old_chrome));
+        assert_eq!(
+            merged,
+            vec![
+                chrome_extension_origin(old_chrome),
+                chrome_extension_origin(opera),
+            ]
+        );
+        let merged = merged_chrome_key_origins(
+            &shared,
+            &legacy_opera,
+            new_chrome,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        assert_eq!(merged.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_reads_ids_from_manifests_and_drops_bad_ones() {
+        // M10: the IDs a manifest authorises are what discovery
+        // reports, in either format; anything malformed is ignored
+        // instead of becoming a saved ID.
+        assert_eq!(
+            chromium_id_from_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"),
+            Some("abcdefghijklmnopabcdefghijklmnop".to_string())
+        );
+        assert_eq!(
+            chromium_id_from_origin("chrome-extension://not-an-id/"),
+            None
+        );
+        assert_eq!(chromium_id_from_origin("https://example.com/"), None);
+        let dir = std::env::temp_dir().join("thunderload-discovery-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chrome_manifest = dir.join("chrome-native-host.json");
+        std::fs::write(
+            &chrome_manifest,
+            serde_json::to_vec_pretty(&native_host_manifest_chromium(
+                &[
+                    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_string(),
+                    "chrome-extension://bad/".to_string(),
+                ],
+                Path::new("C:\\host\\thunderload-host.exe"),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_extension_ids(&chrome_manifest, NativeBrowserFamily::Chromium),
+            vec!["abcdefghijklmnopabcdefghijklmnop".to_string()]
+        );
+        assert!(manifest_extension_ids(
+            &dir.join("does-not-exist.json"),
+            NativeBrowserFamily::Chromium
+        )
+        .is_empty());
+        let firefox_manifest = dir.join("firefox-native-host.json");
+        std::fs::write(
+            &firefox_manifest,
+            serde_json::to_vec_pretty(&json!({
+                "name": "com.thunderload.host",
+                "description": "ThunderLoad local download engine",
+                "type": "stdio",
+                "allowed_extensions": ["thunderload@example.com"],
+                "path": "C:\\host\\thunderload-host.exe",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_extension_ids(&firefox_manifest, NativeBrowserFamily::Firefox),
+            vec!["thunderload@example.com".to_string()]
+        );
+        assert_eq!(
+            manifest_allowed_extensions(&firefox_manifest),
+            vec!["thunderload@example.com".to_string()]
+        );
+        // Recording drops duplicates and IDs that are invalid for the
+        // browser, so a corrupt manifest can never seed a bad saved ID.
+        let mut found: Vec<DiscoveredNativeHost> = Vec::new();
+        push_discovered(
+            &mut found,
+            "chrome",
+            "abcdefghijklmnopabcdefghijklmnop".to_string(),
+        );
+        push_discovered(
+            &mut found,
+            "chrome",
+            "abcdefghijklmnopabcdefghijklmnop".to_string(),
+        );
+        push_discovered(&mut found, "chrome", "bad".to_string());
+        push_discovered(&mut found, "firefox", "thunderload@example.com".to_string());
+        push_discovered(
+            &mut found,
+            "firefox",
+            "abcdefghijklmnopabcdefghijklmnop".to_string(),
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].browser, "chrome");
+        assert_eq!(found[1].browser, "firefox");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4087,6 +4523,134 @@ mod native_host_tests {
             PathBuf::from("/Users/u/Library/Application Support/Vivaldi/NativeMessagingHosts")
         );
         assert_eq!(native_manifest_dir("safari", home), None);
+    }
+
+    #[test]
+    fn previous_extension_id_prunes_only_a_set_different_id() {
+        // m4: the filter `register_native_host` applies before it
+        // hands a previous ID to the shared-manifest merge: an empty
+        // or unchanged previous ID must prune nothing, or the merge
+        // would drop the ID being registered now.
+        let current = "abcdefghijklmnopabcdefghijklmnop";
+        assert_eq!(previous_extension_id_to_prune(None, current), None);
+        assert_eq!(previous_extension_id_to_prune(Some(""), current), None);
+        assert_eq!(previous_extension_id_to_prune(Some("   "), current), None);
+        assert_eq!(previous_extension_id_to_prune(Some(current), current), None);
+        assert_eq!(
+            previous_extension_id_to_prune(Some("  ponmlkjihgfedcbaponmlkjihgfedcba  "), current),
+            Some("ponmlkjihgfedcbaponmlkjihgfedcba")
+        );
+    }
+
+    #[test]
+    fn discovery_reports_shared_manifest_for_chrome_and_opera() {
+        // M1: the shared Chrome-key manifest cannot tell which of
+        // the two browsers an origin belongs to, so every origin in
+        // it is reported for BOTH Chrome and Opera: that is what
+        // makes the frontend provenance in App.tsx necessary: without
+        // it a removed Opera is re-persisted from Chrome's origin.
+        // This pins the discovery side of that contract, in Settings
+        // order, with the pre-fix per-browser Opera manifest staying
+        // Opera-only and bad origins dropped.
+        let dir = std::env::temp_dir().join("thunderload-discovery-shared-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chrome_id = "abcdefghijklmnopabcdefghijklmnop";
+        let opera_id = "ponmlkjihgfedcbaponmlkjihgfedcba";
+        let host = dir.join("thunderload-host.exe");
+        std::fs::write(&host, b"fake-host").unwrap();
+        let shared = dir.join("chrome-native-host.json");
+        std::fs::write(
+            &shared,
+            serde_json::to_vec_pretty(&native_host_manifest_chromium(
+                &[
+                    chrome_extension_origin(chrome_id),
+                    chrome_extension_origin(opera_id),
+                    "chrome-extension://bad/".to_string(),
+                ],
+                &host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let legacy_opera = dir.join("opera-native-host.json");
+        std::fs::write(
+            &legacy_opera,
+            serde_json::to_vec_pretty(&native_host_manifest_chromium(
+                &[chrome_extension_origin(opera_id)],
+                &host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let edge = dir.join("edge-native-host.json");
+        std::fs::write(
+            &edge,
+            serde_json::to_vec_pretty(&native_host_manifest_chromium(
+                &[chrome_extension_origin(chrome_id)],
+                &host,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let found = discover_native_host_ids_from(&[
+            DiscoveryManifest {
+                browsers: &["edge"],
+                path: edge,
+                family: NativeBrowserFamily::Chromium,
+            },
+            DiscoveryManifest {
+                browsers: &["chrome", "opera"],
+                path: shared,
+                family: NativeBrowserFamily::Chromium,
+            },
+            DiscoveryManifest {
+                browsers: &["opera"],
+                path: legacy_opera,
+                family: NativeBrowserFamily::Chromium,
+            },
+            DiscoveryManifest {
+                browsers: &["firefox"],
+                path: dir.join("does-not-exist.json"),
+                family: NativeBrowserFamily::Firefox,
+            },
+        ]);
+        // Chrome and Opera each report both shared origins, Edge
+        // reports its own, the legacy Opera manifest adds nothing
+        // new, and the bad origin and the missing file add nothing.
+        let reported: Vec<(&str, &str)> = found
+            .iter()
+            .map(|item| (item.browser.as_str(), item.extension_id.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                ("chrome", chrome_id),
+                ("chrome", opera_id),
+                ("edge", chrome_id),
+                ("opera", chrome_id),
+                ("opera", opera_id),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn discovery_manifests_unix_never_reports_chromium() {
+        // m2: Chromium has no entry in the Settings browser list, so
+        // discovery must not report it: a discovered Chromium ID
+        // would become a hidden saved entry the gate checks forever
+        // and the user can never remove through the UI.
+        let home = Path::new("/home/u");
+        let browsers: Vec<&str> = discovery_manifests_unix(home)
+            .iter()
+            .flat_map(|manifest| manifest.browsers.iter().copied())
+            .collect();
+        assert_eq!(
+            browsers,
+            vec!["chrome", "edge", "brave", "opera", "vivaldi", "firefox"]
+        );
     }
 }
 
