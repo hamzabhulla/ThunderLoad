@@ -6723,7 +6723,7 @@ mod tests {
         let segment_count = 12;
         let routes: Arc<RwLock<HashMap<String, Vec<u8>>>> = Arc::new(RwLock::new(HashMap::new()));
         let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
-        let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0) });
+        let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = DashServerOptions {
             in_flight: Some(tracker.clone()),
             barrier: Some(barrier),
@@ -7573,7 +7573,12 @@ mod hls_download_tests {
         /// is a synchronization proof instead — if the engine only ever
         /// opens 6 connections, the barrier times out and the peak stays
         /// 6. The barrier applies to segment paths only, never to the
-        /// playlist fetch.
+        /// playlist fetch. The wait window is 60 s, not 10 s: macOS CI
+        /// proved 10 s too small (run 15, the 8-connection test read a
+        /// peak of 7 because the eighth arrival landed more than 10 s
+        /// after the first under full-suite load). A timeout sets the
+        /// barrier's flag, so the test fails with the exact cause instead
+        /// of reading a desynchronized peak.
         barrier: Option<Arc<ConcurrencyBarrier>>,
     }
 
@@ -7581,14 +7586,22 @@ mod hls_download_tests {
     /// `target` of them have arrived before serving, so the peak
     /// in-flight count is deterministic instead of a scheduling race.
     /// A target that is never reached times out (no deadlock) and the
-    /// handlers serve anyway, so the peak honestly reports how many
-    /// connections the client actually opened.
+    /// handlers serve anyway. A timeout is NOT a pass: the early
+    /// arrivals drain, and the stagger then persists through every
+    /// later wave (each wave inherits the previous wave's completion
+    /// stagger, and the serve time is shorter than the stagger, so the
+    /// waves never re-synchronize). The timeout therefore sets
+    /// `timed_out`, and the test must fail on that flag instead of
+    /// reading a peak from a desynchronized download. The flag is only
+    /// ever set when the target was not reached inside the window, so
+    /// a clean run leaves it false and the peak is a true proof.
     ///
     /// Shared with the DASH fixture in `super::tests` (generic
     /// test-server helpers, not HLS-specific), hence `pub(super)`.
     pub(super) struct ConcurrencyBarrier {
         pub(super) target: usize,
         pub(super) arrived: AtomicUsize,
+        pub(super) timed_out: AtomicBool,
     }
 
     impl ConcurrencyBarrier {
@@ -7600,10 +7613,15 @@ mod hls_download_tests {
             let deadline = std::time::Instant::now() + timeout;
             while self.arrived.load(Ordering::Relaxed) < self.target {
                 if std::time::Instant::now() >= deadline {
+                    self.timed_out.store(true, Ordering::Relaxed);
                     return;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        pub(super) fn timed_out(&self) -> bool {
+            self.timed_out.load(Ordering::Relaxed)
         }
     }
 
@@ -7737,10 +7755,13 @@ mod hls_download_tests {
                     let _in_flight = in_flight.as_ref().map(|tracker| tracker.enter(&path_only));
                     // Segment requests wait at the concurrency barrier
                     // (see the option's doc comment); the playlist fetch
-                    // is never gated.
+                    // is never gated. The 60 s window is the deadlock
+                    // guard only: a correct engine trips the barrier in
+                    // milliseconds, and a 10 s window was proven too
+                    // small on loaded CI.
                     if let Some(barrier) = &barrier {
                         if path_only.starts_with("/seg") && path_only.ends_with(".ts") {
-                            barrier.wait_for_all(Duration::from_secs(10));
+                            barrier.wait_for_all(Duration::from_secs(60));
                         }
                     }
                     if let Some(required) = &require_cookie {
@@ -9043,14 +9064,25 @@ mod hls_download_tests {
         // deliberately slow (~1 s each) so the overlap window dwarfs any
         // scheduling jitter on a loaded machine: with 32 KiB segments the
         // peak sometimes read 7 under full-suite parallel load.
+        // The barrier holds the first 8 arrivals until all of them are
+        // in flight, so the peak is a synchronization proof, not a
+        // timing race. The barrier used to wait only 10 s, and macOS CI
+        // proved that too small: the eighth arrival landed more than
+        // 10 s after the first under full-suite load, the early arrivals
+        // timed out and drained, and the peak read 7 for a correct
+        // engine. The window is now 60 s, and the timeout flag below
+        // fails loudly if the 8 ever do not arrive together, instead of
+        // letting the peak measure a desynchronized download.
         let segment_count = 24;
         let (mut routes, bodies) = segment_routes(segment_count, 128 * 1024);
         routes.insert("/media.m3u8".into(), media_playlist(segment_count).into_bytes());
         let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
-        let barrier = Arc::new(ConcurrencyBarrier { target: 8, arrived: AtomicUsize::new(0) });
+        let barrier = Arc::new(ConcurrencyBarrier { target: 8, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = HlsServerOptions {
             in_flight: Some(tracker.clone()),
-            barrier: Some(barrier),
+            // Cloned, not moved: the test reads the barrier's timeout
+            // flag after the download finishes.
+            barrier: Some(barrier.clone()),
             ..Default::default()
         };
         let (base, counts, _range_206, shutdown, server) =
@@ -9071,6 +9103,12 @@ mod hls_download_tests {
         // That overlap is a fixture artifact, not a ninth connection —
         // the engine opens exactly 8 segment fetches, which the barrier
         // proves by holding all 8 in flight at once.
+        // The barrier assertion comes first: if any waiter timed out,
+        // the first batch never held all 8 at once, and the peak below
+        // would measure a desynchronized download, not the engine.
+        // A timeout here means the engine did not open 8 concurrent
+        // fetches inside the window, never a miscount of a good run.
+        assert!(!barrier.timed_out(), "concurrency barrier timed out before all 8 segment fetches arrived; the engine did not hold 8 concurrent fetches inside the window");
         assert!(tracker.max() >= 8, "total peak should be at least the 8 segment fetches");
         let peak_segments = tracker.peak_paths().iter()
             .filter(|path| path.starts_with("/seg") && path.ends_with(".ts"))
@@ -9094,7 +9132,7 @@ mod hls_download_tests {
         let (mut routes, bodies) = segment_routes(segment_count, 128 * 1024);
         routes.insert("/media.m3u8".into(), media_playlist(segment_count).into_bytes());
         let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
-        let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0) });
+        let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = HlsServerOptions {
             in_flight: Some(tracker.clone()),
             barrier: Some(barrier),
