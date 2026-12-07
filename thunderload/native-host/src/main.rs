@@ -15,18 +15,45 @@ use thunderload_engine::{check_ytdlp_update, dash_output_extension, dash_work_di
 const MAX_INCOMING_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_OUTGOING_MESSAGE: usize = 1024 * 1024;
 
-async fn read_message<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Value>> {
+/// Outcome of reading one native-messaging frame from stdin.
+/// `Malformed` means the frame itself was bad but the stream is
+/// still in sync: the full declared body was read, only the JSON
+/// was bad (or it was not an object), so the host can answer with
+/// a structured error and keep reading. `Fatal` means the stream
+/// can no longer be trusted: a bad size leaves the body
+/// unskippable, and a cut-short body means stdin itself broke.
+/// Only the error text is ever logged, never frame bytes, since a
+/// frame can carry session material.
+#[derive(Debug)]
+enum FrameRead {
+    Message(Value),
+    Eof,
+    Malformed(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+async fn read_message<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> FrameRead {
     let mut header = [0_u8; 4];
     match reader.read_exact(&mut header).await {
         Ok(_) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return FrameRead::Eof,
+        Err(error) => return FrameRead::Fatal(error.into()),
     }
     let length = u32::from_le_bytes(header) as usize;
-    if length == 0 || length > MAX_INCOMING_MESSAGE { return Err(anyhow!("Invalid native messaging frame size")); }
+    if length == 0 || length > MAX_INCOMING_MESSAGE {
+        return FrameRead::Fatal(anyhow!(
+            "Invalid native messaging frame size: {length} bytes (limit is {MAX_INCOMING_MESSAGE})"
+        ));
+    }
     let mut body = vec![0_u8; length];
-    reader.read_exact(&mut body).await?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    if let Err(error) = reader.read_exact(&mut body).await {
+        return FrameRead::Fatal(anyhow!("Truncated native messaging frame: {error}"));
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.is_object() => FrameRead::Message(value),
+        Ok(_) => FrameRead::Malformed(anyhow!("Native messaging frame is not a JSON object")),
+        Err(error) => FrameRead::Malformed(anyhow!("Malformed native messaging frame: {error}")),
+    }
 }
 
 async fn write_message<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
@@ -56,6 +83,31 @@ async fn write_message<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: 
     writer.write_all(&body).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Waits for the next incoming frame, or for the stdout writer to
+/// report a write failure. The writer task is the only one that can
+/// see stdout break, and the main loop blocks here, so without this
+/// select the host would keep waiting for frames whose replies
+/// nobody can read until the extension times out. A writer failure
+/// (or the writer going away) ends the loop so main shuts down
+/// promptly instead. The failure arm is checked first when both
+/// are ready, so one queued frame cannot delay the shutdown.
+async fn next_incoming_message(
+    incoming_rx: &mut mpsc::UnboundedReceiver<Value>,
+    stdout_failed_rx: &mut watch::Receiver<bool>,
+) -> Option<Value> {
+    loop {
+        tokio::select! {
+            biased;
+            result = stdout_failed_rx.changed() => {
+                if result.is_err() || *stdout_failed_rx.borrow() {
+                    return None;
+                }
+            }
+            message = incoming_rx.recv() => return message,
+        }
+    }
 }
 
 /// Error response for one native request: `error` is the plain
@@ -525,25 +577,55 @@ async fn main() -> Result<()> {
     let mut job_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<Value>();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Value>();
+    // Set by the stdout writer task when a reply cannot be written:
+    // the only signal that reaches the main loop, which otherwise
+    // blocks on stdin and would never notice stdout is gone.
+    let (stdout_failed_tx, mut stdout_failed_rx) = watch::channel(false);
 
+    // The reader owns a reply sender of its own so a bad frame can be
+    // answered (and logged) instead of killing the host silently:
+    // malformed JSON keeps the stream in sync, so the host reports
+    // it and reads on; a bad size or cut-short body cannot be
+    // resynced, so the host reports it best effort and shuts down.
+    let reader_outgoing_tx = outgoing_tx.clone();
     tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
         loop {
             match read_message(&mut stdin).await {
-                Ok(Some(message)) => if incoming_tx.send(message).is_err() { break; },
-                Ok(None) => break,
-                Err(_) => break,
+                FrameRead::Message(message) => if incoming_tx.send(message).is_err() { break; },
+                FrameRead::Eof => break,
+                FrameRead::Malformed(error) => {
+                    eprintln!("thunderload-host: malformed native messaging frame: {error}");
+                    let reply = json!({"id": "unknown", "ok": false, "error": format!("Malformed native messaging frame: {error}")});
+                    if reader_outgoing_tx.send(reply).is_err() { break; }
+                }
+                FrameRead::Fatal(error) => {
+                    eprintln!("thunderload-host: fatal native messaging frame error: {error}");
+                    let _ = reader_outgoing_tx.send(json!({"id": "unknown", "ok": false, "error": format!("Native messaging frame error: {error}")}));
+                    break;
+                }
             }
         }
     });
-    tokio::spawn(async move {
+    // The reply channel stays unbounded on purpose: a reply sender
+    // must never block a download or progress path, and every send
+    // already fails at once when this receiver goes away. What
+    // bounds it is the fail-fast below: once stdout breaks, main
+    // stops producing replies instead of queueing them for a dead
+    // reader.
+    let writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(message) = outgoing_rx.recv().await {
-            if write_message(&mut stdout, &message).await.is_err() { break; }
+            if let Err(error) = write_message(&mut stdout, &message).await {
+                eprintln!("thunderload-host: stdout write failed: {error}");
+                NATIVE_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = stdout_failed_tx.send(true);
+                break;
+            }
         }
     });
 
-    while let Some(message) = incoming_rx.recv().await {
+    while let Some(message) = next_incoming_message(&mut incoming_rx, &mut stdout_failed_rx).await {
         let id = message.get("id").and_then(Value::as_str).unwrap_or("unknown").to_string();
         let action = message.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
@@ -1543,11 +1625,28 @@ async fn main() -> Result<()> {
             }
         }
     }
-    // The message loop ended: stdin hit EOF (or the reader failed),
-    // so the browser is gone. Signal every running job and wait for
-    // each one to write its final ("Interrupted") state file before
-    // main returns and the runtime aborts the spawned tasks (P1-30).
+    // The message loop ended: stdin hit EOF, the reader hit a fatal
+    // frame error, or stdout broke, so the browser is gone or cannot
+    // hear replies. Signal every running job and wait for each one
+    // to write its final ("Interrupted") state file before main
+    // returns and the runtime aborts the spawned tasks (P1-30).
     drain_native_jobs(job_handles).await;
+    // Then let the writer flush whatever replies are still queued,
+    // including a fatal frame error report, before main returns and
+    // the runtime aborts it: without this the reply is usually lost,
+    // because the drain above returns at once when no jobs run.
+    // Bounded at 5 s so a stuck one-shot task holding a reply
+    // sender cannot wedge host exit.
+    drop(outgoing_tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer_handle).await;
+    if *stdout_failed_rx.borrow() {
+        // Stdout broke: the reader task is still parked in a blocking
+        // stdin read, and dropping the runtime waits on that read
+        // while stdin stays open, so the process would linger even
+        // though main has finished. Every reply is flushed and every
+        // job is drained by now, so exit directly instead.
+        std::process::exit(0);
+    }
     Ok(())
 }
 
@@ -1722,5 +1821,142 @@ mod config_dir_tests {
             None => std::env::remove_var("USERPROFILE"),
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{read_message, write_message, FrameRead, MAX_INCOMING_MESSAGE};
+    use serde_json::json;
+    use std::io::Cursor;
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn header_only(length: u32) -> Vec<u8> {
+        length.to_le_bytes().to_vec()
+    }
+
+    #[tokio::test]
+    async fn valid_frame_reads_message() {
+        let mut reader = Cursor::new(frame(br#"{"id": "1", "action": "ping"}"#));
+        match read_message(&mut reader).await {
+            FrameRead::Message(value) => assert_eq!(value["action"], "ping"),
+            other => panic!("expected Message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_eof_returns_eof() {
+        let mut reader = Cursor::new(Vec::new());
+        match read_message(&mut reader).await {
+            FrameRead::Eof => {},
+            other => panic!("expected Eof, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_recoverable_and_stream_stays_in_sync() {
+        let mut bytes = frame(b"{not json");
+        bytes.extend_from_slice(&frame(br#"{"id": "2", "action": "ping"}"#));
+        let mut reader = Cursor::new(bytes);
+        match read_message(&mut reader).await {
+            FrameRead::Malformed(error) => assert!(
+                error.to_string().contains("Malformed"),
+                "unexpected error: {error}"
+            ),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+        match read_message(&mut reader).await {
+            FrameRead::Message(value) => assert_eq!(value["id"], "2"),
+            other => panic!("expected Message after malformed frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_object_frame_is_malformed_not_fatal() {
+        let mut bytes = frame(b"[1, 2]");
+        bytes.extend_from_slice(&frame(br#"{"id": "3", "action": "ping"}"#));
+        let mut reader = Cursor::new(bytes);
+        match read_message(&mut reader).await {
+            FrameRead::Malformed(_) => {},
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+        match read_message(&mut reader).await {
+            FrameRead::Message(value) => assert_eq!(value["id"], "3"),
+            other => panic!("expected Message after non-object frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_frame_is_fatal() {
+        let mut reader = Cursor::new(header_only(MAX_INCOMING_MESSAGE as u32 + 1));
+        match read_message(&mut reader).await {
+            FrameRead::Fatal(error) => assert!(
+                error.to_string().contains("Invalid native messaging frame size"),
+                "unexpected error: {error}"
+            ),
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_length_frame_is_fatal() {
+        let mut reader = Cursor::new(header_only(0));
+        match read_message(&mut reader).await {
+            FrameRead::Fatal(_) => {},
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_body_is_fatal() {
+        let mut bytes = header_only(10);
+        bytes.extend_from_slice(b"abc");
+        let mut reader = Cursor::new(bytes);
+        match read_message(&mut reader).await {
+            FrameRead::Fatal(error) => assert!(
+                error.to_string().contains("Truncated"),
+                "unexpected error: {error}"
+            ),
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn write_message_frames_reply_with_length_prefix() {
+        let mut output = Cursor::new(Vec::new());
+        write_message(&mut output, &json!({"id": "1", "ok": true})).await.unwrap();
+        let written = output.into_inner();
+        let length = u32::from_le_bytes(written[..4].try_into().unwrap()) as usize;
+        assert_eq!(length, written.len() - 4);
+        let value: serde_json::Value = serde_json::from_slice(&written[4..]).unwrap();
+        assert_eq!(value["ok"], true);
+    }
+}
+
+#[cfg(test)]
+mod reply_failure_tests {
+    use super::next_incoming_message;
+    use tokio::sync::{mpsc, watch};
+
+    #[tokio::test]
+    async fn writer_failure_signal_wakes_waiting_main() {
+        let (_tx, mut rx) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (fail_tx, mut fail_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = fail_tx.send(true);
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next_incoming_message(&mut rx, &mut fail_rx),
+        )
+        .await;
+        assert!(result.is_ok(), "next_incoming_message did not wake on writer failure signal");
+        assert!(result.unwrap().is_none(), "expected None on writer failure");
     }
 }
