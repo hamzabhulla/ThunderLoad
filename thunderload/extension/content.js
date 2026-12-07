@@ -321,6 +321,12 @@
   // successful inspect, or a download the host accepted.
   let nativeDisconnected = false;
 
+  // F1: the host died after working before, so a retry can succeed.
+  // Stays false until a live native reply proves the host was up in
+  // this page session. A first connect that fails to a host that was
+  // never installed must not offer "Try again".
+  let nativeEverConnected = false;
+
   // M3: which panel the last render built ("empty", "ytdlp", or
   // "direct"), so the disconnect handler can re-render the same
   // one instead of guessing from the panel state.
@@ -339,17 +345,18 @@
   // Mirror of background.js isNativeConnectionError: a permission /
   // disconnect / timeout failure is a connection failure, not a
   // media failure, and the connect button is the way out of it.
-  // The two regexes carry the same list: "forbidden" is Chrome's
-  // answer when the extension ID does not match the manifest
-  // (extension-ID mismatch), and "Native host has exited." is
-  // Chrome's answer when the host process died. Both are
-  // connection failures, not media failures. The mapped X3 messages
-  // match too: the panel stores the mapped text (see
-  // nativeConnectionMessage), and the "Try again" button label
-  // below decides from it, so a mapped timeout must still read as
-  // a connection failure, not a media failure.
+  // The two regexes carry the same list on both browsers. Chrome
+  // reports a missing host as "native messaging host not found",
+  // a forbidden extension ID as "forbidden", and a dead host as
+  // "Native host has exited." Firefox reports a missing host as
+  // "No such native application" and a dead host as a disconnect.
+  // The mapped X3 messages match too: the panel stores the mapped
+  // text (see nativeConnectionMessage), and the connect button
+  // label below is picked from the mapped cause, so a mapped
+  // timeout must still read as a connection failure, not a media
+  // failure.
   function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
+    return /permission has not been granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
   }
 
   // X3: same cause split as background.js/popup.js. One generic
@@ -359,18 +366,23 @@
   // pattern, so double-mapping is a no-op.
   const NATIVE_CONNECTION_MESSAGES = {
     permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
-    "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+    "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app, go to Settings → Browser connection, select this browser, and choose Connect browser, then try again.",
     forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
     died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
     timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
   };
+  // The mapped X3 phrases are part of the patterns: the panel stores
+  // the mapped text (see nativeConnectionMessage), so the cause must
+  // still be readable from it, for the connect button label below.
+  // Firefox reports a missing host as "No such native application",
+  // not Chrome's "native messaging host not found".
   function nativeConnectionCause(message) {
     const text = String(message || "");
-    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
-    if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
-    if (/forbidden/i.test(text)) return "forbidden";
-    if (/native host has exited|native host disconnected/i.test(text)) return "died";
-    if (/timed out/i.test(text)) return "timeout";
+    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|missing the desktop app permission/i.test(text)) return "permission";
+    if (/native messaging host not found|specified native messaging host not found|no such native application|is not installed or not registered/i.test(text)) return "not-found";
+    if (/forbidden|is not registered in the ThunderLoad desktop app/i.test(text)) return "forbidden";
+    if (/native host has exited|native host disconnected|closed unexpectedly/i.test(text)) return "died";
+    if (/timed out|taking too long to answer/i.test(text)) return "timeout";
     if (/disconnected/i.test(text)) return "died";
     return null;
   }
@@ -381,13 +393,26 @@
     return text;
   }
 
-  // The background reloads the extension once when it finds a worker
-  // that started before the nativeMessaging permission was present
-  // (Chrome never gives such a worker runtime.connectNative). The
-  // reload invalidates this content script's runtime, so its next
-  // message fails with this error. The panel must offer a page
-  // refresh, not another connect.
-  const EXTENSION_RELOADED_NOTE = "ThunderLoad reloaded to activate the permission. Refresh this page and the formats will load.";
+  // Group 4: the connect button says "Try again" only when the
+  // failure is transient (the host died or timed out) or the host
+  // died after a connection that worked before. Any other cause
+  // keeps the default "Connect desktop app" label: a setup failure
+  // is fixed in Settings, not by retrying. The disconnected flag
+  // alone does not prove a retry can work: the background sends it
+  // on every port disconnect, including a first connect to a host
+  // that was never installed. So it only counts as retryable when
+  // a live native reply already proved the host was up in this
+  // page session (nativeEverConnected). This is a fresh label
+  // decision from the failure cause at each call site, not a
+  // stored note.
+  function connectRetryLabel(error, disconnected) {
+    if (disconnected && nativeEverConnected) return "Try again";
+    const cause = nativeConnectionCause(error || "");
+    return cause === "timeout" || cause === "died" ? "Try again" : undefined;
+  }
+
+  // The extension's runtime is invalidated when the extension reloads or updates, so this content script's next message fails with this error. The panel must offer a page refresh, not another connect.
+  const EXTENSION_RELOADED_NOTE = "ThunderLoad reloaded. Refresh this page and the formats will load.";
   function isExtensionInvalidated(error) {
     return /extension context invalidated/i.test(error?.message || String(error || ""));
   }
@@ -802,6 +827,41 @@
     return section;
   }
 
+  // m6: a download that failed while this panel was closed left no
+  // trace here (the state is cleared on close). The background keeps
+  // the last failure; on open, show it again for this tab's download
+  // instead of a clean panel that hides the failure. Only when
+  // nothing is already in flight, and only for this panel's source.
+  // fromNotice marks the state so a fresh inspect that succeeds can
+  // clear it: the failure is old news once the panel loads formats.
+  async function showStoredDownloadError(sourceUrl) {
+    if (panelDownloadState) return;
+    let result;
+    try {
+      result = await sendMessageTimeout({ type: "GET_LAST_DOWNLOAD_NOTICE" }, 10000);
+    } catch (_) { return; }
+    const notice = result?.notice;
+    if (!notice) return;
+    if (notice.url && sourceUrl && notice.url !== sourceUrl) return;
+    if (notice.kind === "download-error") {
+      // F4: a direct panel renders its row as the fresh state, so a
+      // stored failure is old news by the time this fetch resolves.
+      // Other kinds show the stored failure until a fresh inspect
+      // that succeeds clears it; a direct panel runs no inspect.
+      if (panelPrimary?.kind === "Direct media") return;
+      panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
+    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback") {
+      // F7: a fallback notice has no tabId, so it is matched by URL
+      // instead, and shown with the same sentence the popup uses.
+      // F4: a failed fallback is a stored failure like any other,
+      // so a direct panel skips it too; a fallback that succeeded
+      // is a completed outcome, not a stale error, so it shows.
+      if (!notice.ok && panelPrimary?.kind === "Direct media") return;
+      panelDownloadState = { label: "Download", phase: notice.ok ? "complete" : "error", percent: notice.ok ? 100 : undefined, text: notice.ok ? (notice.message || "Downloaded in the browser.") : ("Browser download failed: " + (notice.error || "Unknown error.")), fromNotice: true };
+    } else return;
+    if (isPanelOpen()) progressSection();
+  }
+
   // Slice 1b: the reconnect action. Callers append it only when
   // panelNeedsConnect says the panel is disconnected; a healthy
   // panel never shows it (M3). The note below it reports the
@@ -831,9 +891,7 @@
       try {
         if (typeof onRetry === "function") onRetry();
       } catch (error) {
-        // The background reloaded the extension to pick up the
-        // permission; this script's runtime is invalidated until
-        // the page refreshes.
+        // The extension reloaded (for example on update); this script's runtime is invalidated until the page refreshes.
         if (isExtensionInvalidated(error)) applyConnectNote(EXTENSION_RELOADED_NOTE);
       } finally {
         note.classList.add("show");
@@ -888,7 +946,7 @@
     // into the formats panel (or hides the button).
     if (panelNeedsConnect(panelInspectError)) panel.append(connectButton(() => {
       if (panelTarget) tryGenericInspect(panelTarget);
-    }));
+    }, connectRetryLabel(panelInspectError, nativeDisconnected)));
     appendInterceptNote(panel);
     status?.classList.remove("show");
     panel.classList.add("show");
@@ -922,6 +980,7 @@
     // it with zero host contact, so it must not clear a disconnect
     // flag set by a host death.
     if (!result.cached) nativeDisconnected = false;
+    if (!result.cached) nativeEverConnected = true;
     const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
     if (!variants.length) {
       // M3: connected, but the page exposes nothing. Clear the
@@ -936,6 +995,7 @@
     }
     variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
     panelYtDlp = { variants, title: result.title || "", generic: true };
+    if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
     renderYtDlpPanel();
   }
 
@@ -1065,9 +1125,7 @@
         detail.textContent = panelYtDlp.detail;
         panel.append(detail);
       }
-      // The background reloaded the extension to pick up the permission, so
-      // this panel's runtime is invalidated until the page refreshes:
-      // offer a refresh, not another connect that cannot go through.
+      // The extension reloaded, so this panel's runtime is invalidated until the page refreshes: offer a refresh, not another connect that cannot go through.
       if (panelYtDlp.needsRefresh) {
         const refresh = document.createElement("button");
         refresh.type = "button";
@@ -1083,7 +1141,7 @@
         // connecting cannot fix it, and the app is connected.
         panel.append(connectButton(() => {
           if (panelTarget) openYtDlpPanel(panelTarget);
-        }));
+        }, connectRetryLabel(panelYtDlp.error, nativeDisconnected)));
       }
     } else {
       const variants = panelYtDlp.variants || [];
@@ -1131,7 +1189,7 @@
       // successful retry even though the app is back.
       if (panelNeedsConnect()) panel.append(connectButton(() => {
         if (panelTarget) openYtDlpPanel(panelTarget);
-      }));
+      }, connectRetryLabel(null, nativeDisconnected)));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1151,6 +1209,7 @@
     ytdlpDenoMissing = false;
     ytdlpToolProgressText = "";
     renderYtDlpPanel();
+    void showStoredDownloadError(location.href);
     const run = ++ytdlpInspectRun;
     const inspectedUrl = location.href;
     (async () => {
@@ -1177,7 +1236,9 @@
           // cached answer proves nothing about the host, so it
           // must not clear the flag.
           if (!result.cached) nativeDisconnected = false;
+          if (!result.cached) nativeEverConnected = true;
           panelYtDlp = { variants, title: result.title || "" };
+          if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
           if (!variants.length) {
             // Slice 6 fix (MINOR 1): no usable formats from the normal
             // inspect — try the GenericIE fallback.
@@ -1197,9 +1258,7 @@
         if (panelEl()?.classList.contains("show")) renderYtDlpPanel();
       } catch (error) {
         if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
-        // The background reloaded the extension to pick up the permission,
-        // invalidating this script's runtime: the generic fallback
-        // cannot run either, so show the refresh state instead.
+        // The extension reloaded, invalidating this script's runtime: the generic fallback cannot run either, so show the refresh state instead.
         if (isExtensionInvalidated(error)) {
           panelYtDlp = { error: EXTENSION_RELOADED_NOTE, needsRefresh: true };
         } else {
@@ -1258,6 +1317,7 @@
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       // M3: the host accepted the download, so it is back.
       nativeDisconnected = false;
+      nativeEverConnected = true;
       panelDownloadJobId = result.jobId || null;
       // 2b: arm the silence clock as soon as the job exists. Before
       // this, nothing re-armed the watchdog until the first progress
@@ -1285,6 +1345,14 @@
     const panel = panelEl();
     if (!panel || !panelPrimary) return;
     panelKind = "direct";
+    // F4: a direct panel renders its row as the fresh state, so a
+    // stored failure from an earlier open is old news here. Other
+    // kinds clear fromNotice when an inspect succeeds; a direct
+    // panel runs no inspect, so the row render clears it before
+    // the progress section below is built. Only a failure is
+    // cleared: a completed fallback outcome is a fact about the
+    // past, not a stale error, so it stays (see F7).
+    if (panelPrimary.kind === "Direct media" && panelDownloadState?.fromNotice && panelDownloadState.phase === "error") { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
     panel.replaceChildren();
     // Slice 5: the video/page title at the top, the quality list as
     // the primary rows (best first, one Download per row), live
@@ -1391,10 +1459,7 @@
       scroll.append(details);
     }
     if (scroll.childElementCount) panel.append(scroll);
-    // The background reloaded the extension to pick up the permission, so
-    // this panel's runtime is invalidated until the page refreshes:
-    // offer a refresh, not another connect that cannot go through
-    // (same branch as the yt-dlp panel's needsRefresh state).
+    // The extension reloaded, so this panel's runtime is invalidated until the page refreshes: offer a refresh, not another connect that cannot go through (same branch as the yt-dlp panel's needsRefresh state).
     if (panelInspectError === EXTENSION_RELOADED_NOTE) {
       const refresh = document.createElement("button");
       refresh.type = "button";
@@ -1416,7 +1481,7 @@
       panel.append(connectButton(() => {
         if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
         else if (panelPrimary) renderPanel();
-      }));
+      }, connectRetryLabel(panelInspectError, nativeDisconnected)));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1433,6 +1498,7 @@
     panelInspectDetail = null;
     resetPanelDownloadStateFor(source.url);
     renderPanel();
+    void showStoredDownloadError(source.url);
     if (source.kind === "Direct media") return;
     inspectPanelVariants(source, target);
   }
@@ -1462,6 +1528,7 @@
         // no usable qualities. Clear the flag here too, mirroring
         // the other inspect paths.
         if (result?.ok) nativeDisconnected = false;
+        if (result?.ok) nativeEverConnected = true;
         if (panelEl()?.classList.contains("show")) renderPanel();
         return;
       }
@@ -1469,15 +1536,15 @@
       panelInspectDetail = null;
       variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
       panelVariants = variants;
+      if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
       // M3: the inspect answered, so the app is back.
       nativeDisconnected = false;
+      nativeEverConnected = true;
       if (panelEl()?.classList.contains("show")) renderPanel();
     } catch (error) {
       if (panelPrimary !== source) return;
       panelVariants = [];
-      // The background reloaded the extension to pick up the permission,
-      // invalidating this script's runtime: show the refresh state,
-      // not the raw "Extension context invalidated" text.
+      // The extension reloaded, invalidating this script's runtime: show the refresh state, not the raw "Extension context invalidated" text.
       panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : nativeConnectionMessage(error?.message || "Could not inspect this stream.");
       panelInspectDetail = null;
       if (panelEl()?.classList.contains("show")) renderPanel();
@@ -1515,6 +1582,7 @@
       // browser fallback does not count: it runs exactly when the
       // app is not connected.
       if (!result.browserDownload) nativeDisconnected = false;
+      if (!result.browserDownload) nativeEverConnected = true;
       panelDownloadJobId = result.jobId || null;
       // 2b: arm the silence clock as soon as the job exists (same
       // reason as in startYtDlpDownload: a job that never reports

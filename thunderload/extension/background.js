@@ -1,16 +1,14 @@
 const api = globalThis.browser ?? chrome;
 const HOST_NAME = "com.thunderload.host";
 let nativePort = null;
-// Chrome snapshots runtime.connectNative at context creation: a worker
-// that started before the nativeMessaging permission was present
-// never gains the function, even once the permission is present
-// (permissions.contains() goes live-true, the binding does not,
-// reproduced on Chrome 158). The only cure is a fresh worker, so a
-// stale one reloads the extension once; the next worker starts with
-// the permission and the function present. The reload kills this
-// worker mid-call, so the in-flight request never resolves. Callers
-// see their message fail and the panel offers a page refresh.
-let didStalePermissionReload = false;
+// nativeMessaging is a required permission (manifest.json), so a
+// worker always starts with it granted: there is no worker that
+// started before the permission was present, and no stale worker
+// to reload. (Chrome snapshots runtime.connectNative at context
+// creation, so such a worker could never gain the function, but
+// that case cannot occur for a required permission.) If
+// connectNative is still missing, the permission error below
+// surfaces instead of a reload that could never help.
 let nextRequestId = 1;
 const pendingRequests = new Map();
 // Timeout handle per pending requestNative call, so a response (or a
@@ -31,6 +29,10 @@ function noteTimedOutRequest(id) {
   }
 }
 const jobTabById = new Map();
+// The URL the panel can match a stored failure against, per job.
+// Set wherever jobTabById is set; cleared with it on terminal
+// events, disconnect and tab close.
+const jobUrlById = new Map();
 const sourcesByTab = new Map();
 const truncatedByTab = new Map();
 const MAX_SOURCES_PER_TAB = 100;
@@ -93,17 +95,17 @@ async function getActiveTab() {
 // audio/video chunk, not the video, so there is no silent browser
 // fallback any more: a missing permission or a disconnected host
 // surfaces this error instead, pointing at the desktop app's
-// one-time Browser setup (the setup steps themselves live in the
-// desktop app, not here).
+// Settings → Browser connection step (the setup steps themselves
+// live in the desktop app, not here).
 // X3: one "not connected" string used to cover five unrelated
 // causes (permission gate, host not found, forbidden extension ID,
 // host died, timeout), so the user could not tell which one had
 // happened. Each cause gets its own plain, actionable message.
 // The messages name the cause and the next step, nothing else.
-const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.";
+const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app, go to Settings → Browser connection, and choose Connect browser, then try again.";
 const NATIVE_CONNECTION_MESSAGES = {
   permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
-  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app and complete the one-time Browser setup, then try again.",
+  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app, go to Settings → Browser connection, select this browser, and choose Connect browser, then try again.",
   forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
   died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
   timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
@@ -111,7 +113,7 @@ const NATIVE_CONNECTION_MESSAGES = {
 function nativeConnectionCause(message) {
   const text = String(message || "");
   if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
-  if (/native messaging host not found|specified native messaging host not found/i.test(text)) return "not-found";
+  if (/native messaging host not found|specified native messaging host not found|no such native application/i.test(text)) return "not-found";
   if (/forbidden/i.test(text)) return "forbidden";
   if (/native host has exited|native host disconnected/i.test(text)) return "died";
   if (/timed out/i.test(text)) return "timeout";
@@ -119,7 +121,7 @@ function nativeConnectionCause(message) {
   return null;
 }
 function isNativeConnectionError(message) {
-  return /permission has not been granted|disconnected|timed out|native messaging host not found|forbidden|native host has exited/i.test(String(message || ""));
+  return /permission has not been granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited/i.test(String(message || ""));
 }
 function nativeErrorMessage(message) {
   const text = String(message || "");
@@ -127,6 +129,12 @@ function nativeErrorMessage(message) {
   if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
   return isNativeConnectionError(text) ? NATIVE_NOT_CONNECTED_ERROR : text;
 }
+
+// PR 2 fallback, shared sentence: every browser-fallback outcome
+// (panel, intercept queue, context menu) reports this same line,
+// so the user always knows the file came from the browser, not the
+// engine, and what to do about it.
+const BROWSER_FALLBACK_MESSAGE = "Downloaded in the browser. Connect the desktop app for engine downloads.";
 
 async function browserDownload(url, filename) {
   const options = { url, filename: filename || undefined, saveAs: false, conflictAction: "uniquify" };
@@ -199,16 +207,10 @@ function ensureNativePort() {
   // a function") that would reach the user as a toast. Check first
   // and fail with the clean permission error instead — requestNative's
   // catch turns it into { ok: false, error }, and quickDownloadMedia
-  // maps it to the "app is not connected" message.
+  // maps it to the "app is not connected" message. No reload here:
+  // the permission is required, so a worker without it cannot exist
+  // and a reload could never help.
   if (typeof api.runtime.connectNative !== "function") {
-    // requestNative only reaches here after hasNativePermission() is
-    // true, so this is the stale-worker case above, not a missing
-    // permission — reload once instead of failing forever. If the
-    // reload cannot run, fall through to the same error as before.
-    if (!didStalePermissionReload && typeof api.runtime?.reload === "function") {
-      didStalePermissionReload = true;
-      try { api.runtime.reload(); } catch (_) { /* fall through to the error */ }
-    }
     throw new Error("Desktop-engine permission has not been granted");
   }
   nativePort = api.runtime.connectNative(HOST_NAME);
@@ -220,6 +222,21 @@ function ensureNativePort() {
       timedOutRequestIds.delete(message.id);
       return;
     }
+    if (message && message.id === "unknown" && message.ok === false && typeof message.error === "string" && pendingRequests.size) {
+      // Group 5: the host answers a malformed frame with id
+      // "unknown" (native-host reader), which matches no pending
+      // request, so the caller waited out the 30 s timeout while
+      // the host had already answered. Frames are processed in
+      // order, so the malformed frame was the in-flight request:
+      // resolve the oldest pending request with the host's error.
+      const oldestId = pendingRequests.keys().next().value;
+      const resolveOldest = pendingRequests.get(oldestId);
+      pendingRequests.delete(oldestId);
+      clearTimeout(pendingRequestTimers.get(oldestId));
+      pendingRequestTimers.delete(oldestId);
+      resolveOldest(message);
+      return;
+    }
     if (message && message.id && pendingRequests.has(message.id)) {
       const resolve = pendingRequests.get(message.id);
       pendingRequests.delete(message.id);
@@ -228,12 +245,23 @@ function ensureNativePort() {
       resolve(message);
       return;
     }
+    // m6: a download failure is recorded even when nobody is
+    // listening, so the popup/panel can show it on a later open.
+    if (message?.event === "download.error") {
+      recordDownloadNotice({ kind: "download-error", jobId: message.jobId || null, tabId: jobTabById.get(message.jobId) ?? null, url: jobUrlById.get(message.jobId) || null, error: message.error || "Download failed.", detail: message.detail || null });
+    }
+    if (message?.event === "download.complete" && message?.jobId) void clearDownloadNoticeForJob(message.jobId);
     api.runtime.sendMessage({ type: "NATIVE_EVENT", event: message }).catch(() => {});
-    if (message?.jobId && jobTabById.has(message.jobId)) {
+    // F3: intercept and context-menu downloads are tracked by URL
+    // only (no tab to forward to), so the terminal cleanup must
+    // cover a job that is in jobUrlById but not jobTabById, or the
+    // URL entry leaks and a later failure keeps attributing to it.
+    if (message?.jobId && (jobTabById.has(message.jobId) || jobUrlById.has(message.jobId))) {
       const tabId = jobTabById.get(message.jobId);
-      api.tabs?.sendMessage?.(tabId, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
+      if (typeof tabId === "number") api.tabs?.sendMessage?.(tabId, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
       if (message.event === "download.complete" || message.event === "download.error" || message.event === "download.cancelled") {
         jobTabById.delete(message.jobId);
+        jobUrlById.delete(message.jobId);
       }
     }
     if (message?.event === "ytdlp.tool_progress" && typeof api.tabs?.query === "function") {
@@ -255,7 +283,20 @@ function ensureNativePort() {
         event: { event: "download.error", jobId, error: disconnectError }
       })?.catch?.(() => {});
     }
+    if (jobTabById.size) {
+      const firstJobId = jobTabById.keys().next().value;
+      recordDownloadNotice({ kind: "download-error", jobId: firstJobId, tabId: jobTabById.get(firstJobId) ?? null, url: jobUrlById.get(firstJobId) || null, error: disconnectError, detail: null });
+    } else if (jobUrlById.size) {
+      // N2: an intercept or context-menu job has no tab, so it is
+      // tracked by URL only. Without this it was cleared below with
+      // no notice, and a user whose intercepted download was in
+      // flight when the host died saw nothing later. Same
+      // first-job-only shape as above; the panel matches it by URL.
+      const firstJobId = jobUrlById.keys().next().value;
+      recordDownloadNotice({ kind: "download-error", jobId: firstJobId, tabId: null, url: jobUrlById.get(firstJobId) || null, error: disconnectError, detail: null });
+    }
     jobTabById.clear();
+    jobUrlById.clear();
     for (const [id, resolve] of pendingRequests) resolve({ id, ok: false, error: disconnectError });
     pendingRequests.clear();
     for (const timer of pendingRequestTimers.values()) clearTimeout(timer);
@@ -461,8 +502,12 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     fallbackUrls.add(candidate);
     const downloaded = await browserDownload(candidate, fallbackName);
     setTimeout(() => fallbackUrls.delete(candidate), 60000);
-    if (!downloaded?.ok) return { ok: false, error: downloaded?.error || NATIVE_NOT_CONNECTED_ERROR };
-    return { ok: true, browserDownload: true, message: "Downloaded in the browser. Connect the desktop app for engine downloads." };
+    if (!downloaded?.ok) {
+      recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || NATIVE_NOT_CONNECTED_ERROR });
+      return { ok: false, error: downloaded?.error || NATIVE_NOT_CONNECTED_ERROR };
+    }
+    recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: true, message: BROWSER_FALLBACK_MESSAGE });
+    return { ok: true, browserDownload: true, message: BROWSER_FALLBACK_MESSAGE };
   }
   function mayBrowserFallback(candidate) {
     return kind === "Direct media" && !selectedVariant && isSingleFileUrl(candidate);
@@ -474,8 +519,8 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   // the audio-only bug with no error at all. Every path below either
   // starts the download in the ThunderLoad engine or returns a clear
   // error telling the user the desktop app / native host is not
-  // connected and to complete the one-time Browser setup in the
-  // desktop app. There is no explicit "Download in browser" action
+  // connected and to connect the browser in the desktop app's
+  // Settings → Browser connection. There is no explicit "Download in browser" action
   // in the overlay; the only browser-download path left is the PR 2
   // standalone fallback for a direct single file, above.
   if (!(await hasNativePermission())) {
@@ -652,6 +697,27 @@ function persistInterceptQueue() {
 function pendingIntercepts() {
   return Array.from(interceptQueue.values()).map((entry) => ({ url: entry.url, filename: entry.filename, attempts: entry.attempts }));
 }
+// m6: the last download outcome worth showing later. A download
+// failure or a browser fallback only reaches listeners that are
+// open at that moment (popup, panel); a user who opens either one
+// later would see nothing. The background keeps the last notice in
+// storage so the popup (GET_ACTIVE_SOURCES) and the panel
+// (GET_LAST_DOWNLOAD_NOTICE) can show it on open. A new engine
+// download supersedes it; a completed job clears its own failure.
+const LAST_DOWNLOAD_NOTICE_KEY = "thunderload.lastDownloadNotice.v1";
+function recordDownloadNotice(notice) {
+  try { api.storage?.local?.set({ [LAST_DOWNLOAD_NOTICE_KEY]: { ...notice, at: Date.now() } }).catch(() => {}); } catch (_) { /* Best-effort. */ }
+}
+function clearDownloadNotice() {
+  try { api.storage?.local?.remove(LAST_DOWNLOAD_NOTICE_KEY).catch(() => {}); } catch (_) { /* Best-effort. */ }
+}
+async function readDownloadNotice() {
+  try { return (await api.storage?.local?.get(LAST_DOWNLOAD_NOTICE_KEY))?.[LAST_DOWNLOAD_NOTICE_KEY] || null; } catch (_) { return null; }
+}
+async function clearDownloadNoticeForJob(jobId) {
+  const notice = await readDownloadNotice();
+  if (notice?.jobId && notice.jobId === jobId) clearDownloadNotice();
+}
 function flushInterceptQueue() {
   for (const entry of Array.from(interceptQueue.values())) tryIntercept(entry).catch(() => {});
 }
@@ -666,6 +732,17 @@ async function tryIntercept(entry) {
   const native = await requestNative("download.start", { url: entry.url, filename: entry.filename, referer: entry.referer });
   entry.inFlight = false;
   if (native?.ok) {
+    // F3: an intercepted download is an engine download like any
+    // other, so it supersedes a stored failure and is tracked for
+    // attribution. There is no tab to record (the queue carries no
+    // tabId), so the URL alone is tracked: a later failure of this
+    // job is matched by URL in the panel instead of showing on
+    // every tab.
+    const jobId = native.data?.jobId || null;
+    if (jobId) {
+      jobUrlById.set(jobId, entry.url);
+      clearDownloadNotice();
+    }
     clearTimeout(entry.timer);
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
@@ -679,8 +756,13 @@ async function tryIntercept(entry) {
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
     fallbackUrls.add(entry.url);
-    await browserDownload(entry.url, entry.filename);
+    const downloaded = await browserDownload(entry.url, entry.filename);
     setTimeout(() => fallbackUrls.delete(entry.url), 60000);
+    if (downloaded?.ok) {
+      recordDownloadNotice({ kind: "intercept-fallback", url: entry.url, filename: entry.filename, ok: true, message: BROWSER_FALLBACK_MESSAGE });
+    } else {
+      recordDownloadNotice({ kind: "intercept-fallback", url: entry.url, filename: entry.filename, ok: false, error: downloaded?.error || "Browser download failed." });
+    }
     return;
   }
   persistInterceptQueue();
@@ -855,6 +937,12 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (hasYtDlpFormats) {
           sources = sources.filter((item) => !isGoogleVideoRow(item) && !item.isYouTubeDash);
         }
+        // F2: the stored failure is tab-scoped. A download-error
+        // recorded for another tab must not surface in this tab's
+        // popup. Fallbacks carry no tabId and are matched by URL in
+        // the panel, so they pass through here.
+        const storedNotice = await readDownloadNotice();
+        const scopedNotice = storedNotice?.tabId && storedNotice.tabId !== tab.id ? null : storedNotice;
         sendResponse({ ok: true, tabId: tab.id, sources, pageUrl: tab.url || "", truncated: !!truncatedByTab.get(tab.id),
           // H7: host access may have been revoked in about:addons
           // since install — the popup shows a re-enable notice when
@@ -864,7 +952,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Slice 6: downloads intercepted while the desktop app was
           // down, still waiting for the handoff — the popup shows them
           // so the user knows the file is not lost.
-          pendingIntercepts: pendingIntercepts() });
+          pendingIntercepts: pendingIntercepts(), lastDownloadNotice: scopedNotice });
       } catch (error) {
         sendResponse({ ok: false, error: error?.message || "This page does not allow extension scanning" });
       }
@@ -876,6 +964,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     requestNative(message.action, message.payload || {}).then((result) => {
       if (result?.ok && result.data?.jobId && typeof senderTabId === "number") {
         jobTabById.set(result.data.jobId, senderTabId);
+        jobUrlById.set(result.data.jobId, message.payload?.masterUrl || message.payload?.url || "");
+        clearDownloadNotice();
       }
       sendResponse(result);
     });
@@ -1007,6 +1097,18 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: true, pending: pendingIntercepts() });
     return false;
   }
+  // m6: the panel's read of the stored failure. A download error
+  // belongs to the tab that started it, so a tab only ever sees
+  // its own failure; a fallback notice has no tab and is matched
+  // by URL in the panel instead.
+  if (message?.type === "GET_LAST_DOWNLOAD_NOTICE") {
+    (async () => {
+      const notice = await readDownloadNotice();
+      if (notice?.tabId && notice.tabId !== sender.tab?.id) return sendResponse({ ok: true, notice: null });
+      sendResponse({ ok: true, notice: notice || null });
+    })();
+    return true;
+  }
   if (message?.type === "YTDLP_DOWNLOAD") {
     // Slice 5: same referer as the inspect — the download must carry
     // the same session, or a gated video fails after the inspect
@@ -1015,7 +1117,11 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const senderTabId = sender.tab?.id;
     requestNative("ytdlp.download", { url: message.pageUrl, formatSelector: message.formatSelector, filename: message.filename, referer: message.pageUrl }).then((result) => {
       const jobId = result?.ok ? (result.data?.jobId || null) : null;
-      if (jobId && typeof senderTabId === "number") jobTabById.set(jobId, senderTabId);
+      if (jobId && typeof senderTabId === "number") {
+        jobTabById.set(jobId, senderTabId);
+        jobUrlById.set(jobId, message.pageUrl || "");
+        clearDownloadNotice();
+      }
       sendResponse(result?.ok
         ? { ok: true, jobId, message: result.message || "Download started in ThunderLoad." }
         : { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null });
@@ -1064,6 +1170,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     quickDownloadMedia(message).then((result) => {
       if (result?.ok && result.jobId && typeof senderTabId === "number") {
         jobTabById.set(result.jobId, senderTabId);
+        jobUrlById.set(result.jobId, message.url || "");
+        clearDownloadNotice();
       }
       sendResponse(result);
     }).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
@@ -1084,7 +1192,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) jobTabById.delete(jobId); } removePersistedTabSources(tabId); });
+api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
 
 // IDM-style network backstop: catch media the DOM scan cannot see
 // (fetch/XHR-loaded streams, cross-origin iframes). Observation only —
@@ -1470,22 +1578,45 @@ api.commands?.onCommand.addListener(async (command) => {
   if (!tab?.id) return;
   try {
     await api.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-    await api.tabs.sendMessage(tab.id, { type: "SCAN_NOW" });
+    // 2b: SCAN_NOW was the one wait left unbounded here. A tab
+    // whose content script takes the message but never answers
+    // left the shortcut hanging; bound at 10 s like the
+    // GET_ACTIVE_SOURCES scan above.
+    await Promise.race([
+      api.tabs.sendMessage(tab.id, { type: "SCAN_NOW" }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 10000))
+    ]);
   } catch (_) { /* Browser-internal pages cannot be inspected. */ }
 });
 api.runtime.onInstalled?.addListener(() => {
   try { api.contextMenus.create({ id: "thunderload-download-link", title: "Download link with ThunderLoad", contexts: ["link"] }); }
   catch (_) { /* Already registered. */ }
 });
-api.contextMenus?.onClicked.addListener(async (info) => {
+api.contextMenus?.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "thunderload-download-link" || !info.linkUrl) return;
   const filename = safeFilenameFromUrl(info.linkUrl);
   const native = await requestNative("download.start", { url: info.linkUrl, filename, referer: info.pageUrl || "" });
-  if (native?.ok) return;
+  if (native?.ok) {
+    // F3: same as the three message handlers: a successful engine
+    // download supersedes a stored failure and is tracked, so a
+    // later failure of this job is attributed to this tab and URL.
+    const jobId = native.data?.jobId || null;
+    if (jobId) {
+      if (typeof tab?.id === "number") jobTabById.set(jobId, tab.id);
+      jobUrlById.set(jobId, info.linkUrl);
+      clearDownloadNotice();
+    }
+    return;
+  }
   try {
     const result = await browserDownload(info.linkUrl, filename);
+    // m5: the toast only reaches an open popup, so the outcome is
+    // also recorded for a later open, like every other fallback.
+    if (result?.ok) recordDownloadNotice({ kind: "context-fallback", url: info.linkUrl, filename, ok: true, message: BROWSER_FALLBACK_MESSAGE });
+    else recordDownloadNotice({ kind: "context-fallback", url: info.linkUrl, filename, ok: false, error: result?.error || "Browser download failed." });
     api.runtime.sendMessage({ type: "CONTEXT_DOWNLOAD_RESULT", result }).catch(() => {});
   } catch (error) {
+    recordDownloadNotice({ kind: "context-fallback", url: info.linkUrl, filename, ok: false, error: error.message });
     api.runtime.sendMessage({ type: "CONTEXT_DOWNLOAD_RESULT", result: { ok: false, error: error.message } }).catch(() => {});
   }
 });

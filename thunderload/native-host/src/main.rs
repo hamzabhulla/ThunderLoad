@@ -72,7 +72,7 @@ async fn write_message<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: 
     }
     if body.len() > MAX_OUTGOING_MESSAGE {
         let fallback = if let Some(id) = value.get("id").and_then(Value::as_str) {
-            json!({ "id": id, "ok": false, "error": "Response exceeded the 1 MiB native messaging limit." })
+            json!({ "id": id, "ok": false, "error": "Response exceeded the 1 MiB native messaging limit. This page exposed too many formats to send to the browser at once; download it from the ThunderLoad desktop app instead." })
         } else {
             // Drop oversized push event without killing stdout pipe
             return Ok(());
@@ -115,7 +115,12 @@ async fn next_incoming_message(
 /// the engine, capped at 500 chars. Additive only: older extensions
 /// ignore the extra field, newer ones render it under the label.
 fn error_response(id: &str, error: &anyhow::Error) -> Value {
-    let mut response = json!({"id": id, "ok": false, "error": error.to_string()});
+    // m15: the label goes through the same error_text funnel as
+    // every other failure (job errors, subtitle download), so a
+    // login-gated, gone, or server-error inspect reads as the plain
+    // cause instead of the raw outermost message. The raw cause
+    // still rides in `detail` below.
+    let mut response = json!({"id": id, "ok": false, "error": error_text(error)});
     if let Some(detail) = error_detail(error) {
         response["detail"] = json!(detail);
     }
