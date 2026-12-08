@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ThunderLoad Download Manager",
   "short_name": "ThunderLoad",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "description": "A quiet, lightweight download companion with automatic media detection and optional desktop acceleration.",
   "permissions": ["activeTab", "scripting", "downloads", "contextMenus", "webRequest", "webRequestBlocking", "cookies", "storage", "alarms", "nativeMessaging"],
   "host_permissions": ["<all_urls>"],
