@@ -9,7 +9,7 @@ type InspectorTab = "overview" | "files" | "segments" | "activity";
 type Kind = "direct" | "hls" | "dash" | "ytdlp";
 type Status = "Queued" | "Downloading" | "Pausing" | "Paused" | "Cancelling" | "Completed" | "Failed" | "Interrupted" | "Cancelled";
 type SubtitleVariant = { language: string; name?: string; url: string; format: string };
-type Variant = { kind: string; quality: string; width?: number; height?: number; bandwidth?: number; url: string; downloadable: boolean; note?: string; representationId?: string; audioRepresentationId?: string; audioOnly?: boolean; isLive?: boolean; fps?: number; subtitles?: SubtitleVariant[] };
+type Variant = { kind: string; quality: string; width?: number; height?: number; bandwidth?: number; url: string; downloadable: boolean; note?: string; representationId?: string; audioRepresentationId?: string; audioOnly?: boolean; isLive?: boolean; fps?: number; subtitles?: SubtitleVariant[]; formatSelector?: string; sizeBytes?: number; sizeEstimated?: boolean };
 type GrabItem = { url: string; kind: string; name: string };
 type GrabResult = { items: GrabItem[]; truncated: boolean };
 // P1-10: no `phase` field — the backend emits one, but it only
@@ -161,20 +161,34 @@ function bytes(value: number): string {
   return (value / Math.pow(1024, unit)).toFixed(unit ? 1 : 0) + " " + units[unit];
 }
 
-// One speed sample per job — the rate comes from the bytes moved since
-// the previous sample, never from a single absolute value (the Motrix
-// rule). `rate: null` means only one sample exists so far and the rate
-// is still unknown.
-type SpeedSample = { downloaded: number; at: number; rate: number | null };
+// Speed samples per job -- a rolling window, not the last two
+// samples. Progress events arrive in bursts with long flat stalls
+// (an HLS download moves in fragments), so a rate from the last two
+// samples jumps with every burst: 752 MB/s spikes and 0 B/s stalls
+// on the same transfer, and Time left jumps with it. The rate is the
+// bytes moved over the last 10 s of samples (at least 1 s of span),
+// so Speed and Time left hold steady while a transfer runs. `rate:
+// null` means no window yet and the rate is still unknown. A
+// backwards jump (retry / fresh attempt reusing the id) drops the
+// old window instead of reporting a negative rate.
+const SPEED_WINDOW_MS = 10_000;
+const SPEED_MIN_SPAN_MS = 1_000;
+type SpeedSample = { points: { downloaded: number; at: number }[]; rate: number | null };
 function recordSpeedSample(samples: Map<string, SpeedSample>, jobId: string, downloaded: number, now: number): void {
   const prev = samples.get(jobId);
-  if (prev) {
-    const dt = (now - prev.at) / 1000;
-    const rate = dt > 0 ? Math.max(0, (downloaded - prev.downloaded) / dt) : prev.rate;
-    samples.set(jobId, { downloaded, at: now, rate });
-  } else {
-    samples.set(jobId, { downloaded, at: now, rate: null });
+  let points = prev ? prev.points : [];
+  if (points.length && downloaded < points[points.length - 1].downloaded) points = [];
+  points = [...points, { downloaded, at: now }].filter((point) => now - point.at <= SPEED_WINDOW_MS);
+  let rate = prev ? prev.rate : null;
+  if (points.length >= 2) {
+    const first = points[0];
+    const last = points[points.length - 1];
+    const spanMs = last.at - first.at;
+    if (spanMs >= SPEED_MIN_SPAN_MS) {
+      rate = Math.max(0, (last.downloaded - first.downloaded) / (spanMs / 1000));
+    }
   }
+  samples.set(jobId, { points, rate });
 }
 function readItems(): Item[] {
   try {
@@ -454,10 +468,11 @@ export default function App() {
   useEffect(() => { itemsRef.current = items; }, [items]);
   // Motrix speed rule, computed from progress events: each
   // download-progress event records bytes + time; the table derives a
-  // live rate from the last two samples. A rate of exactly 0 shows
-  // "0 B/s"; a stale or missing sample shows muted "–"; anything that
-  // is not actively downloading shows a blank cell. `rate: null` means
-  // only one sample exists so far — the rate is still unknown.
+  // live rate from the last 10 s of samples (recordSpeedSample), not
+  // the last two -- bursts would make the rate jump. A rate of exactly
+  // 0 shows "0 B/s"; a stale or missing sample shows muted "–";
+  // anything that is not actively downloading shows a blank cell.
+  // `rate: null` means no window exists yet so the rate is unknown.
   const speedSamples = useRef(new Map<string, SpeedSample>());
   // C1/C2: ids with a start_* call in flight — set before the await,
   // cleared when the target path lands (or the start fails). The
@@ -494,7 +509,8 @@ export default function App() {
   function jobSpeed(item: Item): number | null | undefined {
     if (item.status !== "Downloading") return undefined;
     const sample = speedSamples.current.get(item.id);
-    if (!sample || sample.rate === null || clock - sample.at > 2500) return null;
+    const last = sample?.points[sample.points.length - 1];
+    if (!sample || sample.rate === null || !last || clock - last.at > 2500) return null;
     return sample.rate;
   }
   function speedCell(item: Item): string {
@@ -1124,7 +1140,10 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // The format selector is representationId (+ "+" +
           // audioRepresentationId for a merged pick) — the backend
           // re-runs the identical yt-dlp command on resume, and yt-dlp
-          // resumes from its .part files natively.
+          // resumes from its .part files natively. A row picked from
+          // the Inspect panel carries the engine's fallback chain as
+          // its representationId (audioRepresentationId unset), so it
+          // passes through here unchanged.
           const formatSelector = item.audioRepresentationId
             ? (item.representationId || "") + "+" + item.audioRepresentationId
             : (item.representationId || "");
@@ -1806,8 +1825,14 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       const queued = await add(
         kind === "dash" || kind === "hls" || kind === "ytdlp" ? (inspectedUrl || videoUrl) : variant.url,
         filename, kind,
-        kind === "hls" ? variant.url : variant.representationId,
-        variant.audioRepresentationId, variant.isLive
+        kind === "hls" ? variant.url : kind === "ytdlp" && variant.formatSelector ? variant.formatSelector : variant.representationId,
+        // A yt-dlp row's formatSelector already carries the full
+        // fallback chain (video+audio / same height / best), the
+        // audio id must not ride along, or the dispatcher would
+        // append "+audio" to the chain and break it. The chain rides
+        // in representationId so resume re-runs the identical
+        // command; plain representationId+audio picks are unchanged.
+        kind === "ytdlp" && variant.formatSelector ? undefined : variant.audioRepresentationId, variant.isLive
       );
       setVideoNotice(queued ? "Added to queue." : "That link could not be queued.");
     } catch (error) {
@@ -2078,7 +2103,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         return <tr key={item.id} className={"dl-row" + (selectedId === item.id ? " selected" : "")} onClick={() => { setSelectedId(item.id); setInspectorTab("overview"); }} tabIndex={0} onContextMenu={(event) => { event.preventDefault(); setSelectedId(item.id); setInspectorTab("overview"); setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 230), id: item.id }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedId(item.id); setInspectorTab("overview"); } }}>
           <td className="col-name"><span className="dl-name" title={item.name}>{item.name}</span><span className="dl-sub" title={item.url}>{hostOf(item.url) || item.kind}</span>{item.error && <span className="error-text">{item.error}</span>}</td>
           <td className="col-progress"><div className="progress"><span style={{ width: item.percent + "%" }} /></div><span className="dl-percent">{item.percent}%</span></td>
-          <td className="col-num">{item.total ? bytes(item.total) : "–"}</td>
+          <td className="col-num">{item.total ? bytes(item.downloaded) + " / " + bytes(item.total) : item.downloaded ? bytes(item.downloaded) : "–"}</td>
           <td className={"col-num" + (speed === "–" ? " muted" : "")}>{speed}</td>
           <td className={"col-num" + (eta === "–" ? " muted" : "")}>{eta}</td>
           {showKindColumn && <td className="col-kind">{item.kind === "hls" ? "HLS" : item.kind === "dash" ? "DASH" : item.kind === "ytdlp" ? "yt-dlp" : "Direct"}</td>}
@@ -2243,7 +2268,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           {videoNotice && <div className="notice">{videoNotice}</div>}
           {variants.length > 0 && <div className="variants"><div className="variants-heading"><h3>Available streams</h3><span>{variants.length} OPTIONS</span></div>
             {variants.map((variant, index) => <div className="variant" key={variant.url + index}>
-              <div><strong>{variant.isLive ? "Live · " : ""}{variant.quality}</strong><small>{variant.kind.toUpperCase()}{variant.width && variant.height ? " · " + variant.width + " × " + variant.height : ""}{variant.bandwidth ? " · " + Math.round(variant.bandwidth / 1000) + " kbps" : ""}{variant.fps ? " · " + Math.round(variant.fps) + " fps" : ""}</small>{variant.note && <p>{variant.note}</p>}</div>
+              <div><strong>{variant.isLive ? "Live · " : ""}{variant.quality}</strong><small>{variant.kind.toUpperCase()}{variant.width && variant.height ? " · " + variant.width + " × " + variant.height : ""}{variant.sizeBytes ? " · " + (variant.sizeEstimated ? "~" : "") + bytes(variant.sizeBytes) : variant.bandwidth ? " · " + Math.round(variant.bandwidth / 1000) + " kbps" : ""}{variant.fps ? " · " + Math.round(variant.fps) + " fps" : ""}</small>{variant.note && <p>{variant.note}</p>}</div>
               <button className="secondary-button" disabled={!variant.downloadable || grabberVariantBusy === variant.url + index} onClick={() => void downloadVariant(variant, variant.url + index)}>{grabberVariantBusy === variant.url + index ? "Queueing…" : variant.downloadable ? "Download" : "Unavailable"}</button>
             </div>)}
             {allSubtitles.length > 0 && <div className="variants"><div className="variants-heading"><h3>Subtitles</h3><span>{allSubtitles.length} TRACKS</span></div>

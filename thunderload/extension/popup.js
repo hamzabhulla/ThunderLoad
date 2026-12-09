@@ -303,6 +303,22 @@ function qualityLabel(variant) {
   if (variant?.fps) label += " · " + Math.round(variant.fps) + " fps";
   return label;
 }
+// Byte counts the way the desktop shows them: 1024-based, one
+// decimal above bytes ("5.4 GB", "856.0 MB").
+function bytes(value) {
+  if (!Number.isFinite(value) || value <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const unit = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
+  return (value / Math.pow(1024, unit)).toFixed(unit ? 1 : 0) + " " + units[unit];
+}
+// Size next to a quality row: the engine's byte count when it knows
+// one ("~" when it estimated it from bitrate x duration), the
+// bitrate when it does not, nothing when it knows neither.
+function variantSizeLabel(variant) {
+  if (variant?.sizeBytes) return (variant.sizeEstimated ? "~" : "") + bytes(variant.sizeBytes);
+  if (variant?.bandwidth) return Math.round(variant.bandwidth / 1000) + " kbps";
+  return "";
+}
 
 // Slice 6: subtitle tracks the engine surfaced for the first variant
 // (they ride on every variant). One row per language with its own
@@ -479,6 +495,8 @@ function renderQualityRows(list, variants, source) {
   for (const variant of variants) {
     const row = el("div", "quality");
     row.append(el("strong", "", qualityLabel(variant)));
+    const sizeLabel = variantSizeLabel(variant);
+    if (sizeLabel) row.append(el("span", "quality-size", sizeLabel));
     const download = el("button", "download-btn", "Download");
     download.addEventListener("click", async () => {
       download.disabled = true;
@@ -619,6 +637,8 @@ function renderYtDlpQualityRows(list, variants) {
   for (const variant of variants) {
     const row = el("div", "quality");
     row.append(el("strong", "", qualityLabel(variant)));
+    const sizeLabel = variantSizeLabel(variant);
+    if (sizeLabel) row.append(el("span", "quality-size", sizeLabel));
     const download = el("button", "download-btn", "Download");
     download.addEventListener("click", async () => {
       download.disabled = true;
@@ -665,9 +685,16 @@ function ytdlpToolDownloadButton(tool, onDone) {
   return wrap;
 }
 async function startYtDlpVariant(variant) {
-  const formatSelector = variant.audioRepresentationId
-    ? variant.representationId + "+" + variant.audioRepresentationId
-    : variant.representationId;
+  // The engine's formatSelector already carries the fallback chain
+  // (picked format / same height / best), the one-click "Download
+  // this video" button uses the same chain as the desktop Inspect
+  // path, so a probed format that vanishes on the download run
+  // degrades instead of failing. Older variants without it fall
+  // back to the plain representationId+audio build.
+  const formatSelector = variant.formatSelector
+    || (variant.audioRepresentationId
+      ? variant.representationId + "+" + variant.audioRepresentationId
+      : variant.representationId);
   const filename = ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4";
   // X7: background waits 30 s for a native call; 45 s here.
   const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 45000);

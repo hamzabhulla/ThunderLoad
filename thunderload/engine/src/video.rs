@@ -128,6 +128,29 @@ pub struct VideoVariant {
     /// subtitles dict). Absent means the source lists none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitles: Option<Vec<SubtitleVariant>>,
+    /// The yt-dlp `-f` selector for this row, with fallbacks: the
+    /// picked format first, then the same format with any audio, the
+    /// format alone, the same height with any audio, any video with
+    /// any audio, then `best`. A download run can land on a fallback
+    /// client that lacks the probed format id (the 2160p row probed
+    /// as 628 vanishes when the run falls back to android_vr, which
+    /// has only format 18), the chain degrades instead of failing
+    /// with "Requested format is not available". Audio-only rows
+    /// carry only audio alternatives, never a video file. Only set
+    /// for yt-dlp rows; other sources leave it absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_selector: Option<String>,
+    /// Total bytes for this row (video + audio combined for a merged
+    /// pick): the real `filesize` when the source reports one, else
+    /// an estimate from bitrate x duration. Absent when neither is
+    /// known, the UI then falls back to the bitrate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// True when `size_bytes` was estimated from bitrate x duration
+    /// (m3u8 rows carry no filesize) rather than read from the
+    /// source. The UI prefixes such sizes with "~".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_estimated: Option<bool>,
 }
 
 fn client() -> Result<Client> {
@@ -167,7 +190,7 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
                 height: None, bandwidth: None, url: url.into(), downloadable: false,
                 note: Some("DASH manifest detected, but no supported static segment layout was found".into()),
                 representation_id: None, audio_representation_id: None, audio_only: None, requires_ffmpeg: None,
-                is_live: None, fps: None, subtitles: None,
+                is_live: None, fps: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
             }]);
         }
         return Ok(reps);
@@ -233,7 +256,7 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
                 height: None, bandwidth: None, url: final_url.to_string(), downloadable: false,
                 note: Some("DASH manifest detected, but no supported static segment layout was found".into()),
                 representation_id: None, audio_representation_id: None, audio_only: None, requires_ffmpeg: None,
-                is_live: None, fps: None, subtitles: None,
+                is_live: None, fps: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
             }]);
         }
         return Ok(variants);
@@ -361,7 +384,7 @@ fn hls_single_variant(url: &str, body: &str) -> VideoVariant {
         bandwidth: None, url: url.to_string(), downloadable: true,
         note: Some("Unencrypted HLS playlist".into()),
         representation_id: None, audio_representation_id: None, audio_only: None, requires_ffmpeg: None,
-        is_live: None, fps: None, subtitles: None,
+        is_live: None, fps: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
     };
     if let Some(reason) = hls_encryption_reason(body) {
         variant.downloadable = false;
@@ -426,7 +449,7 @@ fn direct_variant(url: &str) -> VideoVariant {
         bandwidth: None, url: url.into(), downloadable: true,
         note: Some("Direct media or file URL".into()),
         representation_id: None, audio_representation_id: None, audio_only: None, requires_ffmpeg: None,
-        is_live: None, fps: None, subtitles: None,
+        is_live: None, fps: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
     }
 }
 
@@ -479,7 +502,7 @@ fn parse_hls_master(body: &str, base: &Url) -> Result<Vec<VideoVariant>> {
                 out.push(VideoVariant { kind: "hls".into(), quality, width, height, bandwidth, fps,
                     url: resolved, downloadable: true, note: Some("HLS variant".into()),
                     representation_id: None, audio_representation_id: audio_group, audio_only: None, requires_ffmpeg: None,
-                    is_live: None, subtitles: None });
+                    is_live: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None, });
             }
         }
     }
@@ -533,7 +556,7 @@ fn hls_audio_only_variant(body: &str, base: &Url) -> Option<VideoVariant> {
         note: Some("Audio-only track".into()),
         representation_id: Some(rendition.group_id.clone()),
         audio_representation_id: None, audio_only: Some(true), requires_ffmpeg: None,
-        is_live: None, fps: None, subtitles: None,
+        is_live: None, fps: None, subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
     })
 }
 
@@ -1853,7 +1876,7 @@ fn parse_dash_representations(body: &str, manifest_url: &str) -> Vec<VideoVarian
                             audio_only: Some(false),
                             requires_ffmpeg: None,
                             is_live: if !document.is_static { Some(true) } else { None },
-                            subtitles: None,
+                            subtitles: None, format_selector: None, size_bytes: None, size_estimated: None,
                         });
                     }
                 }
@@ -1946,6 +1969,7 @@ fn parse_dash_representations(body: &str, manifest_url: &str) -> Vec<VideoVarian
                     let subtitles = dash_subtitle_variants(&document, manifest_url);
                     if subtitles.is_empty() { None } else { Some(subtitles) }
                 },
+                format_selector: None, size_bytes: None, size_estimated: None,
             });
         }
     }

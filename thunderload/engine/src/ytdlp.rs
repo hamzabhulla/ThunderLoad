@@ -1125,6 +1125,85 @@ pub fn format_selector(variant: &VideoVariant) -> String {
     }
 }
 
+/// The `-f` selector for one panel variant, with fallbacks: the
+/// picked format first, then the same height, then anything. The
+/// probe and the download run can land on different clients in the
+/// player chain (`default,android_vr,tv,ios,web_safari`), the probe
+/// sees 2160p as format 628, but a download run that falls back to
+/// android_vr finds exactly one format (18, 360p muxed) and the
+/// plain `628+251-drc` fails with "Requested format is not
+/// available". Each `/`-separated alternative is tried in order, so
+/// the run degrades instead of failing:
+///
+/// video+audio pick: `V+A / V+bestaudio / V /
+/// bestvideo[height=H]+bestaudio / bestvideo+bestaudio / best`
+/// muxed pick: `M / bestvideo[height=H]+bestaudio /
+/// bestvideo+bestaudio / best`
+/// audio-only pick: `A / bestaudio`
+///
+/// The same height is always preferred before any lower quality, and
+/// the final `/best` is what saves the android_vr-only-18 case. An
+/// audio-only pick never falls back to a video or muxed file, a
+/// missing audio format fails loudly instead of handing the user a
+/// video file for an audio pick. `format_selector` above stays
+/// unchanged for callers that pass a plain selector.
+pub fn fallback_format_selector(
+    video_id: &str,
+    audio_id: Option<&str>,
+    height: Option<u32>,
+    audio_only: bool,
+) -> String {
+    let video_id = video_id.trim();
+    if video_id.is_empty() {
+        return if audio_only {
+            "bestaudio".to_string()
+        } else {
+            "best".to_string()
+        };
+    }
+    if audio_only {
+        return format!("{video_id}/bestaudio");
+    }
+    let same_height = height
+        .filter(|height| *height > 0)
+        .map(|height| format!("bestvideo[height={height}]+bestaudio"));
+    let mut parts: Vec<String> = Vec::new();
+    match audio_id.map(str::trim).filter(|audio| !audio.is_empty()) {
+        Some(audio) => {
+            parts.push(format!("{video_id}+{audio}"));
+            parts.push(format!("{video_id}+bestaudio"));
+            parts.push(video_id.to_string());
+        }
+        None => {
+            parts.push(video_id.to_string());
+        }
+    }
+    if let Some(same_height) = same_height {
+        parts.push(same_height);
+    }
+    parts.push("bestvideo+bestaudio".to_string());
+    parts.push("best".to_string());
+    parts.join("/")
+}
+
+/// Format a byte count the way the UIs show it: 1024-based, one
+/// decimal above bytes ("5.4 GB", "856.0 MB"), matching the desktop
+/// `bytes()` helper and the extension's copy of it. Sub-1 KiB stays
+/// in bytes.
+pub fn format_size_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut unit = 0;
+    let mut value = bytes as f64;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 fn is_youtube_url(url: &str) -> bool {
     url::Url::parse(url)
         .map(|parsed| {
@@ -1469,6 +1548,9 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
     // serve (anything but a direct vtt/ttml/srt file) are skipped, never
     // faked.
     let subtitles = parse_ytdlp_subtitles(info);
+    // Duration (seconds) for the size estimate: m3u8 rows carry no
+    // filesize, so their size is bitrate x duration.
+    let duration_secs = info.get("duration").and_then(|value| value.as_f64());
     #[derive(Clone)]
     struct Fmt {
         id: String,
@@ -1479,6 +1561,9 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
         vcodec: String,
         acodec: String,
         url: String,
+        /// Exact size when the source reports one (`filesize`,
+        /// else `filesize_approx`). m3u8 rows carry neither.
+        filesize: Option<u64>,
     }
     let mut video_only: Vec<Fmt> = Vec::new();
     let mut audio_only: Vec<Fmt> = Vec::new();
@@ -1530,6 +1615,14 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             vcodec,
             acodec,
             url: url.to_string(),
+            filesize: format
+                .get("filesize")
+                .and_then(|value| value.as_u64())
+                .or_else(|| {
+                    format
+                        .get("filesize_approx")
+                        .and_then(|value| value.as_u64())
+                }),
         };
         if fmt.id.is_empty() {
             continue;
@@ -1545,6 +1638,42 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
         }
     }
     let ffmpeg_missing = !crate::video::ffmpeg_available().await;
+    // Size for one format: the real filesize when the source reports
+    // one, else bitrate x duration (the m3u8 case, 628 has no
+    // filesize, only tbr 43355.914 kbps x 1818 s). Returns the size
+    // and whether it was estimated.
+    fn fmt_size(fmt: &Fmt, duration_secs: Option<f64>) -> (Option<u64>, bool) {
+        if let Some(size) = fmt.filesize {
+            return (Some(size), false);
+        }
+        match (fmt.bandwidth, duration_secs) {
+            (bandwidth, Some(duration)) if bandwidth > 0 && duration > 0.0 => {
+                (Some((bandwidth as f64 * duration / 8.0) as u64), true)
+            }
+            _ => (None, false),
+        }
+    }
+    // Combined size for a merged video+audio pick: the two parts add
+    // up; the total counts as estimated when either part was.
+    fn combined_size(
+        video: &Fmt,
+        audio: Option<&Fmt>,
+        duration_secs: Option<f64>,
+    ) -> (Option<u64>, bool) {
+        let (video_size, video_estimated) = fmt_size(video, duration_secs);
+        let (audio_size, audio_estimated) = audio
+            .map(|audio| fmt_size(audio, duration_secs))
+            .unwrap_or((None, false));
+        match (video_size, audio_size) {
+            (Some(video), Some(audio)) => (
+                Some(video.saturating_add(audio)),
+                video_estimated || audio_estimated,
+            ),
+            (Some(video), None) => (Some(video), video_estimated),
+            (None, Some(audio)) => (Some(audio), audio_estimated),
+            (None, None) => (None, false),
+        }
+    }
     let mut variants: Vec<VideoVariant> = Vec::new();
     // Best audio first: the top-bitrate audio-only format pairs with
     // every video-only format.
@@ -1565,6 +1694,7 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             continue;
         }
         let audio_id = best_audio.as_ref().map(|audio| audio.id.clone());
+        let (size_bytes, size_estimated) = combined_size(fmt, best_audio.as_ref(), duration_secs);
         variants.push(VideoVariant {
             kind: "ytdlp".into(),
             quality: format!("{}p", fmt.height),
@@ -1579,7 +1709,7 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             downloadable: true,
             note: None,
             representation_id: Some(fmt.id.clone()),
-            audio_representation_id: audio_id,
+            audio_representation_id: audio_id.clone(),
             audio_only: None,
             requires_ffmpeg: if ffmpeg_missing && best_audio.is_some() {
                 Some(true)
@@ -1588,9 +1718,18 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             },
             is_live: if is_live { Some(true) } else { None },
             subtitles: if subtitles.is_empty() { None } else { Some(subtitles.clone()) },
+            format_selector: Some(fallback_format_selector(
+                &fmt.id,
+                audio_id.as_deref(),
+                Some(fmt.height),
+                false,
+            )),
+            size_bytes,
+            size_estimated: if size_estimated { Some(true) } else { None },
         });
     }
     for fmt in muxed {
+        let (size_bytes, size_estimated) = fmt_size(&fmt, duration_secs);
         variants.push(VideoVariant {
             kind: "ytdlp".into(),
             quality: if fmt.height > 0 {
@@ -1611,9 +1750,18 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             requires_ffmpeg: None,
             is_live: if is_live { Some(true) } else { None },
             subtitles: if subtitles.is_empty() { None } else { Some(subtitles.clone()) },
+            format_selector: Some(fallback_format_selector(
+                &fmt.id,
+                None,
+                if fmt.height > 0 { Some(fmt.height) } else { None },
+                false,
+            )),
+            size_bytes,
+            size_estimated: if size_estimated { Some(true) } else { None },
         });
     }
     if let Some(audio) = best_audio {
+        let (size_bytes, size_estimated) = fmt_size(&audio, duration_secs);
         variants.push(VideoVariant {
             kind: "ytdlp".into(),
             quality: "Audio".into(),
@@ -1630,6 +1778,9 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             requires_ffmpeg: None,
             is_live: if is_live { Some(true) } else { None },
             subtitles: if subtitles.is_empty() { None } else { Some(subtitles.clone()) },
+            format_selector: Some(fallback_format_selector(&audio.id, None, None, true)),
+            size_bytes,
+            size_estimated: if size_estimated { Some(true) } else { None },
         });
     }
     // Best quality first; the audio-only row sorts last (height 0).
@@ -1768,6 +1919,122 @@ impl std::fmt::Debug for YtDlpFailure {
 
 impl std::error::Error for YtDlpFailure {}
 
+/// A progress line for a completed transfer smaller than this is
+/// the m3u8 manifest fetch, not media: yt-dlp prints
+/// `100.0%|780|780` for the playlist before the media lines start,
+/// and that line must never set the job total (Hamza's video showed
+/// the Size column frozen at the manifest's 780 B). A real media
+/// file under this size would lose its progress lines, the download
+/// itself still completes and the finish path reports 100%, but no
+/// media total this small has ever been seen in practice.
+const MANIFEST_MAX_BYTES: u64 = 64 * 1024;
+
+/// Cumulative yt-dlp progress across one download run.
+///
+/// yt-dlp prints one `[download]` line per format phase, plus a line
+/// for the m3u8 manifest fetch, and its `total_bytes_estimate` for
+/// HLS jumps around as it learns the playlist (521040 → 130260 →
+/// 16731396 in one 40 s run), so the raw lines cannot be shown
+/// as-is: the manifest line would set the job total to 780 bytes,
+/// the total would shrink, and the percent would fall (1.4% →
+/// 0.3%). The accumulator drops the manifest line, keeps the
+/// largest total seen per phase (never shrinks), carries finished
+/// phases forward as a base offset (a `video+audio` download prints
+/// video progress first, then audio progress from zero), and
+/// reports percent as downloaded / largest-total, clamped so it
+/// never decreases. Single-format downloads pass through unchanged
+/// apart from the total never shrinking.
+#[derive(Debug, Default)]
+pub struct YtDlpProgressAccumulator {
+    /// Bytes of formats that finished before the current phase.
+    base_downloaded: u64,
+    /// Largest cumulative total seen so far (base + current phase
+    /// max). Never shrinks.
+    max_total: Option<u64>,
+    /// Last raw downloaded value in the current phase.
+    last_raw_downloaded: u64,
+    /// Largest raw total seen in the current phase.
+    phase_max_total: Option<u64>,
+    /// Largest percent reported so far. Never decreases.
+    max_percent: Option<f64>,
+}
+
+impl YtDlpProgressAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one parsed line into cumulative progress. Returns `None`
+    /// for a line that carries no media progress (the manifest
+    /// fetch); the caller sends nothing for it.
+    pub fn push(&mut self, raw: DownloadProgress) -> Option<DownloadProgress> {
+        // The manifest fetch: a completed transfer smaller than a
+        // playlist could ever be media. It must not set the total,
+        // the percent (it reports 100%), or the phase baseline.
+        if let Some(total) = raw.total {
+            if total < MANIFEST_MAX_BYTES && raw.downloaded >= total {
+                return None;
+            }
+        }
+        // A new phase starts when the counter drops: the previous
+        // format finished, so its total joins the base and the new
+        // format counts from there. Within one format yt-dlp's
+        // downloaded counter never goes backwards. The percent basis
+        // resets too: 100% of the video phase is not 100% of the
+        // download, so the clamp must not carry it into the audio
+        // phase (or the combined percent could never fall below it).
+        if raw.downloaded < self.last_raw_downloaded {
+            let finished = self.phase_max_total.unwrap_or(self.last_raw_downloaded);
+            self.base_downloaded = self.base_downloaded.saturating_add(finished);
+            self.phase_max_total = None;
+            self.max_percent = None;
+        }
+        self.last_raw_downloaded = raw.downloaded;
+        if let Some(total) = raw.total {
+            self.phase_max_total = Some(self.phase_max_total.map_or(total, |max| max.max(total)));
+        }
+        let downloaded = self.base_downloaded.saturating_add(raw.downloaded);
+        let total = match (self.max_total, self.phase_max_total) {
+            (prev, Some(phase_max)) => Some(
+                prev.map_or(self.base_downloaded.saturating_add(phase_max), |prev| {
+                    prev.max(self.base_downloaded.saturating_add(phase_max))
+                }),
+            ),
+            (prev, None) => prev,
+        };
+        self.max_total = total;
+        // Percent comes from downloaded / largest-total, never from
+        // yt-dlp's own percent (it falls as the estimate grows), and
+        // is clamped so it never decreases. Without any total yet,
+        // yt-dlp's percent is the only signal there is.
+        let percent = match total.filter(|total| *total > 0) {
+            Some(total) => {
+                let computed = (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+                let percent = self
+                    .max_percent
+                    .map_or(computed, |max| max.max(computed));
+                self.max_percent = Some(percent);
+                Some(percent)
+            }
+            None => {
+                if let Some(percent) = raw.percent {
+                    self.max_percent =
+                        Some(self.max_percent.map_or(percent, |max| max.max(percent)));
+                }
+                self.max_percent
+            }
+        };
+        Some(DownloadProgress {
+            downloaded,
+            total,
+            percent,
+            phase: raw.phase,
+            segments_done: raw.segments_done,
+            segments_total: raw.segments_total,
+        })
+    }
+}
+
 /// Parse one yt-dlp progress line. With `--progress-template` the
 /// line is `download: 45.2%|123456|234567|1.23MiB/s|00:30`. Anything
 /// else is ignored (never a crash) — yt-dlp's stdout format is not a
@@ -1799,8 +2066,22 @@ pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
     } else {
         return None;
     };
-    let downloaded: u64 = parts[1].parse().ok()?;
-    let total: Option<u64> = parts[2].parse().ok();
+    // Byte counts arrive as integers for https formats but as floats
+    // for HLS estimates (`total_bytes_estimate` prints `521040.0`,
+    // `5734557.333333333`), parsing them as u64 failed every HLS
+    // line, so the total stayed at the manifest line's 780 bytes
+    // forever. Parse as f64 and round.
+    fn parse_bytes(text: &str) -> Option<u64> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        text.parse::<u64>()
+            .ok()
+            .or_else(|| text.parse::<f64>().ok().map(|value| value.round() as u64))
+    }
+    let downloaded: u64 = parse_bytes(parts[1])?;
+    let total: Option<u64> = parse_bytes(parts[2]);
     Some(DownloadProgress {
         downloaded,
         total,
@@ -1942,7 +2223,17 @@ pub async fn download_page(
         .arg("--retries")
         .arg("10")
         .arg("--fragment-retries")
-        .arg("10");
+        .arg("10")
+        // HLS/DASH fragments download one at a time without this: a
+        // 631 m3u8 run managed 2.0 MB in 30 s without the flag and
+        // 5.13 MB with eight fragments in parallel. (A 628 run
+        // managed ~26.5 MB in 30 s without the flag, so the gain
+        // varies by format.) Honest limit: this parallelises
+        // fragment downloads only, a single-file https format still
+        // downloads on one stream, yt-dlp has no parallel option
+        // for that.
+        .arg("--concurrent-fragments")
+        .arg("8");
     let has_ffmpeg = crate::video::ffmpeg_available().await;
     if !is_audio_only_selector(trimmed_selector) && has_ffmpeg {
         command
@@ -2038,6 +2329,11 @@ pub async fn download_page(
         }
     });
     let mut last_progress: Option<DownloadProgress> = None;
+    // Cumulative progress for this run: the raw yt-dlp lines reset
+    // per format phase and carry a jumping total estimate, so the
+    // accumulator (manifest line dropped, total monotonic, percent
+    // computed, never decreasing) is what the UI sees.
+    let mut progress_accum = YtDlpProgressAccumulator::new();
     // Pause and Cancel are latched: a control change observed while
     // the child is still running kills the process tree immediately
     // (no waiting for the current fragment — that wait is the old
@@ -2047,7 +2343,9 @@ pub async fn download_page(
             line = line_rx.recv() => {
                 match line {
                     Some(line) => {
-                        if let Some(progress) = parse_progress_line(&line) {
+                        if let Some(progress) = parse_progress_line(&line)
+                            .and_then(|progress| progress_accum.push(progress))
+                        {
                             last_progress = Some(progress.clone());
                             let _ = progress_tx.send(progress);
                         }
@@ -2349,6 +2647,9 @@ mod tests {
             requires_ffmpeg: None,
             is_live: None,
             subtitles: None,
+            format_selector: None,
+            size_bytes: None,
+            size_estimated: None,
         };
         assert_eq!(format_selector(&variant), "137+140");
         let muxed = VideoVariant {
@@ -2357,6 +2658,246 @@ mod tests {
             ..variant.clone()
         };
         assert_eq!(format_selector(&muxed), "18");
+    }
+
+    #[test]
+    fn fallback_format_selector_prefers_same_height_then_best() {
+        // Video+audio pick: exact pair, same video with any audio,
+        // video alone, same height with any audio, any video with
+        // any audio, then best. The tail is what saves the
+        // android_vr-only-18 case (628 gone, best is 18).
+        assert_eq!(
+            fallback_format_selector("628", Some("251-drc"), Some(2160), false),
+            "628+251-drc/628+bestaudio/628/bestvideo[height=2160]+bestaudio/bestvideo+bestaudio/best"
+        );
+        // Muxed pick: the id, then same height, then anything.
+        assert_eq!(
+            fallback_format_selector("18", None, Some(360), false),
+            "18/bestvideo[height=360]+bestaudio/bestvideo+bestaudio/best"
+        );
+        // No height to prefer: the height step drops out.
+        assert_eq!(
+            fallback_format_selector("137", Some("140"), None, false),
+            "137+140/137+bestaudio/137/bestvideo+bestaudio/best"
+        );
+        // Audio-only never falls back to a video or muxed file.
+        let audio_chain = fallback_format_selector("251-drc", None, None, true);
+        assert_eq!(audio_chain, "251-drc/bestaudio");
+        let audio_parts: Vec<&str> = audio_chain.split('/').collect();
+        assert!(!audio_parts
+            .iter()
+            .any(|part| *part == "best" || part.starts_with("bestvideo")));
+    }
+
+    #[test]
+    fn format_size_bytes_thresholds() {
+        assert_eq!(format_size_bytes(0), "0 B");
+        assert_eq!(format_size_bytes(512), "512 B");
+        assert_eq!(format_size_bytes(1023), "1023 B");
+        assert_eq!(format_size_bytes(1024), "1.0 KB");
+        assert_eq!(format_size_bytes(1536), "1.5 KB");
+        assert_eq!(format_size_bytes(29_923_535), "28.5 MB");
+        assert_eq!(format_size_bytes(105_327_346), "100.4 MB");
+        assert_eq!(format_size_bytes(5_838_129_144), "5.4 GB");
+        assert_eq!(format_size_bytes(9_882_554_991), "9.2 GB");
+    }
+
+    // The recorded probe for xeXV1KoX034 (duration 1818 s): 628 is
+    // the m3u8 2160p row (tbr 43355.914, no filesize), 701 the https
+    // 2160p row (filesize 5838129144), 251-drc the top audio
+    // (filesize 29923535), 18 the muxed 360p row (filesize_approx
+    // 105327346).
+    #[tokio::test]
+    async fn map_formats_sizes_from_recorded_probe() {
+        let info = json!({
+            "title": "World's Most Beautiful 4K Video - Dolby Vision 4K 60 FPS HDR",
+            "duration": 1818,
+            "formats": [
+                {"format_id": "628", "ext": "mp4", "height": 2160, "fps": 60.0, "tbr": 43355.914, "vcodec": "vp09.00.51.08", "acodec": "none", "url": "https://example.com/v628"},
+                {"format_id": "701", "ext": "mp4", "height": 2160, "fps": 60, "tbr": 25696.485, "filesize": 5838129144u64, "vcodec": "av01.0.13M.10.0.110.09.16.09.0", "acodec": "none", "url": "https://example.com/v701"},
+                {"format_id": "251-drc", "ext": "webm", "tbr": 131.705, "filesize": 29923535, "vcodec": "none", "acodec": "opus", "url": "https://example.com/a251"},
+                {"format_id": "140", "ext": "m4a", "tbr": 129.474, "filesize": 29417256, "vcodec": "none", "acodec": "mp4a.40.2", "url": "https://example.com/a140"},
+                {"format_id": "18", "ext": "mp4", "height": 360, "fps": 30, "tbr": 463.58, "filesize_approx": 105327346, "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "url": "https://example.com/v18"}
+            ]
+        });
+        let variants = map_formats(&info).await;
+        let qualities: Vec<String> = variants.iter().map(|v| v.quality.clone()).collect();
+        assert_eq!(qualities, vec!["2160p", "360p", "Audio"]);
+        let top = &variants[0];
+        assert_eq!(top.representation_id.as_deref(), Some("628"));
+        assert_eq!(top.audio_representation_id.as_deref(), Some("251-drc"));
+        // (43355.914 + 131.705) kbps x 1818 s / 8 ≈ 9.9 GB: the video
+        // part is estimated from tbr, the audio part is real.
+        let size = top.size_bytes.expect("2160p row must carry a size");
+        assert!(
+            (9_880_000_000..=9_885_000_000).contains(&size),
+            "2160p size wrong: {size}"
+        );
+        assert_eq!(top.size_estimated, Some(true));
+        assert_eq!(
+            top.format_selector.as_deref(),
+            Some("628+251-drc/628+bestaudio/628/bestvideo[height=2160]+bestaudio/bestvideo+bestaudio/best")
+        );
+        // The estimate for the higher-bitrate 628 row is larger than
+        // 701's real filesize, correct, not a bug: 628 is the
+        // higher-bitrate m3u8 variant.
+        assert!(size > 5_838_129_144, "estimate must exceed 701's real size");
+        let muxed = variants.iter().find(|v| v.quality == "360p").unwrap();
+        assert_eq!(muxed.size_bytes, Some(105_327_346));
+        assert_eq!(muxed.size_estimated, None);
+        assert_eq!(
+            muxed.format_selector.as_deref(),
+            Some("18/bestvideo[height=360]+bestaudio/bestvideo+bestaudio/best")
+        );
+        let audio = variants.iter().find(|v| v.quality == "Audio").unwrap();
+        assert_eq!(audio.size_bytes, Some(29_923_535));
+        assert_eq!(audio.size_estimated, None);
+        assert_eq!(audio.format_selector.as_deref(), Some("251-drc/bestaudio"));
+    }
+
+    #[tokio::test]
+    async fn map_formats_size_without_duration_or_filesize_is_absent() {
+        let info = json!({
+            "formats": [
+                {"format_id": "628", "ext": "mp4", "height": 2160, "tbr": 43355.914, "vcodec": "vp09", "acodec": "none", "url": "https://example.com/v628"}
+            ]
+        });
+        let variants = map_formats(&info).await;
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].size_bytes, None);
+        assert_eq!(variants[0].size_estimated, None);
+    }
+
+    // The parent's 40 s repro run against the same video
+    // (-f 631+251-drc, app's exact args): the manifest line first,
+    // then HLS estimate lines whose totals jump wildly
+    // (521040 → 130260 → 16731396 → 5620552) while downloaded
+    // grows in bursts with flat stalls (50484 stuck across lines).
+    fn repro_progress_lines() -> Vec<&'static str> {
+        vec![
+            "100.0%|780|780|   208.13B/s|00:00",
+            "  0.1%|780|521040.0|   208.13B/s|00:00",
+            "  1.4%|1804|130260.0|   501.47B/s|00:10",
+            "  1.3%|3852|301268.0|   501.47B/s|00:10",
+            "  1.2%|7948|643284.0|   501.47B/s|00:10",
+            "  1.2%|16140|1327316.0|   501.47B/s|00:10",
+            "  1.2%|32524|2695380.0|   501.47B/s|00:10",
+            "  0.9%|50484|5431508.0|   501.47B/s|00:10",
+            "  0.3%|50484|16731396.0|   501.47B/s|00:10",
+            "  0.9%|51508|5620552.0|   5.49KiB/s|00:41",
+            "  0.9%|53556|5734557.333333333|   5.49KiB/s|00:41",
+            "  1.0%|57652|5962568.0|   5.49KiB/s|00:41",
+            "  1.0%|65844|6418589.333333333|  13.99KiB/s|00:55",
+            "  1.1%|82228|7330632.0|  13.99KiB/s|00:55",
+        ]
+    }
+
+    #[test]
+    fn parse_progress_line_reads_float_hls_totals() {
+        // The float totals in the repro lines must parse, the old
+        // u64 parse dropped every HLS line's total, so the job total
+        // stayed at the manifest line's 780 bytes forever.
+        let line = parse_progress_line("  1.4%|1804|130260.0|   501.47B/s|00:10").unwrap();
+        assert_eq!(line.downloaded, 1804);
+        assert_eq!(line.total, Some(130260));
+        let line =
+            parse_progress_line("  0.9%|53556|5734557.333333333|   5.49KiB/s|00:41").unwrap();
+        assert_eq!(line.total, Some(5734557));
+    }
+
+    #[test]
+    fn progress_accumulator_repro_lines_are_monotonic() {
+        let mut accum = YtDlpProgressAccumulator::new();
+        let mut last_downloaded = 0u64;
+        let mut last_total: Option<u64> = None;
+        let mut last_percent: Option<f64> = None;
+        let mut emitted = 0;
+        for line in repro_progress_lines() {
+            let Some(raw) = parse_progress_line(line) else {
+                continue;
+            };
+            let Some(progress) = accum.push(raw) else {
+                // The manifest line is dropped, never emitted.
+                assert_eq!(line.trim_start().starts_with("100.0%"), true, "only the manifest line may be dropped: {line}");
+                continue;
+            };
+            emitted += 1;
+            assert!(
+                progress.downloaded >= last_downloaded,
+                "downloaded went backwards: {} -> {}",
+                last_downloaded,
+                progress.downloaded
+            );
+            if let (Some(prev), Some(total)) = (last_total, progress.total) {
+                assert!(total >= prev, "total shrank: {prev} -> {total}");
+            }
+            if let (Some(prev), Some(percent)) = (last_percent, progress.percent) {
+                assert!(
+                    percent + 1e-9 >= prev,
+                    "percent fell: {prev} -> {percent}"
+                );
+            }
+            last_downloaded = progress.downloaded;
+            last_total = progress.total.or(last_total);
+            last_percent = progress.percent.or(last_percent);
+        }
+        // One line dropped (the manifest), the rest all emitted.
+        assert_eq!(emitted, repro_progress_lines().len() - 1);
+        assert_eq!(last_downloaded, 82228);
+        // The largest estimate seen (16731396) is the total, the
+        // manifest's 780 never survives as the job total.
+        assert_eq!(last_total, Some(16_731_396));
+    }
+
+    #[test]
+    fn progress_accumulator_combines_video_and_audio_phases() {
+        let mut accum = YtDlpProgressAccumulator::new();
+        let feed = |accum: &mut YtDlpProgressAccumulator, line: &str| {
+            parse_progress_line(line)
+                .and_then(|raw| accum.push(raw))
+                .expect("phase lines must emit")
+        };
+        let video_half = feed(&mut accum, "download: 50.0%|500000000|1000000000|1.00MiB/s|00:30");
+        assert_eq!(video_half.downloaded, 500_000_000);
+        assert_eq!(video_half.total, Some(1_000_000_000));
+        let video_done = feed(&mut accum, "download: 100.0%|1000000000|1000000000|1.00MiB/s|00:00");
+        assert_eq!(video_done.downloaded, 1_000_000_000);
+        // Audio starts from zero, its bytes add to the finished
+        // video instead of resetting the counter.
+        let audio_part = feed(&mut accum, "download: 10.0%|3000000|30000000|1.00MiB/s|00:05");
+        assert_eq!(audio_part.downloaded, 1_003_000_000);
+        assert_eq!(audio_part.total, Some(1_030_000_000));
+        assert!((audio_part.percent.unwrap() - 97.378).abs() < 0.01);
+        let audio_done = feed(&mut accum, "download: 100.0%|30000000|30000000|1.00MiB/s|00:00");
+        assert_eq!(audio_done.downloaded, 1_030_000_000);
+        assert_eq!(audio_done.total, Some(1_030_000_000));
+        assert!((audio_done.percent.unwrap() - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn progress_accumulator_single_format_passes_through() {
+        let mut accum = YtDlpProgressAccumulator::new();
+        let feed = |accum: &mut YtDlpProgressAccumulator, line: &str| {
+            parse_progress_line(line)
+                .and_then(|raw| accum.push(raw))
+                .expect("single-format lines must emit")
+        };
+        // Muxed 18: one phase, no reset. Percent is computed from
+        // downloaded / largest-total, so the canned percents match
+        // the ratio (10M/105.3M ≈ 9.5%, 50M/105.3M ≈ 47.5%).
+        let first = feed(&mut accum, "download: 9.5%|10000000|105327346|1.00MiB/s|00:30");
+        assert_eq!(first.downloaded, 10_000_000);
+        assert_eq!(first.total, Some(105_327_346));
+        assert!((first.percent.unwrap() - 9.494).abs() < 0.01);
+        let half = feed(&mut accum, "download: 47.5%|50000000|105327346|1.00MiB/s|00:10");
+        assert_eq!(half.downloaded, 50_000_000);
+        assert!((half.percent.unwrap() - 47.47).abs() < 0.01);
+        // The estimate refines DOWN mid-download: the total never
+        // shrinks, and the percent never falls with it.
+        let refined = feed(&mut accum, "download: 55.6%|50000000|90000000|1.00MiB/s|00:10");
+        assert_eq!(refined.downloaded, 50_000_000);
+        assert_eq!(refined.total, Some(105_327_346));
+        assert!((refined.percent.unwrap() - 47.47).abs() < 0.01);
     }
 
     #[test]
