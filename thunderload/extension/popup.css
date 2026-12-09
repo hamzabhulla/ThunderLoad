@@ -10,6 +10,7 @@ button{cursor:pointer}.secondary{min-height:30px;padding:0 10px;border:1px solid
 .quality-list{display:grid;gap:6px}
 .quality{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid #1e293b;border-radius:6px;background:#111c2e}
 .quality strong{color:#e2eaf2;font-size:11px;font-weight:600}
+.quality-size{color:#8b9eb2;font-size:11px;white-space:nowrap}
 .quality-empty{padding:8px;color:#8b9eb2;font-size:10px;line-height:1.5}
 .download-btn{flex:none;min-height:26px;padding:0 10px;border:1px solid #30d158;border-radius:5px;background:transparent;color:#7ee2a0;font-size:10px;font-weight:600}.download-btn:hover{background:rgba(48,209,88,.15)}.download-btn:disabled{opacity:.45;cursor:not-allowed}
 .other-media{border-top:1px solid #1e293b;padding-top:10px}
