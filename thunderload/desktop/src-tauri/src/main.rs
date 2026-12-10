@@ -101,6 +101,27 @@ fn register_job_control(job_id: &str, control_tx: watch::Sender<DownloadControl>
     Ok(())
 }
 
+/// Whether a live DESKTOP download task still owns this job: its control
+/// channel is registered and at least one receiver (the task) is
+/// still listening. A stale sender whose task ended does not count.
+/// `remove_job` consults this before deleting resume files, so
+/// dropping a row can never delete the target of a running desktop
+/// download. It says nothing about companion-owned (native) jobs,
+/// which run in the browser with no desktop control channel — their
+/// rows are guarded by `job_is_live_native` instead.
+fn job_has_live_task(job_id: &str) -> bool {
+    let has_live = |controls: &HashMap<String, watch::Sender<DownloadControl>>| {
+        controls
+            .get(job_id)
+            .map(|sender| !sender.is_closed())
+            .unwrap_or(false)
+    };
+    match job_controls().lock() {
+        Ok(controls) => has_live(&controls),
+        Err(poisoned) => has_live(&poisoned.into_inner()),
+    }
+}
+
 /// Jobs that already finished successfully, with the time they completed.
 /// `cancel_download` consults this before deleting anything: a cancel that
 /// arrives after the download completed (a UI row that has not refreshed
@@ -179,8 +200,9 @@ fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
 /// The last job-store write failure, if any. A failed write never
 /// breaks a download, but it must not be silent either: `note_job_store`
 /// records it here so the frontend can surface it (see
-/// `get_job_store_error`), and the log line makes it diagnosable from
-/// the app's stderr.
+/// `get_job_store_error`). The stderr line for the same failure comes
+/// from the engine's `persist` funnel (one line per failed persist),
+/// not from here, so a single failed write is logged exactly once.
 #[derive(Debug, Clone, Serialize)]
 struct JobStoreError {
     operation: String,
@@ -199,16 +221,17 @@ fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
 static JOB_STORE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 static JOB_STORE_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Records the result of one job-store write. On failure it logs the
-/// operation and the error (following the `setup` load-note pattern)
-/// and remembers the last failure for `get_job_store_error`, so a
-/// persistently failing `jobs.json` (disk full, permissions, locked
-/// file) is diagnosable instead of invisible. The result is returned
-/// unchanged, so call sites keep their existing control flow and a
-/// failed write still never breaks a download.
+/// Records the result of one job-store write. On failure it remembers
+/// the last failure for `get_job_store_error`, so a persistently
+/// failing `jobs.json` (disk full, permissions, locked file) is
+/// diagnosable instead of invisible. It deliberately does NOT log:
+/// the engine's `persist` funnel already writes the one stderr line
+/// for the failed write, and a second line here would log every
+/// failure twice. The result is returned unchanged, so call sites keep
+/// their existing control flow and a failed write still never breaks a
+/// download.
 fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Result<T> {
     if let Err(error) = &result {
-        eprintln!("ThunderLoad job store: {operation} failed: {error}");
         if let Ok(mut last) = last_job_store_error().lock() {
             *last = Some(JobStoreError {
                 operation: operation.to_string(),
@@ -281,14 +304,54 @@ fn job_target_path(job_id: &str) -> Option<PathBuf> {
     None
 }
 
+/// Whether the durable row for this job is a companion-owned job whose
+/// companion may still be writing to its files. Only a row in a
+/// companion-live state counts — Downloading, Paused or Failed, the
+/// same live set `dismiss_native_download` and the poll's staleness
+/// flip use. Once the companion is gone the row is Interrupted (the
+/// poll flips it after 45 s without a heartbeat; startup flips a
+/// Downloading row) or Cancelled, and the M-20 delete may proceed:
+/// origin alone never changes when the companion dies, so an
+/// origin-wide guard would skip the delete forever and let the next
+/// startup's orphan import resurrect the files as a fresh Interrupted
+/// job. A Queued native row cannot arise — the host never writes a
+/// Queued status, and the mirror maps any unknown status to Failed,
+/// which is in the live set — so Queued needs no entry here. The
+/// exact-id row wins when one exists: after handover the row is
+/// Desktop under the prefixed id, but a concurrent poll can re-insert
+/// a bare Native mirror row, and the bare fallback must not let that
+/// stale mirror guard the handed-over row. The bare id is consulted
+/// only when the exact-id lookup misses. Same id lookup shape as
+/// `job_target_path`, with exact-id preference.
+fn job_is_live_native(job_id: &str) -> bool {
+    let Some(store) = JOB_STORE.get() else { return false };
+    let Ok(store) = store.lock() else { return false };
+    let record = store.get(job_id).or_else(|| {
+        job_id.strip_prefix("native-").and_then(|bare| store.get(bare))
+    });
+    match record {
+        Some(record) if record.origin == JobOrigin::Native => matches!(
+            record.state,
+            JobState::Downloading | JobState::Paused | JobState::Failed
+        ),
+        _ => false,
+    }
+}
+
 /// Whether a finish path that found a cancel waiting may delete the
 /// task's own reserved target. The target here is the task's, not a
 /// frontend-supplied path, but the same guards apply: never a live
 /// recording, never a finished file, and never a path that escaped the
-/// download directory.
+/// download directory. M-21: "finished" is consulted in both the
+/// in-memory map and the durable store, mirroring `cancel_download` —
+/// the map only covers this app session, so a store row already
+/// Completed (restart, mirror/handover race, a second writer) while
+/// the map is empty must still protect the file.
 fn finish_may_delete_target(job_id: &str, target: &Path) -> bool {
-    cancel_may_delete_target(job_is_live(job_id), job_completed(job_id))
-        && is_within_download_dir(target)
+    cancel_may_delete_target(
+        job_is_live(job_id),
+        job_completed(job_id) || job_store_completed(job_id),
+    ) && is_within_download_dir(target)
 }
 
 /// Deletes every resume file a desktop download can leave behind: the
@@ -896,47 +959,42 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
         if job_completed(&job_id) || job_store_completed(&job_id) {
             return Ok(());
         }
-        // Fold-in stored-target check: the frontend-supplied path is
-        // only a hint. The delete target is the row's stored target —
-        // the path the backend itself reserved — and a supplied path
-        // that disagrees with it deletes nothing. An empty supplied
-        // path falls back to the stored target, so a cancel that races
-        // the start (target not yet known to the frontend) still
-        // cleans up the checkpoint.
-        let stored_target = job_target_path(&job_id);
-        let supplied = {
-            let trimmed = target_path.trim();
-            if trimmed.is_empty() { None } else { Some(PathBuf::from(trimmed)) }
-        };
-        // Item 1: a supplied path with no stored target to check it
-        // against is a mismatch — delete nothing unless a stored
-        // target exists to authorize the delete. Both sides are
-        // compared after normalize_lexical, so a differently-spelled
-        // same path (e.g. a redundant `.` component) does not leak a
-        // checkpoint delete.
-        let target_matches_stored = match (&supplied, &stored_target) {
-            (Some(supplied), Some(stored)) => match (normalize_lexical(supplied), normalize_lexical(stored)) {
-                (Some(normalized_supplied), Some(normalized_stored)) => normalized_supplied == normalized_stored,
-                _ => false,
-            },
-            (Some(_), None) => false,
-            _ => true,
-        };
-        let delete_target = if target_matches_stored {
-            supplied.or(stored_target)
-        } else {
-            None
-        };
+        // M-20: the delete target is the row's stored target — the
+        // path the backend itself reserved. The frontend-supplied
+        // path is only a hint and never authorizes a delete of
+        // itself, so it is not consulted here at all: a supplied
+        // path that disagreed with the stored target used to delete
+        // nothing, while the row still flipped to Cancelled and
+        // cleared its target — leaving the checkpoint and partial
+        // behind for the next startup's orphan import to resurrect
+        // as a brand-new Interrupted job. Deleting the stored target
+        // closes that: a match, an empty supplied path, and a
+        // mismatch all clean up the same backend-reserved files.
+        // A job with no stored target still deletes nothing — a
+        // supplied path with nothing to check it against must never
+        // point a delete at an arbitrary path (Item 1). The
+        // `target_path` parameter stays in the command signature
+        // for the frontend call; the backend no longer trusts it.
+        let delete_target = job_target_path(&job_id);
         // A live recording's partial file IS the recording: a cancel
         // that arrives after its task ended (a Paused live job has no
         // live task) must not delete it. The live task itself keeps the
         // file on every finish path, so this branch is the only place
         // a live target could still be lost. The row still flips to
         // Cancelled — the recording stopped — with the kept-file detail.
-        // MC5: a guard failure (mismatched or out-of-directory target)
-        // skips the delete only — the flip and the event below still
-        // run, so the UI never strands on "Cancelling".
-        if cancel_may_delete_target(job_is_live(&job_id), false) {
+        // MC5: a guard failure (out-of-directory target) skips the
+        // delete only — the flip and the event below still run, so
+        // the UI never strands on "Cancelling".
+        // A companion-owned row in a live state (Downloading/Paused/
+        // Failed) is still being written by the browser — with no
+        // desktop control channel, neither Completed guard nor
+        // `job_has_live_task` can see it, so the stored target must
+        // not be deleted here. Once the row is Interrupted the
+        // companion is gone and the delete proceeds — that is the
+        // sanctioned path for clearing a dead companion's orphaned
+        // files. The guard covers the file delete only; the row
+        // flip below still runs.
+        if cancel_may_delete_target(job_is_live(&job_id), false) && !job_is_live_native(&job_id) {
             if let Some(target) = delete_target {
                 if is_within_download_dir(&target) {
                     // Item 4: the task may have completed between the
@@ -3444,12 +3502,45 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
 }
 
 /// Deletes one durable row (used when the user removes a job from the
-/// queue). This never touches files on disk — the caller already
-/// removed the checkpoint when one had to go.
+/// queue). M-20: the row removal also deletes the row's stored resume
+/// files. The frontend's remove path calls `cancel_download` first,
+/// but if that call failed or was skipped the checkpoint and partial
+/// would survive the row removal and the next startup's orphan import
+/// would resurrect the job as brand-new. The delete is guarded the
+/// same way a cancel's is: never a live recording's partial, never a
+/// finished file (clearing finished jobs must keep the download),
+/// never a path outside the download directory, and never while a
+/// live task still owns the job. A companion-owned (native) row is
+/// exempt only while its companion may still be writing —
+/// Downloading, Paused or Failed; once the row is Interrupted or
+/// Cancelled the companion is gone and the delete proceeds, so a dead
+/// companion's orphaned files cannot survive the row removal and be
+/// resurrected by the next startup's orphan import.
 #[tauri::command]
 async fn remove_job(job_id: String) -> Result<(), String> {
     if !valid_scheduler_job_id(&job_id) {
         return Err("Invalid job identifier.".into());
+    }
+    let completed = job_completed(&job_id) || job_store_completed(&job_id);
+    // A companion-owned row's files belong to the native host, which
+    // may still be writing to them in the browser with no desktop
+    // control channel for `job_has_live_task` to see — never delete
+    // them while the row is in a companion-live state;
+    // `dismiss_native_download` is their removal path. Once the row
+    // is Interrupted or Cancelled the companion is gone (the host
+    // writes Interrupted on disconnect, or the user takes a silent
+    // job over explicitly — a stale heartbeat alone never flips it),
+    // so the M-20 delete proceeds. Dropping the row itself is fine
+    // either way.
+    if cancel_may_delete_target(job_is_live(&job_id), completed)
+        && !job_has_live_task(&job_id)
+        && !job_is_live_native(&job_id)
+    {
+        if let Some(target) = job_target_path(&job_id) {
+            if is_within_download_dir(&target) {
+                delete_desktop_resume_files(&target).await;
+            }
+        }
     }
     let mut store_available = false;
     let mut remove_failed = false;
@@ -4137,25 +4228,34 @@ fn main() {
             // resumable; checkpoint files with no row are imported as
             // Interrupted jobs. A failure here only loses durability for
             // this run — the frontend's local history still covers the UI.
-            if let Ok(data_dir) = app.path().app_data_dir() {
-                let _ = std::fs::create_dir_all(&data_dir);
-                let (mut store, note) = JobStore::load(&data_dir.join(store_file_name()), Duration::from_secs(5));
-                if let Some(note) = note {
-                    eprintln!("ThunderLoad job store: {note}");
-                }
-                match store.mark_interrupted_on_startup() {
-                    Ok(0) => {}
-                    Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
-                    Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
-                }
-                match store.import_orphans(&default_download_dir()) {
-                    Ok(imported) if !imported.is_empty() => {
-                        eprintln!("ThunderLoad job store: imported {} orphaned checkpoint(s)", imported.len())
+            // M-22: an unavailable app-data directory used to leave the
+            // store unset with no trace at all, so every later
+            // `with_job_store` write vanished silently. Log it once here
+            // instead of on every call.
+            match app.path().app_data_dir() {
+                Ok(data_dir) => {
+                    let _ = std::fs::create_dir_all(&data_dir);
+                    let (mut store, note) = JobStore::load(&data_dir.join(store_file_name()), Duration::from_secs(5));
+                    if let Some(note) = note {
+                        eprintln!("ThunderLoad job store: {note}");
                     }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("ThunderLoad job store: orphan import failed: {error}"),
+                    match store.mark_interrupted_on_startup() {
+                        Ok(0) => {}
+                        Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
+                        Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
+                    }
+                    match store.import_orphans(&default_download_dir()) {
+                        Ok(imported) if !imported.is_empty() => {
+                            eprintln!("ThunderLoad job store: imported {} orphaned checkpoint(s)", imported.len())
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("ThunderLoad job store: orphan import failed: {error}"),
+                    }
+                    let _ = JOB_STORE.set(Mutex::new(store));
                 }
-                let _ = JOB_STORE.set(Mutex::new(store));
+                Err(error) => eprintln!(
+                    "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
+                ),
             }
             Ok(())
         })
@@ -5278,12 +5378,13 @@ mod native_host_tests {
 #[cfg(test)]
 mod live_job_tests {
     use super::{
-        cancel_may_delete_target, last_job_store_error, mark_native_dismissed,
+        cancel_may_delete_target, default_download_dir, finish_may_delete_target, job_completed,
+        job_store_completed, last_job_store_error, mark_job_completed, mark_native_dismissed,
         mirror_native_records, native_dismiss_decision, native_dismissed, native_heartbeat_stale,
         native_job_is_silent, native_silent_handover_decision, native_value_to_record,
         note_job_store, sync_job_to_record, unmark_native_dismissed, with_job_store, JobKind,
         JobRecord, JobState, JobStore, NativeDismissDecision, NativeSilentHandoverDecision,
-        SyncJob, JOB_STORE, NATIVE_COMPANION_STALE_AFTER, NATIVE_DISMISS_POLL,
+        SyncJob, JOB_STORE, Mutex, NATIVE_COMPANION_STALE_AFTER, NATIVE_DISMISS_POLL,
         NATIVE_DISMISS_WAIT,
     };
     use serde_json::json;
@@ -5298,6 +5399,82 @@ mod live_job_tests {
         // paused/failed VOD job's checkpoint goes.
         assert!(!cancel_may_delete_target(false, true));
         assert!(cancel_may_delete_target(false, false));
+    }
+
+    #[test]
+    fn finish_never_deletes_a_store_completed_target() {
+        // M-21: the finish path must consult the durable store as well
+        // as the in-memory map — a row Completed in the store while the
+        // map is empty (restart, mirror/handover race, a second writer)
+        // is a finished file and must never be deleted from a finish
+        // path, exactly as cancel already guards it.
+        use std::path::Path;
+        let target = default_download_dir().join("m21-finished.mp4");
+        // Neither source says Completed: a paused/failed VOD job's
+        // checkpoint may go.
+        assert!(
+            finish_may_delete_target("m21-neither", &target),
+            "a VOD job neither source calls Completed may have its checkpoint deleted"
+        );
+        // A path outside the download directory never deletes,
+        // whatever the completion sources say.
+        let outside = std::env::temp_dir().join("m21-outside.mp4");
+        assert!(
+            !finish_may_delete_target("m21-neither", &outside),
+            "an out-of-directory target must never be deleted from a finish path"
+        );
+        assert!(
+            !finish_may_delete_target("m21-neither", Path::new("m21-bare.mp4")),
+            "a bare filename must never be deleted from a finish path"
+        );
+        // Store says Completed, map does not: the mirror/handover race.
+        let dir = std::env::temp_dir().join(format!(
+            "thunderload-m21-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jobs.json");
+        let (mut store, note) = JobStore::load(&path, std::time::Duration::from_secs(0));
+        assert!(note.is_none(), "fresh load must not report corruption: {note:?}");
+        let completed_row = || {
+            let mut record = JobRecord::new_desktop(
+                "m21-store-completed",
+                "m21.mp4",
+                "https://example.test/m21.mp4",
+                JobKind::Direct,
+                Some(&target),
+            );
+            record.state = JobState::Completed;
+            record
+        };
+        store.upsert(completed_row()).expect("Completed row must persist");
+        if JOB_STORE.set(Mutex::new(store)).is_err() {
+            // The global store is already installed: seed the row
+            // into it instead of replacing it.
+            with_job_store(|store| {
+                let _ = store.upsert(completed_row());
+            });
+        }
+        assert!(
+            job_store_completed("m21-store-completed"),
+            "test setup: the store row must read back Completed"
+        );
+        assert!(
+            !job_completed("m21-store-completed"),
+            "test setup: the in-memory map must NOT know this job, or the race is not exercised"
+        );
+        assert!(
+            !finish_may_delete_target("m21-store-completed", &target),
+            "a store-Completed file must never be deleted from a finish path even when the map is empty"
+        );
+        // Map says Completed, store does not: the original D9 case.
+        mark_job_completed("m21-map-completed", &target);
+        assert!(
+            !finish_may_delete_target("m21-map-completed", &target),
+            "a map-Completed file must never be deleted from a finish path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5319,6 +5496,7 @@ mod live_job_tests {
             detail: "Paused · partial recording kept".to_string(),
             error: None,
             live: true,
+            connections: None,
         };
         let record = sync_job_to_record(live);
         assert!(
@@ -5342,6 +5520,7 @@ mod live_job_tests {
             detail: "Paused".to_string(),
             error: None,
             live: false,
+            connections: None,
         };
         assert!(
             !sync_job_to_record(vod).live,

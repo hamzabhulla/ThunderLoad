@@ -295,6 +295,15 @@ pub struct JobStore {
     last_progress_save: HashMap<String, Instant>,
 }
 
+/// Test seam for the persist-failure log (M-22 fix-back): `persist`
+/// logs through `log_persist_failure`, which always writes the message
+/// to stderr and, in test builds only, also records it here so a test
+/// can assert the log was emitted — stderr itself cannot be captured
+/// from inside a unit test. Production behaviour is unchanged: the
+/// same message still goes to stderr exactly once per failed persist.
+#[cfg(test)]
+static PERSIST_FAILURE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 impl JobStore {
     /// Loads the store from `path`. A missing file starts empty; a
     /// corrupt file is moved aside (`jobs.json.corrupt-<millis>`) and the
@@ -436,6 +445,45 @@ impl JobStore {
         }
     }
 
+    /// Persists the store after a mutation. A failed write still
+    /// returns `Err` (and the caller restores its snapshot), but the
+    /// failure is also logged: a persistently failing `jobs.json`
+    /// (disk full, permissions, locked file) used to be completely
+    /// silent — downloads kept working while every state flip was
+    /// lost, and all history vanished on restart, with nothing in
+    /// the log to explain it. Logging here, at the one funnel every
+    /// mutating method goes through, makes the loss diagnosable
+    /// without changing behaviour: the write still never breaks a
+    /// download, callers keep dropping the `Err`, and no
+    /// success-path behaviour changes. `save` itself stays silent
+    /// so a failure is logged exactly once, with the operation, the
+    /// path, and the OS error.
+    fn persist(&self, op: &str) -> io::Result<()> {
+        if let Err(error) = self.save() {
+            self.log_persist_failure(op, &error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Formats the persist-failure message once, writes it to stderr,
+    /// and (test builds only) records it in `PERSIST_FAILURE_LOG` so
+    /// tests can observe it. The message text is the M-22 format and
+    /// must not change: other code and tests match on it.
+    fn log_persist_failure(&self, op: &str, error: &io::Error) {
+        let message = format!(
+            "ThunderLoad job store: failed to persist {} after {op}: {error}",
+            self.path.display()
+        );
+        #[cfg(test)]
+        {
+            if let Ok(mut log) = PERSIST_FAILURE_LOG.lock() {
+                log.push(message.clone());
+            }
+        }
+        eprintln!("{message}");
+    }
+
     /// Inserts a new row at the front, or replaces the existing row with
     /// the same id in place (keeping its position and original creation
     /// time). Saves only when something actually changed — the
@@ -470,7 +518,7 @@ impl JobStore {
             // in-memory row diverged from disk.
             let snapshot = self.jobs[index].clone();
             self.jobs[index] = record;
-            if let Err(error) = self.save() {
+            if let Err(error) = self.persist("upsert") {
                 self.jobs[index] = snapshot;
                 return Err(error);
             }
@@ -480,7 +528,7 @@ impl JobStore {
             }
             record.updated_at_ms = now_ms();
             self.jobs.insert(0, record);
-            if let Err(error) = self.save() {
+            if let Err(error) = self.persist("upsert") {
                 self.jobs.remove(0);
                 return Err(error);
             }
@@ -567,7 +615,7 @@ impl JobStore {
                 job.session = None;
             }
         }
-        if let Err(error) = self.save() {
+        if let Err(error) = self.persist("update_state") {
             self.jobs[index] = snapshot;
             return Err(error);
         }
@@ -614,8 +662,16 @@ impl JobStore {
             Some(last) => last.elapsed() >= self.progress_throttle,
         };
         if due {
-            if let Err(error) = self.save() {
+            if let Err(error) = self.persist("note_progress") {
                 self.jobs[index] = snapshot;
+                // Record the attempt even though the save failed: the
+                // throttle bounds save attempts (and their failure
+                // logs), not just successes. Without this, a
+                // persistently failing store leaves `last_progress_save`
+                // untouched, so `due` stays true forever and every
+                // progress event (~every 160 ms) logs another failure
+                // line for the same job, indefinitely.
+                self.last_progress_save.insert(id.to_string(), Instant::now());
                 return Err(error);
             }
             self.last_progress_save.insert(id.to_string(), Instant::now());
@@ -653,7 +709,7 @@ impl JobStore {
         job.segments_done = Some(done);
         job.segments_total = Some(total);
         job.updated_at_ms = now_ms();
-        if let Err(err) = self.save() {
+        if let Err(err) = self.persist("refresh_segments") {
             if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                 job.segments_done = prev.0;
                 job.segments_total = prev.1;
@@ -671,7 +727,7 @@ impl JobStore {
         };
         let removed_job = self.jobs.remove(pos);
         let removed_ts = self.last_progress_save.remove(id);
-        if let Err(err) = self.save() {
+        if let Err(err) = self.persist("remove") {
             self.jobs.insert(pos, removed_job);
             if let Some(ts) = removed_ts {
                 self.last_progress_save.insert(id.to_string(), ts);
@@ -698,7 +754,7 @@ impl JobStore {
             }
         }
         if flipped > 0 {
-            if let Err(err) = self.save() {
+            if let Err(err) = self.persist("mark_interrupted_on_startup") {
                 self.jobs = snapshot;
                 return Err(err);
             }
@@ -766,7 +822,7 @@ impl JobStore {
             imported.push(record);
         }
         if !imported.is_empty() {
-            self.save()?;
+            self.persist("import_orphans")?;
         }
         Ok(imported)
     }
@@ -914,6 +970,28 @@ mod tests {
         let (store, note) = JobStore::load(&path, Duration::from_secs(0));
         assert!(note.is_none(), "fresh load must not report corruption: {note:?}");
         (store, path)
+    }
+
+    /// Messages recorded by the persist-failure log seam (see
+    /// `PERSIST_FAILURE_LOG`). Each message embeds the store path, so
+    /// a test filters by its own temp dir: other tests failing
+    /// persists in parallel must not affect the count. No clearing —
+    /// clearing would race with parallel tests.
+    fn persist_failure_log() -> Vec<String> {
+        PERSIST_FAILURE_LOG
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    /// The persist-failure messages logged for the store at `path`,
+    /// in order.
+    fn persist_failures_for(path: &Path) -> Vec<String> {
+        let needle = path.to_string_lossy().to_string();
+        persist_failure_log()
+            .into_iter()
+            .filter(|message| message.contains(&needle))
+            .collect()
     }
 
     fn sample_record(id: &str) -> JobRecord {
@@ -1207,6 +1285,134 @@ mod tests {
     }
 
     #[test]
+    fn failed_persist_returns_the_error_instead_of_silently_succeeding() {
+        // M-22: a persistently failing jobs.json used to be invisible —
+        // every mutator returned its Err and every desktop caller dropped
+        // it with `let _`, with nothing logged. The error must be
+        // returned (as before) AND logged by `persist` to stderr with
+        // the operation, the path, and the OS error — and this test
+        // asserts the log itself, through the `PERSIST_FAILURE_LOG`
+        // seam, so it fails on code where the log call is missing.
+        // A path below a regular file can never be created, even as
+        // root, so the save fails deterministically.
+        let dir = test_dir("unwritable");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("jobs.json");
+        let (mut store, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(store.all().is_empty());
+        let error = store
+            .upsert(sample_record("job-unwritable"))
+            .expect_err("upsert must fail when jobs.json cannot be written");
+        // `create_dir_all` on the file standing where the parent
+        // directory should be surfaces EEXIST, even as root.
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        // Snapshot-and-restore: the failed write must not leave the row
+        // in memory either, or memory and disk would diverge silently.
+        assert!(store.get("job-unwritable").is_none());
+        // A direct save reports the same failure.
+        assert!(store.save().is_err());
+        // The failure must have been LOGGED, not just returned: the
+        // log is the whole point of `persist`. Exactly one entry —
+        // the upsert went through `persist`, while the direct
+        // `save()` above stays silent by design.
+        let failures = persist_failures_for(&path);
+        assert_eq!(
+            failures.len(),
+            1,
+            "one failed upsert must log exactly once: {failures:?}"
+        );
+        assert!(
+            failures[0].contains("failed to persist"),
+            "log must carry the failure: {}",
+            failures[0]
+        );
+        assert!(
+            failures[0].contains("after upsert"),
+            "log must name the operation: {}",
+            failures[0]
+        );
+        assert!(
+            failures[0].contains(&path.display().to_string()),
+            "log must name the store path: {}",
+            failures[0]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failing_note_progress_logs_at_most_once_per_throttle_window() {
+        // M-22 fix-back defect 1: `last_progress_save` was only
+        // updated after a SUCCESSFUL persist, so under persistent
+        // failure `due` stayed true forever and every progress event
+        // (~every 160 ms) logged another failure line for the same
+        // job, indefinitely. Recording the attempt on failure too
+        // bounds failure logs to one per throttle window per job —
+        // and the log must still resume after the window, not be
+        // suppressed forever.
+        let dir = test_dir("throttle-failure");
+        let path = dir.join("jobs.json");
+        let (mut store, _) = JobStore::load(&path, Duration::from_millis(100));
+        store.upsert(sample_record("t")).unwrap();
+        // Break the store path AFTER seeding the row: move the
+        // directory away and put a regular file where it was, so
+        // every save fails deterministically even as root
+        // (`create_dir_all` on a file yields AlreadyExists) while
+        // the row stays in memory for `note_progress` to work on.
+        let moved = std::env::temp_dir().join(format!(
+            "thunderload-jobstore-test-{}-{}-throttle-failure-moved",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::SeqCst),
+        ));
+        let _ = fs::remove_dir_all(&moved);
+        fs::rename(&dir, &moved).unwrap();
+        fs::write(&dir, b"not a directory").unwrap();
+        // A burst of progress events inside one throttle window: the
+        // first attempt fails, returns its error, and logs; the rest
+        // must not log again.
+        let first = store.note_progress("t", 100, Some(1000), Some(10.0), None, None);
+        assert!(
+            first.is_err(),
+            "the first failing attempt must still return its error"
+        );
+        for i in 1..10u64 {
+            let _ = store.note_progress("t", 100 + i, Some(1000), Some(10.0), None, None);
+        }
+        let failures = persist_failures_for(&path);
+        assert_eq!(
+            failures.len(),
+            1,
+            "10 failing progress events in one window must log once, not 10: {failures:?}"
+        );
+        assert!(
+            failures[0].contains("after note_progress"),
+            "log must name the operation: {}",
+            failures[0]
+        );
+        // Throttling the log must not throttle the memory update.
+        assert_eq!(
+            store.get("t").unwrap().downloaded,
+            109,
+            "throttling the log must not throttle the memory update"
+        );
+        // After the window elapses, the next event tries again and
+        // logs again: failures are throttled, not silenced.
+        std::thread::sleep(Duration::from_millis(150));
+        let next = store.note_progress("t", 200, Some(1000), Some(20.0), None, None);
+        assert!(
+            next.is_err(),
+            "a failing attempt after the window must still return its error"
+        );
+        assert_eq!(
+            persist_failures_for(&path).len(),
+            2,
+            "the failure must log again once the window has elapsed"
+        );
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&moved);
+    }
+
+    #[test]
     fn startup_marks_only_downloading_jobs_interrupted() {
         let dir = test_dir("startup");
         let (mut store, path) = store_in(&dir);
@@ -1325,6 +1531,147 @@ mod tests {
         assert!(store.remove("u").unwrap());
         assert!(!store.remove("u").unwrap());
         let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(reloaded.all().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seeds one Downloading direct job whose checkpoint sidecar and
+    /// partial file really exist in `dir`, the way a live desktop
+    /// download leaves them. Returns the store, its jobs.json path,
+    /// and the job's target.
+    fn seed_live_direct_job(dir: &Path, id: &str) -> (JobStore, PathBuf, PathBuf) {
+        let (mut store, path) = store_in(dir);
+        let target = dir.join("archive.zip");
+        let meta = serde_json::json!({
+            "url": "https://example.com/archive.zip",
+            "etag": null,
+            "last_modified": null,
+            "total": 10_000,
+        });
+        fs::write(
+            partial_download_metadata_path(&target),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(partial_download_path(&target), vec![0u8; 1234]).unwrap();
+        let mut record = sample_record(id);
+        record.target_path = Some(target.to_string_lossy().to_string());
+        record.checkpoint_path = Some(
+            partial_download_metadata_path(&target)
+                .to_string_lossy()
+                .to_string(),
+        );
+        store.upsert(record).unwrap();
+        (store, path, target)
+    }
+
+    /// What the fixed desktop cancel/remove paths delete for a direct
+    /// job's stored target: the partial file and its checkpoint
+    /// sidecar. (The target itself never exists yet for an unfinished
+    /// job, and a direct job has no HLS/DASH work dirs or yt-dlp
+    /// fragments — the desktop deleter covers those too.)
+    fn delete_direct_resume_files(target: &Path) {
+        let _ = fs::remove_file(partial_download_path(target));
+        let _ = fs::remove_file(partial_download_metadata_path(target));
+    }
+
+    #[test]
+    fn cancelled_job_with_files_left_behind_is_resurrected_as_new_interrupted_job() {
+        // M-20 mechanism, pinned: a Cancelled row no longer points at
+        // its target (update_state clears it), so has_target cannot
+        // see the leftover checkpoint — import_orphans re-imports it
+        // as a brand-new Interrupted row with a fresh id. This is the
+        // hole the desktop cancel must close by deleting the resume
+        // files; if this test ever stops resurrecting, the delete is
+        // no longer load-bearing.
+        let dir = test_dir("cancel-resurrect");
+        let (mut store, path, _target) = seed_live_direct_job(&dir, "job-cancel");
+        assert!(store
+            .update_state("job-cancel", JobState::Cancelled, Some("Cancelled"), None)
+            .unwrap());
+        let row = store.get("job-cancel").unwrap();
+        assert_eq!(row.state, JobState::Cancelled);
+        assert!(
+            row.target_path.is_none(),
+            "a cancelled row clears its target"
+        );
+        // Simulate a restart: reload the store, then run the orphan import.
+        let (mut reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        let imported = reloaded.import_orphans(&dir).unwrap();
+        assert_eq!(imported.len(), 1, "the leftover checkpoint is re-imported");
+        assert_eq!(imported[0].state, JobState::Interrupted);
+        assert_ne!(
+            imported[0].id, "job-cancel",
+            "resurrection mints a fresh id"
+        );
+        assert_eq!(imported[0].url, "https://example.com/archive.zip");
+        assert_eq!(reloaded.all().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_job_whose_resume_files_were_deleted_is_not_resurrected() {
+        // M-20 regression: the fixed cancel deletes the stored
+        // target's resume files, so the next startup's orphan import
+        // finds nothing to resurrect and the cancelled job stays gone.
+        let dir = test_dir("cancel-no-resurrect");
+        let (mut store, path, target) = seed_live_direct_job(&dir, "job-cancel");
+        assert!(store
+            .update_state("job-cancel", JobState::Cancelled, Some("Cancelled"), None)
+            .unwrap());
+        delete_direct_resume_files(&target);
+        let (mut reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        let imported = reloaded.import_orphans(&dir).unwrap();
+        assert!(
+            imported.is_empty(),
+            "no checkpoint left, nothing to resurrect: {imported:?}"
+        );
+        assert_eq!(reloaded.all().len(), 1);
+        assert_eq!(
+            reloaded.get("job-cancel").unwrap().state,
+            JobState::Cancelled
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_job_with_files_left_behind_is_resurrected_as_new_interrupted_job() {
+        // M-20 mechanism, remove_job half: dropping the row alone
+        // leaves the checkpoint behind, and the next startup's orphan
+        // import resurrects it as a brand-new Interrupted job — the
+        // same hole as the cancel path, which is why remove_job must
+        // delete the stored target's resume files too.
+        let dir = test_dir("remove-resurrect");
+        let (mut store, path, _target) = seed_live_direct_job(&dir, "job-remove");
+        assert!(store.remove("job-remove").unwrap());
+        assert!(store.get("job-remove").is_none());
+        let (mut reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        let imported = reloaded.import_orphans(&dir).unwrap();
+        assert_eq!(imported.len(), 1, "the leftover checkpoint is re-imported");
+        assert_eq!(imported[0].state, JobState::Interrupted);
+        assert_ne!(
+            imported[0].id, "job-remove",
+            "resurrection mints a fresh id"
+        );
+        assert_eq!(reloaded.all().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_job_whose_resume_files_were_deleted_is_not_resurrected() {
+        // M-20 regression, remove_job half: the fixed remove deletes
+        // the stored target's resume files together with the row, so
+        // the next startup's orphan import finds nothing to resurrect.
+        let dir = test_dir("remove-no-resurrect");
+        let (mut store, path, target) = seed_live_direct_job(&dir, "job-remove");
+        assert!(store.remove("job-remove").unwrap());
+        delete_direct_resume_files(&target);
+        let (mut reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        let imported = reloaded.import_orphans(&dir).unwrap();
+        assert!(
+            imported.is_empty(),
+            "no checkpoint left, nothing to resurrect: {imported:?}"
+        );
         assert!(reloaded.all().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
