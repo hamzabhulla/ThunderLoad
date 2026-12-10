@@ -159,6 +159,59 @@ fn timestamp_ms() -> u64 {
         .unwrap_or_default().as_millis() as u64
 }
 
+/// M-33: the scheme gate every URL-taking action shares. This is the
+/// exact prefix check the five download actions already inline
+/// (`download.start`, `video.download`, `dash.download`,
+/// `hls.subtitles.download`, `ytdlp.download`); it is factored out
+/// here so the two inspect actions use the identical check and the
+/// predicate itself is unit-testable. The engine re-validates with
+/// the full SSRF validator downstream, so this gate only has to
+/// match the five: http(s) scheme, nothing else.
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// M-34: the format selector for `ytdlp.download`, built from the
+/// message's `formatSelector` or, for older callers, from the
+/// `representationId` / `audioRepresentationId` pair. An empty id
+/// means "no such part", not a part literally named "" — the same
+/// rule the DASH handler applies to an empty audio id. The old
+/// inline build did `format!("{representation}+{audio}")` whenever
+/// an audio id was present, so an empty representation with audio
+/// `140` produced `"+140"`: the emptiness check below it passed,
+/// the malformed selector was reserved a target path, registered
+/// as a job, and only yt-dlp failed it later. The empty-representation
+/// case now collapses to the bare audio id, which is a valid
+/// audio-only selector (`download_page` treats a bare `140` as
+/// audio-only and skips the merge step), and both-empty still yields
+/// "" so the handler's "No format was selected" rejection fires
+/// before any path reservation or job registration. A given
+/// `formatSelector` passes through untouched — the M-30 panel/popup
+/// fallback chain depends on it.
+fn ytdlp_format_selector(message: &Value) -> String {
+    match message.get("formatSelector").and_then(Value::as_str) {
+        Some(selector) if !selector.trim().is_empty() => selector.to_string(),
+        _ => {
+            let representation = message
+                .get("representationId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let audio = message
+                .get("audioRepresentationId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            match (representation.is_empty(), audio.is_empty()) {
+                (false, false) => format!("{representation}+{audio}"),
+                (false, true) => representation.to_string(),
+                (true, false) => audio.to_string(),
+                (true, true) => String::new(),
+            }
+        }
+    }
+}
+
 /// Builds the browser session for one native job from the message's
 /// `session` object plus the top-level `referer` field.
 ///
@@ -645,6 +698,13 @@ async fn main() -> Result<()> {
                 let referer = message.get("referer").and_then(Value::as_str).map(str::to_string);
                 // In-memory only: inspect never writes a state file.
                 let session = message_session(&message, &url, referer);
+                // M-33: same scheme gate as the five download actions —
+                // a non-http(s) URL is rejected here, before any inspect
+                // work is spawned, instead of reaching the engine.
+                if !is_http_url(&url) {
+                    let _ = outgoing_tx.send(json!({"id": id, "ok": false, "error": "Only HTTP and HTTPS video URLs are supported"}));
+                    continue;
+                }
                 let tx = outgoing_tx.clone();
                 tokio::spawn(async move {
                     match inspect_video(&url, session.as_ref()).await {
@@ -1351,6 +1411,13 @@ async fn main() -> Result<()> {
                 // overwrite a real inspect.
                 let generic = message.get("generic").and_then(Value::as_bool).unwrap_or(false);
                 let session = message_session(&message, &url, referer);
+                // M-33: same scheme gate as the five download actions —
+                // a non-http(s) URL is rejected here, before yt-dlp is
+                // ever invoked, instead of reaching the engine.
+                if !is_http_url(&url) {
+                    let _ = outgoing_tx.send(json!({"id": id, "ok": false, "error": "Only HTTP and HTTPS page URLs are supported"}));
+                    continue;
+                }
                 let tx = outgoing_tx.clone();
                 tokio::spawn(async move {
                     match inspect_page_with(&url, session.as_ref(), generic).await {
@@ -1437,15 +1504,8 @@ async fn main() -> Result<()> {
                 let session = message_session(&message, &url, referer);
                 let filename = output_name(message.get("filename"), "video.mp4");
                 // The panel sends the format selector directly; older
-                // callers send representation ids instead.
-                let format_selector = match message.get("formatSelector").and_then(Value::as_str) {
-                    Some(selector) if !selector.trim().is_empty() => selector.to_string(),
-                    _ => {
-                        let representation = message.get("representationId").and_then(Value::as_str).unwrap_or("");
-                        let audio = message.get("audioRepresentationId").and_then(Value::as_str).unwrap_or("");
-                        if audio.is_empty() { representation.to_string() } else { format!("{representation}+{audio}") }
-                    }
-                };
+                // callers send representation ids instead (M-34).
+                let format_selector = ytdlp_format_selector(&message);
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     let _ = outgoing_tx.send(json!({"id": id, "ok": false, "error": "Only HTTP and HTTPS page URLs are supported"}));
                     continue;
@@ -1963,5 +2023,147 @@ mod reply_failure_tests {
         .await;
         assert!(result.is_ok(), "next_incoming_message did not wake on writer failure signal");
         assert!(result.unwrap().is_none(), "expected None on writer failure");
+    }
+}
+
+#[cfg(test)]
+mod scheme_gate_tests {
+    use super::is_http_url;
+
+    /// M-33: the scheme gate `video.inspect` and `ytdlp.inspect`
+    /// share with the five download actions must reject exactly the
+    /// URLs the audit names — file, ftp, and empty — for both
+    /// actions, since both handlers call this one predicate.
+    #[test]
+    fn inspect_scheme_gate_rejects_file_ftp_and_empty() {
+        for url in ["file:///etc/passwd", "ftp://example.com/video.mp4", ""] {
+            assert!(
+                !is_http_url(url),
+                "{url:?} must be rejected by the inspect scheme gate"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_scheme_gate_accepts_http_and_https() {
+        for url in [
+            "http://example.com/video.mp4",
+            "https://example.com/page",
+            "https://example.com/master.m3u8?token=abc",
+        ] {
+            assert!(
+                is_http_url(url),
+                "{url:?} must pass the inspect scheme gate"
+            );
+        }
+    }
+
+    /// The gate is the five actions' prefix check verbatim, so it
+    /// rejects the same edge cases they do — an uppercase scheme and
+    /// a blob:/data: URL are not http(s) here, and the extension
+    /// never classifies blob:/data: links as inspectable sources
+    /// (content.js: "data:/blob: links never classify"), so nothing
+    /// legitimate is lost.
+    #[test]
+    fn inspect_scheme_gate_matches_the_five_actions_on_edges() {
+        for url in [
+            "HTTP://example.com/video.mp4",
+            "http:/example.com/video.mp4",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            "data:text/html,hello",
+            "/relative/path.m3u8",
+            "example.com/video.mp4",
+        ] {
+            assert!(
+                !is_http_url(url),
+                "{url:?} must be rejected, matching the five download actions"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ytdlp_selector_tests {
+    use super::ytdlp_format_selector;
+    use serde_json::json;
+
+    /// M-34: the reported case — an empty representation with audio
+    /// `140` must become the bare audio id, never `"+140"`. A bare
+    /// `140` is a valid audio-only selector (the engine's
+    /// `is_audio_only_selector` accepts it and skips the merge
+    /// step), so the download proceeds as audio-only instead of
+    /// failing inside yt-dlp after a path and a job were reserved.
+    #[test]
+    fn empty_representation_with_audio_is_bare_audio_id() {
+        let message = json!({"representationId": "", "audioRepresentationId": "140"});
+        assert_eq!(ytdlp_format_selector(&message), "140");
+        assert!(
+            !ytdlp_format_selector(&message).starts_with('+'),
+            "selector must never start with '+'"
+        );
+    }
+
+    /// The symmetric shape: a representation with no audio stays the
+    /// bare representation, as before.
+    #[test]
+    fn representation_without_audio_is_bare_representation() {
+        let message = json!({"representationId": "137", "audioRepresentationId": ""});
+        assert_eq!(ytdlp_format_selector(&message), "137");
+    }
+
+    /// Both empty still yields "", so the handler's "No format was
+    /// selected" rejection fires before any path reservation or job
+    /// registration.
+    #[test]
+    fn both_empty_yields_empty_selector() {
+        let message = json!({"representationId": "", "audioRepresentationId": ""});
+        assert_eq!(ytdlp_format_selector(&message), "");
+        let missing = json!({});
+        assert_eq!(ytdlp_format_selector(&missing), "");
+    }
+
+    /// A given `formatSelector` passes through untouched — the M-30
+    /// panel/popup fallback chain depends on it — even when the
+    /// representation ids would build something different.
+    #[test]
+    fn format_selector_given_passes_through_untouched() {
+        let message = json!({
+            "formatSelector": "137+140/bestvideo+bestaudio/best",
+            "representationId": "137",
+            "audioRepresentationId": "140",
+        });
+        assert_eq!(
+            ytdlp_format_selector(&message),
+            "137+140/bestvideo+bestaudio/best"
+        );
+    }
+
+    /// A whitespace-only `formatSelector` is not a selector: the
+    /// handler falls back to the representation ids, as before.
+    #[test]
+    fn whitespace_format_selector_falls_back_to_ids() {
+        let message = json!({
+            "formatSelector": "   ",
+            "representationId": "137",
+            "audioRepresentationId": "140",
+        });
+        assert_eq!(ytdlp_format_selector(&message), "137+140");
+    }
+
+    /// The normal shape is unchanged.
+    #[test]
+    fn representation_and_audio_combine() {
+        let message = json!({"representationId": "137", "audioRepresentationId": "140"});
+        assert_eq!(ytdlp_format_selector(&message), "137+140");
+    }
+
+    /// Whitespace-only ids count as empty, so they cannot smuggle
+    /// the malformed shape back in as `" +140"`.
+    #[test]
+    fn whitespace_ids_count_as_empty() {
+        let message = json!({"representationId": " ", "audioRepresentationId": "140"});
+        assert_eq!(ytdlp_format_selector(&message), "140");
+        let message = json!({"representationId": "137", "audioRepresentationId": " "});
+        assert_eq!(ytdlp_format_selector(&message), "137");
     }
 }

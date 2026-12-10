@@ -538,13 +538,25 @@ function render() {
   appendHostPermissionNote();
   appendDownloadErrorNote();
   appendFallbackNote();
-  primarySource = null;
-  primaryVariants = null;
+  // M-31: the inspected quality list belongs to the primary source
+  // it was inspected from. A re-render must not wipe it: a download
+  // completing or erroring, a late ping success, or a host-permission
+  // re-check re-renders with the same source objects, so the list
+  // stays. Only a different primary source drops it — a new tab/URL
+  // or a Rescan hands render fresh source objects — and
+  // scanActiveTab re-inspects right after that render, so the card
+  // never keeps a stale list from a different video.
+  const isYtDlpCard = ytdlpInspecting || ytdlpVariants !== null || ytdlpToolsMissing || ytdlpInspectError;
+  const nextPrimary = !isYtDlpCard && sources.length
+    ? (sources.find((source) => source.kind === "DASH manifest" || source.kind === "HLS playlist") || sources[0])
+    : null;
+  if (nextPrimary !== primarySource) primaryVariants = null;
+  primarySource = nextPrimary;
   // Slice 3: a yt-dlp page gets the yt-dlp card as its primary —
   // loading, consent, or formats — with the sniffed sources below
   // it (already suppressed by the background when formats exist;
   // the sniffed manifest stays as the fallback when they do not).
-  if (ytdlpInspecting || ytdlpVariants !== null || ytdlpToolsMissing || ytdlpInspectError) {
+  if (isYtDlpCard) {
     renderYtDlpCard();
     const others = sources.filter((source) => source !== primarySource);
     const otherSection = renderOtherMedia(others);
@@ -558,7 +570,6 @@ function render() {
     appendInterceptNote();
     return;
   }
-  primarySource = sources.find((source) => source.kind === "DASH manifest" || source.kind === "HLS playlist") || sources[0];
   const others = sources.filter((source) => source !== primarySource);
   const card = el("section", "primary-card");
   const primaryBtn = el("button", "primary primary-btn", "Download this video");
@@ -570,6 +581,12 @@ function render() {
     card.append(list);
   }
   sourceList.append(card);
+  // M-31: the card above is rebuilt from scratch on every render,
+  // so a preserved list must be painted back into it — otherwise
+  // the rebuild shows "Checking qualities…" forever. null still
+  // means no inspect has returned yet, so the placeholder stays
+  // until autoInspectPrimary fills it in.
+  if (primaryVariants) updatePrimaryCard();
   const otherSection = renderOtherMedia(others);
   if (otherSection) sourceList.append(otherSection);
   appendInterceptNote();
