@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool};
+use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool};
 use tokio::{process::Command as TokioCommand, sync::{mpsc, watch}};
 use uuid::Uuid;
 
@@ -57,6 +57,20 @@ async fn grab_page_media(page_url: String) -> Result<PageMediaList, String> {
         return Err("Only HTTP and HTTPS page URLs are supported".into());
     }
     engine_grab_page_media(&page_url).await.map_err(|error| error_text(&error))
+}
+
+/// Site crawl (B-4): follow same-origin links from the start page and
+/// collect media from every page visited, up to the limits in `options`
+/// (defaults: 20 pages, depth 2, 100 items, same origin only). The
+/// single-page `grab_page_media` command above is untouched — the
+/// dialog calls this one only when the user turns crawling on.
+#[tauri::command]
+async fn crawl_site_media(page_url: String, options: Option<CrawlOptions>) -> Result<PageMediaList, String> {
+    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return Err("Only HTTP and HTTPS page URLs are supported".into());
+    }
+    let options = options.unwrap_or_default();
+    engine_crawl_site_media(&page_url, options).await.map_err(|error| error_text(&error))
 }
 
 
@@ -3021,23 +3035,7 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
         .iter()
         .filter_map(|job| job.get("id").and_then(Value::as_str).map(str::to_string))
         .collect();
-    with_job_store(|store| {
-        for job in &jobs {
-            if let Some(mut record) = native_value_to_record(job) {
-                if let Some(existing) = store.get(&record.id) {
-                    if existing.origin == JobOrigin::Desktop {
-                        continue;
-                    }
-                    if record.session.is_none() && existing.session.is_some()
-                        && !matches!(record.state, JobState::Completed | JobState::Cancelled)
-                    {
-                        record.session = existing.session.clone();
-                    }
-                }
-                let _ = store.upsert(record);
-            }
-        }
-    });
+    with_job_store(|store| mirror_native_records(store, &jobs));
     let mut stale: Vec<String> = Vec::new();
     if let Some(store) = JOB_STORE.get() {
         if let Ok(store) = store.lock() {
@@ -3065,6 +3063,38 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
         }
     }
     Ok(jobs)
+}
+
+/// Mirrors browser-started jobs from parsed native state files into the
+/// durable store. Split out of `get_native_downloads` so the mirror pass
+/// itself is unit-testable: the Tauri command owns the filesystem reads,
+/// this owns the store writes.
+fn mirror_native_records(store: &mut JobStore, jobs: &[Value]) {
+    for job in jobs {
+        if let Some(mut record) = native_value_to_record(job) {
+            if let Some(existing) = store.get(&record.id) {
+                if existing.origin == JobOrigin::Desktop {
+                    continue;
+                }
+                // A live row's session carries over when the state file
+                // has none (the host strips it from stale files) — but
+                // never into a terminal row. A Failed job is terminal
+                // too: its row must not re-inherit the session from its
+                // live phase, or the bearer session sits in the store
+                // past the job's lifetime. (`upsert` also strips it, so
+                // this guard is the mirror's own half of the rule.)
+                if record.session.is_none() && existing.session.is_some()
+                    && !matches!(
+                        record.state,
+                        JobState::Completed | JobState::Failed | JobState::Cancelled
+                    )
+                {
+                    record.session = existing.session.clone();
+                }
+            }
+            let _ = store.upsert(record);
+        }
+    }
 }
 
 /// Converts one native-host state file (a JSON `Value`) into a job-store
@@ -3596,7 +3626,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
         .run(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
 }
@@ -4714,7 +4744,10 @@ mod native_host_tests {
 /// on the dev VM).
 #[cfg(test)]
 mod live_job_tests {
-    use super::{cancel_may_delete_target, native_value_to_record, sync_job_to_record, SyncJob};
+    use super::{
+        cancel_may_delete_target, mirror_native_records, native_value_to_record,
+        sync_job_to_record, JobStore, SyncJob,
+    };
     use serde_json::json;
 
     #[test]
@@ -4789,6 +4822,94 @@ mod live_job_tests {
             !record.live,
             "a native row without live must not come back live"
         );
+    }
+
+    #[test]
+    fn mirror_pass_drops_session_for_terminal_jobs_but_keeps_it_live() {
+        // A mirror pass over parsed state files: terminal rows must not
+        // land a session in the store, live rows must keep theirs.
+        let dir = std::env::temp_dir().join(format!(
+            "thunderload-mirror-test-{}-b02",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jobs.json");
+        let (mut store, note) = JobStore::load(&path, std::time::Duration::from_secs(0));
+        assert!(note.is_none(), "fresh load must not report corruption: {note:?}");
+        let session = json!({
+            "cookies": "session=abc; theme=dark",
+            "referer": "https://example.com/page",
+            "userAgent": "Mozilla/5.0 (test)",
+            "origin": "https://example.com",
+        });
+        let state_file = |id: &str, status: &str, with_session: bool| {
+            let mut job = json!({
+                "id": id,
+                "kind": "direct",
+                "status": status,
+                "url": "https://example.com/file.zip",
+                "targetPath": "/tmp/file.zip",
+            });
+            if with_session {
+                job["session"] = session.clone();
+            }
+            job
+        };
+        // The host scrubs Completed/Cancelled but not Failed: a Failed
+        // state file still carrying its session is the live hole.
+        mirror_native_records(
+            &mut store,
+            &[
+                state_file("failed-1", "Failed", true),
+                state_file("completed-1", "Completed", true),
+                state_file("cancelled-1", "Cancelled", true),
+                state_file("live-1", "Downloading", true),
+                state_file("live-2", "Downloading", true),
+            ],
+        );
+        for id in ["failed-1", "completed-1", "cancelled-1"] {
+            assert_eq!(
+                store.get(id).unwrap().session,
+                None,
+                "a {id} mirror row must not keep its bearer session"
+            );
+        }
+        assert!(
+            store.get("live-1").unwrap().session.is_some(),
+            "a live Downloading row must keep its session for authenticated resume"
+        );
+        // A live row whose state file loses its session keeps it via the
+        // carry-over — but only while live. The same row going Failed
+        // must not re-inherit the session from its live phase, and a
+        // session an older build already persisted is purged by the pass.
+        mirror_native_records(
+            &mut store,
+            &[
+                state_file("live-2", "Paused", false),
+                state_file("live-1", "Failed", false),
+            ],
+        );
+        assert!(
+            store.get("live-2").unwrap().session.is_some(),
+            "a Paused row must keep its carried-over session"
+        );
+        assert_eq!(
+            store.get("live-1").unwrap().session,
+            None,
+            "a Failed row must not re-inherit its live-phase session"
+        );
+        let (reloaded, _) = JobStore::load(&path, std::time::Duration::from_secs(0));
+        assert_eq!(
+            reloaded.get("live-1").unwrap().session,
+            None,
+            "the purged session must stay gone on disk"
+        );
+        assert!(
+            reloaded.get("live-2").unwrap().session.is_some(),
+            "the live session must survive save/load"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

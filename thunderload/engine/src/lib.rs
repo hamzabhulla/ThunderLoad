@@ -12,8 +12,10 @@ pub use download::{
     DownloadProgress, GlobalRateLimiter, DEFAULT_RESUMABLE_CONNECTIONS,
 };
 pub use grabber::{
-    extract_page_media, grab_page_media, grab_page_media_with_session, GrabKind, PageMedia,
-    PageMediaList, MAX_ITEMS as GRAB_MAX_ITEMS,
+    crawl_site_media, crawl_site_media_with_session, extract_page_links, extract_page_media,
+    grab_page_media, grab_page_media_with_session, CrawlOptions, GrabKind, PageMedia,
+    PageMediaList, DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_PAGES, MAX_CRAWL_DEPTH,
+    MAX_CRAWL_ITEMS, MAX_CRAWL_PAGES, MAX_ITEMS as GRAB_MAX_ITEMS,
 };
 pub use jobstore::{native_handover_decision, now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore};
 pub use session::{

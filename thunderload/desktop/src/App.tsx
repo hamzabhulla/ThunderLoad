@@ -11,7 +11,7 @@ type Status = "Queued" | "Downloading" | "Pausing" | "Paused" | "Cancelling" | "
 type SubtitleVariant = { language: string; name?: string; url: string; format: string };
 type Variant = { kind: string; quality: string; width?: number; height?: number; bandwidth?: number; url: string; downloadable: boolean; note?: string; representationId?: string; audioRepresentationId?: string; audioOnly?: boolean; isLive?: boolean; fps?: number; subtitles?: SubtitleVariant[]; formatSelector?: string; sizeBytes?: number; sizeEstimated?: boolean };
 type GrabItem = { url: string; kind: string; name: string };
-type GrabResult = { items: GrabItem[]; truncated: boolean };
+type GrabResult = { items: GrabItem[]; truncated: boolean; pagesVisited?: number };
 // P1-10: no `phase` field — the backend emits one, but it only
 // duplicates the row status and the download-complete /
 // download-paused events this handler already uses, so nothing
@@ -387,6 +387,13 @@ export default function App() {
   const [grabberVariantBusy, setGrabberVariantBusy] = useState<string | null>(null);
   const [grabNotice, setGrabNotice] = useState("");
   const [grabScheduleAt, setGrabScheduleAt] = useState("");
+  // Site crawl: off by default, so the grab behaves exactly as before
+  // until the user turns it on. Depth 2 and 20 pages match the engine
+  // defaults; the crawl stays on the start page's site.
+  const [grabCrawl, setGrabCrawl] = useState(false);
+  const [grabCrawlDepth, setGrabCrawlDepth] = useState(2);
+  const [grabCrawlPages, setGrabCrawlPages] = useState(20);
+  const [grabPagesVisited, setGrabPagesVisited] = useState(0);
   const [connections, setConnections] = useState(() => readSetting(CONNECTIONS_KEY, 8, [1, 2, 4, 8, 16]));
   const [parallel, setParallel] = useState(() => readSetting(PARALLEL_KEY, 2, [1, 2, 3, 4]));
   const [speedLimit, setSpeedLimit] = useState(() => readSetting(SPEED_LIMIT_KEY, 0, [0, 262144, 524288, 1048576, 2097152, 5242880, 10485760]));
@@ -1755,9 +1762,15 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     setGrabbing(true);
     setGrabNotice("");
     try {
-      const result = await invoke<GrabResult>("grab_page_media", { pageUrl: clean });
+      // Crawl off: the original single-page grab, unchanged. Crawl on:
+      // the same start page, then same-site links up to the chosen
+      // depth and page count, at most 100 items overall.
+      const result = grabCrawl
+        ? await invoke<GrabResult>("crawl_site_media", { pageUrl: clean, options: { maxDepth: grabCrawlDepth, maxPages: grabCrawlPages, maxItems: 100, sameOrigin: true, excludePatterns: [], extensions: null } })
+        : await invoke<GrabResult>("grab_page_media", { pageUrl: clean });
       setGrabbed(result.items);
       setGrabTruncated(result.truncated);
+      setGrabPagesVisited(result.pagesVisited ?? 1);
       setGrabChecked(Object.fromEntries(result.items.map((item) => [item.url, true])));
       setGrabNotice(result.items.length
         ? ""
@@ -1765,6 +1778,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     } catch (error) {
       setGrabbed([]);
       setGrabTruncated(false);
+      setGrabPagesVisited(0);
       setGrabChecked({});
       setGrabNotice(String(error));
     } finally {
@@ -2279,23 +2293,26 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             </div>}
           </div>}
           <div className="rule" />
-          <div className="variants-heading"><h3>Grab a page</h3><span>SAME-PAGE ONLY · MAX 100</span></div>
-          <p className="footnote">Collect every media file linked from one page — video, audio, playlists, documents and archives. This reads the page's static HTML only, so pages that need a login or load media with JavaScript may show nothing; the browser extension scans the live page instead.</p>
+          <div className="variants-heading"><h3>Grab a page</h3><span>{grabCrawl ? "CRAWL · SAME SITE · MAX 100 ITEMS" : "SAME-PAGE ONLY · MAX 100"}</span></div>
+          <p className="footnote">Collect every media file linked from one page — video, audio, playlists, documents and archives. Turn on crawling to follow links on the same site and collect media from those pages too, up to the depth and page limits below. This reads each page's static HTML only, so pages that need a login or load media with JavaScript may show nothing; the browser extension scans the live page instead.</p>
           <form onSubmit={(event) => { event.preventDefault(); void grabPage(); }}>
             <label htmlFor="grab-url">Page URL</label>
             <input id="grab-url" className="field" value={grabUrl} onChange={(event) => setGrabUrl(event.target.value)} placeholder="https://example.com/gallery" />
-            <div className="video-submit"><button className="primary-button" type="submit" disabled={grabbing}>{grabbing ? "Grabbing…" : "Grab page"}</button></div>
+            <label className="grab-item"><input type="checkbox" checked={grabCrawl} onChange={(event) => setGrabCrawl(event.target.checked)} /><span><strong>Follow links on this site</strong><small>Same site only · pages fetched one at a time</small></span></label>
+            {grabCrawl && <><div className="schedule-row"><label htmlFor="grab-crawl-depth">Crawl depth</label><select id="grab-crawl-depth" className="field" value={grabCrawlDepth} onChange={(event) => setGrabCrawlDepth(Number(event.target.value))}><option value={1}>1 — pages linked from here</option><option value={2}>2 — plus pages linked from those</option><option value={3}>3 — one level further</option></select></div>
+            <div className="schedule-row"><label htmlFor="grab-crawl-pages">Max pages</label><input id="grab-crawl-pages" type="number" className="field" min={1} max={100} value={grabCrawlPages} onChange={(event) => setGrabCrawlPages(Math.max(1, Math.min(100, Number(event.target.value) || 1)))} /></div></>}
+            <div className="video-submit"><button className="primary-button" type="submit" disabled={grabbing}>{grabbing ? "Grabbing…" : grabCrawl ? "Crawl site" : "Grab page"}</button></div>
           </form>
           {grabNotice && <div className="notice">{grabNotice}</div>}
           {grabbed.length > 0 && <div className="variants">
-            <div className="variants-heading"><h3>Found on this page</h3><span>{grabbed.length} ITEMS</span></div>
+            <div className="variants-heading"><h3>{grabPagesVisited > 1 ? "Found across " + grabPagesVisited + " pages" : "Found on this page"}</h3><span>{grabbed.length} ITEMS</span></div>
             <div className="grab-actions">
               <button className="quiet-button" onClick={() => setGrabChecked(Object.fromEntries(grabbed.map((item) => [item.url, true])))}>Select all</button>
               <button className="quiet-button" onClick={() => setGrabChecked({})}>Select none</button>
               <button className="primary-button" onClick={() => void downloadGrabbed()} disabled={downloadingGrabbed || !grabbed.some((item) => grabChecked[item.url])}>{downloadingGrabbed ? "Queueing…" : "Download selected (" + grabbed.filter((item) => grabChecked[item.url]).length + ")"}</button>
             </div>
             <div className="schedule-row"><label htmlFor="grab-schedule-at">Start later <small>OPTIONAL</small></label><input id="grab-schedule-at" type="datetime-local" className="field schedule-field" min={scheduleMin} value={grabScheduleAt} onChange={(event) => setGrabScheduleAt(event.target.value)} /></div>
-            {grabTruncated && <div className="notice">Showing the first 100 items — download in batches, or narrow the page.</div>}
+            {grabTruncated && <div className="notice">{grabCrawl ? "Showing the first 100 items — the crawl stopped at its page, depth or item limit. Raise the limits above, or narrow the site." : "Showing the first 100 items — download in batches, or narrow the page."}</div>}
             {grabbed.map((item) => <div className="variant" key={item.url}>
               <label className="grab-item"><input type="checkbox" checked={!!grabChecked[item.url]} onChange={(event) => setGrabChecked((current) => ({ ...current, [item.url]: event.target.checked }))} /><span><strong>{item.name}</strong><small>{item.kind.toUpperCase()} · {hostOf(item.url)}</small></span></label>
             </div>)}
