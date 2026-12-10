@@ -432,6 +432,22 @@ impl JobStore {
     /// upsert would rewrite the file. Returns true when a row was
     /// inserted or changed.
     pub fn upsert(&mut self, mut record: JobRecord) -> io::Result<bool> {
+        // A terminal job must not keep its bearer session in the store.
+        // `update_state` clears it on the transition; a direct upsert
+        // must not put it back. The native mirror upserts straight from
+        // the state files, so without this every poll re-persisted the
+        // cookies of every terminal browser job into jobs.json until the
+        // user dismissed it. Stripping here also purges a session an
+        // older build already persisted: the stripped row differs from
+        // the stored one, so the save rewrites it without the session.
+        // Live rows are untouched: Downloading/Paused/Queued/Interrupted
+        // jobs keep their session, including authenticated resume.
+        if matches!(
+            record.state,
+            JobState::Completed | JobState::Failed | JobState::Cancelled
+        ) {
+            record.session = None;
+        }
         if let Some(index) = self.jobs.iter().position(|job| job.id == record.id) {
             record.created_at_ms = self.jobs[index].created_at_ms;
             record.updated_at_ms = self.jobs[index].updated_at_ms;
@@ -1269,6 +1285,79 @@ mod tests {
         assert!(!store.remove("u").unwrap());
         let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
         assert!(reloaded.all().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_never_stores_session_for_terminal_jobs() {
+        let dir = test_dir("upsert-terminal-session");
+        let (mut store, path) = store_in(&dir);
+        // A terminal record upserted with a session — exactly what the
+        // native mirror used to do on every poll — must not land the
+        // session in the store, for any terminal state.
+        for (id, state) in [
+            ("t-completed", JobState::Completed),
+            ("t-failed", JobState::Failed),
+            ("t-cancelled", JobState::Cancelled),
+        ] {
+            let mut record = sample_record(id);
+            record.state = state;
+            record.session = Some(sample_session());
+            store.upsert(record).unwrap();
+            assert_eq!(
+                store.get(id).unwrap().session,
+                None,
+                "a {state:?} row must not keep its bearer session"
+            );
+        }
+        // Nothing was persisted either: the file must not contain the
+        // cookie value anywhere.
+        assert!(
+            !fs::read_to_string(&path).unwrap().contains("sessionid=abc123"),
+            "jobs.json must not hold a terminal job's cookies"
+        );
+        // Live rows are untouched: Downloading, Paused, Queued and
+        // Interrupted all keep their session, including on reload.
+        for (id, state) in [
+            ("l-downloading", JobState::Downloading),
+            ("l-paused", JobState::Paused),
+            ("l-queued", JobState::Queued),
+            ("l-interrupted", JobState::Interrupted),
+        ] {
+            let mut record = sample_record(id);
+            record.state = state;
+            record.session = Some(sample_session());
+            store.upsert(record).unwrap();
+            assert!(
+                store.get(id).unwrap().session.is_some(),
+                "a {state:?} row must keep its session"
+            );
+        }
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(
+            reloaded.get("l-downloading").unwrap().session.is_some(),
+            "a live session must survive save/load"
+        );
+        // Purge: a live row with a session, then a Failed mirror upsert
+        // — with the session (host did not scrub it) or without (host
+        // did) — drops the session an older build already persisted.
+        let mut failed = sample_record("l-downloading");
+        failed.state = JobState::Failed;
+        failed.session = Some(sample_session());
+        store.upsert(failed).unwrap();
+        assert_eq!(store.get("l-downloading").unwrap().session, None);
+        let mut live = sample_record("l-paused");
+        live.state = JobState::Downloading;
+        live.session = Some(sample_session());
+        store.upsert(live).unwrap();
+        let mut failed_nosession = sample_record("l-paused");
+        failed_nosession.state = JobState::Failed;
+        failed_nosession.session = None;
+        store.upsert(failed_nosession).unwrap();
+        assert_eq!(store.get("l-paused").unwrap().session, None);
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert_eq!(reloaded.get("l-downloading").unwrap().session, None);
+        assert_eq!(reloaded.get("l-paused").unwrap().session, None);
         let _ = fs::remove_dir_all(&dir);
     }
 

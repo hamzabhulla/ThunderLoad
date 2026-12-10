@@ -1,5 +1,6 @@
-//! Site grabber (Slice 7): collect every downloadable media URL from one
-//! page.
+//! Site grabber (Slice 7, crawl added for the IDM #13 blocker): collect
+//! downloadable media URLs from one page, or crawl a whole site starting
+//! from that page.
 //!
 //! Two entry points share one classifier so the desktop and the extension
 //! agree on what counts as media:
@@ -12,14 +13,28 @@
 //!   rules over the live DOM (`<video>`/`<audio>` sources, `<a href>`
 //!   links, resource timings) and reports into the popup.
 //!
+//! The crawl (`crawl_site_media`) follows same-origin links from the
+//! start page, breadth-first, and collects media from every page it
+//! visits. It is deliberately narrower than a full site spider: no
+//! templates, no saved projects, no scheduled or synchronised runs.
+//!
 //! Limits, kept honest on purpose:
-//! - Same page only — no crawling to other pages.
-//! - At most 100 items per page (`MAX_ITEMS`); `truncated` says when the
-//!   page held more. `data:`/`blob:`/`javascript:` URLs are skipped — the
-//!   engine cannot fetch them — as are non-HTTP(S) URLs and URLs whose
-//!   path has no recognizable media extension. A page that hides its
-//!   streams behind MSE/blob URLs therefore shows nothing downloadable,
-//!   rather than a broken entry.
+//! - Single page by default: `grab_page_media` fetches one page only,
+//!   at most 100 items (`MAX_ITEMS`); `truncated` says when the page
+//!   held more.
+//! - A crawl stops at `CrawlOptions::max_pages` pages,
+//!   `CrawlOptions::max_depth` link hops from the start page, and
+//!   `CrawlOptions::max_items` media items overall, whichever comes
+//!   first. Pages already visited are never fetched twice, so a site
+//!   that links in circles still terminates. Off-origin links are never
+//!   followed unless `same_origin` is turned off. Pages are fetched one
+//!   at a time through the same client and timeouts as a single grab,
+//!   so a crawl does not hammer the host.
+//! - `data:`/`blob:`/`javascript:` URLs are skipped — the engine cannot
+//!   fetch them — as are non-HTTP(S) URLs and URLs whose path has no
+//!   recognizable media extension. A page that hides its streams behind
+//!   MSE/blob URLs therefore shows nothing downloadable, rather than a
+//!   broken entry.
 
 use anyhow::{anyhow, Context, Result};
 use crate::session::SessionHeaders;
@@ -31,6 +46,20 @@ use crate::download::{safe_filename, with_extension};
 /// Maximum media items reported for one page. The extension popup uses
 /// the same cap, so both surfaces agree.
 pub const MAX_ITEMS: usize = 100;
+
+/// Default crawl size: at most 20 pages per crawl. A small site fits;
+/// a large one stops instead of running away.
+pub const DEFAULT_CRAWL_MAX_PAGES: usize = 20;
+
+/// Default crawl depth: links 2 hops out from the start page. Depth 0
+/// is the start page only — exactly the single-page grab.
+pub const DEFAULT_CRAWL_MAX_DEPTH: usize = 2;
+
+/// Hard ceilings on a crawl, applied even when the caller asks for more,
+/// so no dialog value can turn a crawl into an unbounded fetch loop.
+pub const MAX_CRAWL_PAGES: usize = 100;
+pub const MAX_CRAWL_DEPTH: usize = 5;
+pub const MAX_CRAWL_ITEMS: usize = 1000;
 
 /// Largest page body the desktop grabber will read (R3). Real link
 /// pages are kilobytes; 8 MiB is far above any of them.
@@ -67,6 +96,97 @@ pub struct PageMediaList {
     pub items: Vec<PageMedia>,
     /// True when the page held more than `MAX_ITEMS` media URLs.
     pub truncated: bool,
+    /// Pages whose fetch succeeded: 1 for a single-page grab; for a
+    /// crawl, every page fetched, including one skipped after landing
+    /// off-site (its media is not harvested) and pages that held no
+    /// media. A page whose fetch failed is not counted. Defaults to 0
+    /// when reading a result written before this field existed.
+    #[serde(default)]
+    pub pages_visited: usize,
+}
+
+/// Options for a site crawl (`crawl_site_media`). Every field has a
+/// default, so a caller may send only the ones it wants to change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CrawlOptions {
+    /// Most pages to fetch, start page included.
+    pub max_pages: usize,
+    /// Most link hops out from the start page. 0 is the start page only.
+    pub max_depth: usize,
+    /// Most media items to report across the whole crawl.
+    pub max_items: usize,
+    /// When true (the default), only links on the start page's origin
+    /// are followed. Turning this off follows links anywhere — the
+    /// desktop leaves it on.
+    pub same_origin: bool,
+    /// Substring filters: a page link or media URL containing any of
+    /// these is skipped. Empty means no filtering.
+    pub exclude_patterns: Vec<String>,
+    /// Media extension allow-list, e.g. `["mp4", "mp3"]`. `None` (the
+    /// default) accepts every media extension the grabber recognizes.
+    /// Compared case-insensitively, without the leading dot.
+    pub extensions: Option<Vec<String>>,
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        CrawlOptions {
+            max_pages: DEFAULT_CRAWL_MAX_PAGES,
+            max_depth: DEFAULT_CRAWL_MAX_DEPTH,
+            max_items: MAX_ITEMS,
+            same_origin: true,
+            exclude_patterns: Vec::new(),
+            extensions: None,
+        }
+    }
+}
+
+impl CrawlOptions {
+    /// Clamp every limit into its honest range: a 0 page/item count
+    /// fetches nothing useful, and the hard ceilings keep any caller
+    /// from asking for an unbounded crawl.
+    fn normalized(&self) -> CrawlOptions {
+        CrawlOptions {
+            max_pages: self.max_pages.clamp(1, MAX_CRAWL_PAGES),
+            max_depth: self.max_depth.min(MAX_CRAWL_DEPTH),
+            max_items: self.max_items.clamp(1, MAX_CRAWL_ITEMS),
+            same_origin: self.same_origin,
+            exclude_patterns: self.exclude_patterns.clone(),
+            extensions: self.extensions.as_ref().map(|extensions| {
+                extensions
+                    .iter()
+                    .map(|extension| {
+                        extension
+                            .trim()
+                            .trim_start_matches('.')
+                            .to_ascii_lowercase()
+                    })
+                    .filter(|extension| !extension.is_empty())
+                    .collect()
+            }),
+        }
+    }
+
+    fn excluded(&self, url: &str) -> bool {
+        self.exclude_patterns
+            .iter()
+            .any(|pattern| !pattern.is_empty() && url.contains(pattern.as_str()))
+    }
+
+    fn extension_allowed(&self, path: &str) -> bool {
+        let Some(allowed) = &self.extensions else {
+            return true;
+        };
+        let lower = percent_decode(path).to_ascii_lowercase();
+        let Some(ext) = lower.rsplit('.').next() else {
+            return false;
+        };
+        if !lower.contains('.') || ext.contains('/') {
+            return false;
+        }
+        allowed.iter().any(|wanted| wanted == ext)
+    }
 }
 
 fn classify(path: &str) -> Option<GrabKind> {
@@ -248,12 +368,27 @@ fn blank_non_markup(lower: &str) -> String {
 /// match), and values are read quoted or unquoted. `src`/`href` text
 /// inside `<script>`, `<style>` and HTML comments is ignored.
 pub fn extract_page_media(html: &str, base_url: &str) -> PageMediaList {
+    extract_page_media_filtered(html, base_url, &CrawlOptions::default(), MAX_ITEMS)
+}
+
+/// The filtered form: a crawl passes its options so the extension
+/// allow-list and exclude patterns apply per page, with `cap` as that
+/// page's remaining share of the crawl-wide item budget. The public
+/// single-page path calls this with the defaults, so its behaviour is
+/// unchanged.
+fn extract_page_media_filtered(
+    html: &str,
+    base_url: &str,
+    options: &CrawlOptions,
+    cap: usize,
+) -> PageMediaList {
     let base = match Url::parse(base_url) {
         Ok(url) => url,
         Err(_) => {
             return PageMediaList {
                 items: Vec::new(),
                 truncated: false,
+                pages_visited: 0,
             };
         }
     };
@@ -316,10 +451,13 @@ pub fn extract_page_media(html: &str, base_url: &str) -> PageMediaList {
             continue;
         };
         let normalized = url.to_string();
+        if options.excluded(&normalized) || !options.extension_allowed(url.path()) {
+            continue;
+        }
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        if items.len() >= MAX_ITEMS {
+        if items.len() >= cap {
             truncated = true;
             break;
         }
@@ -330,7 +468,69 @@ pub fn extract_page_media(html: &str, base_url: &str) -> PageMediaList {
             name,
         });
     }
-    PageMediaList { items, truncated }
+    PageMediaList {
+        items,
+        truncated,
+        pages_visited: 0,
+    }
+}
+
+/// Collect the navigable links of a page: every `href` value that
+/// resolves to an HTTP(S) URL, in first-seen order, deduplicated, with
+/// the fragment stripped (two links to the same page with different
+/// anchors are one page to crawl). Media links are included here — the
+/// crawl, not this function, decides a media file is not a page to
+/// fetch. `src` values are not links, and values inside `<script>`,
+/// `<style>` and HTML comments are ignored, as in `extract_page_media`.
+pub fn extract_page_links(html: &str, base_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let lower = blank_non_markup(&html.to_ascii_lowercase());
+    let bytes = lower.as_bytes();
+    let mut links: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(at) = lower[pos..].find("href") else {
+            break;
+        };
+        let abs = pos + at;
+        let prev_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || bytes[abs - 1] == b'-');
+        let mut eq = abs + 4;
+        while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+            eq += 1;
+        }
+        let next_ok = eq < bytes.len() && bytes[eq] == b'=';
+        if !prev_ok || !next_ok {
+            pos = abs + 4;
+            continue;
+        }
+        let Some((raw, after)) = read_attr_value(html, eq + 1) else {
+            pos = abs + 4;
+            continue;
+        };
+        pos = after;
+        let value = decode_entities(raw.trim());
+        if value.is_empty() || is_skippable_scheme(&value) {
+            continue;
+        }
+        let Ok(mut url) = base.join(&value) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        url.set_fragment(None);
+        let normalized = url.to_string();
+        if seen.insert(normalized.clone()) {
+            links.push(normalized);
+        }
+    }
+    links
 }
 
 /// One client shared by every page fetch: a fresh `Client` per call
@@ -375,6 +575,19 @@ pub async fn grab_page_media_with_session(
     page_url: &str,
     session: Option<&SessionHeaders>,
 ) -> Result<PageMediaList> {
+    let (final_url, html) = fetch_page_html(page_url, session).await?;
+    let mut list = extract_page_media(&html, &final_url);
+    list.pages_visited = 1;
+    Ok(list)
+}
+
+/// Fetch one page and return its final URL (after redirects) and body.
+/// Shared by the single-page grab and the crawl, so both get the same
+/// client, timeouts, login label and 8 MiB body cap.
+async fn fetch_page_html(
+    page_url: &str,
+    session: Option<&SessionHeaders>,
+) -> Result<(String, String)> {
     crate::session::validate_public_http_url(page_url)?;
     let client = shared_client()?;
     let request = crate::session::apply_session(session, client.get(page_url), page_url);
@@ -404,7 +617,161 @@ pub async fn grab_page_media_with_session(
         }
     }
     let html = String::from_utf8_lossy(&body).into_owned();
-    Ok(extract_page_media(&html, &final_url))
+    Ok((final_url, html))
+}
+
+/// Crawl a site starting from `page_url`: follow links breadth-first
+/// from the start page and collect media from every page visited, up
+/// to the limits in `options` (defaults: 20 pages, depth 2, 100 items,
+/// same origin only). Pages are fetched one at a time through the
+/// shared client, so a crawl is no harder on the host than repeated
+/// single grabs.
+///
+/// A page that fails to fetch is skipped and the crawl continues with
+/// the rest — one dead link does not lose the site — except the start
+/// page, whose failure fails the whole crawl exactly like a failed
+/// single-page grab. `truncated` is set when a visited page held more
+/// media than the remaining item budget, or when the crawl stopped with
+/// a queued page still unvisited (a page or item cap was hit). A page
+/// whose fetch lands on another origin is skipped when `same_origin`
+/// is on: the redirect policy only revalidates each hop as public
+/// HTTP(S), so a same-origin link that redirects off-site is not
+/// harvested here.
+pub async fn crawl_site_media(page_url: &str, options: CrawlOptions) -> Result<PageMediaList> {
+    crawl_site_media_with_session(page_url, options, None).await
+}
+
+/// Same as `crawl_site_media`, with a browser session applied to every
+/// page fetch, so a login-walled site answers instead of 403ing.
+pub async fn crawl_site_media_with_session(
+    page_url: &str,
+    options: CrawlOptions,
+    session: Option<&SessionHeaders>,
+) -> Result<PageMediaList> {
+    let options = options.normalized();
+    let start = Url::parse(page_url).context("Could not parse the page URL")?;
+    let mut items: Vec<PageMedia> = Vec::new();
+    let mut seen_media: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queued: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut frontier: std::collections::VecDeque<(Url, usize)> = std::collections::VecDeque::new();
+    frontier.push_back((start.clone(), 0));
+    queued.insert(page_url_key(&start));
+    let mut truncated = false;
+    // Pages actually fetched. `visited` also holds pages whose fetch
+    // failed (the key is inserted before the fetch, so a dead page is
+    // never re-queued), so the count is tracked separately.
+    let mut pages_visited = 0;
+    while let Some((page_url, depth)) = frontier.pop_front() {
+        if visited.len() >= options.max_pages || items.len() >= options.max_items {
+            // The popped page was queued but never visited: a cap
+            // stopped the crawl with a known page still unvisited, so
+            // more media may exist on it.
+            truncated = true;
+            break;
+        }
+        let key = page_url_key(&page_url);
+        if !visited.insert(key) {
+            continue;
+        }
+        let is_start = visited.len() == 1;
+        let fetched = fetch_page_html(page_url.as_str(), session).await;
+        let (final_url, html) = match fetched {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if is_start {
+                    return Err(error);
+                }
+                continue;
+            }
+        };
+        pages_visited += 1;
+        // A same-origin link may redirect off-site, and the redirect
+        // policy only checks each hop is public HTTP(S) — never
+        // against the start origin. When same-origin is on, a page
+        // that landed elsewhere is not harvested: neither its media
+        // nor its links.
+        let landed_off_site = Url::parse(&final_url)
+            .map(|final_page| final_page.origin() != start.origin())
+            .unwrap_or(true);
+        if options.same_origin && landed_off_site {
+            continue;
+        }
+        let remaining = options.max_items - items.len();
+        let page = extract_page_media_filtered(&html, &final_url, &options, remaining);
+        truncated |= page.truncated;
+        for item in page.items {
+            if seen_media.insert(item.url.clone()) {
+                items.push(item);
+            }
+        }
+        if depth >= options.max_depth {
+            continue;
+        }
+        let links = extract_page_links(&html, &final_url);
+        if items.len() >= options.max_items {
+            // The item budget is spent, but this page links onward to a
+            // page we would have followed: more media may exist there.
+            let onward = links
+                .iter()
+                .filter_map(|link| Url::parse(link).ok())
+                .any(|link_url| {
+                    !(options.same_origin && link_url.origin() != start.origin())
+                        && !options.excluded(link_url.as_str())
+                        && classify(link_url.path()).is_none()
+                });
+            if onward {
+                truncated = true;
+            }
+            continue;
+        }
+        for link in links {
+            if visited.len() + frontier.len() >= options.max_pages {
+                // The page cap stopped us queueing links we know exist:
+                // more media may lie beyond them.
+                truncated = true;
+                break;
+            }
+            let Ok(link_url) = Url::parse(&link) else {
+                continue;
+            };
+            if options.same_origin && link_url.origin() != start.origin() {
+                continue;
+            }
+            if options.excluded(&link) {
+                continue;
+            }
+            // A link to a media file is already collected as an item;
+            // it is not a page to fetch.
+            if classify(link_url.path()).is_some() {
+                continue;
+            }
+            let link_key = page_url_key(&link_url);
+            if visited.contains(&link_key) || queued.contains(&link_key) {
+                continue;
+            }
+            queued.insert(link_key);
+            frontier.push_back((link_url, depth + 1));
+        }
+    }
+    // Stopped early with links still queued: a cap was hit, so more
+    // media may exist beyond what is reported.
+    if !frontier.is_empty() {
+        truncated = true;
+    }
+    Ok(PageMediaList {
+        items,
+        truncated,
+        pages_visited,
+    })
+}
+
+/// The visited-set key for a page URL: fragment stripped, so two links
+/// to the same page with different anchors count as one page.
+fn page_url_key(url: &Url) -> String {
+    let mut key = url.clone();
+    key.set_fragment(None);
+    key.to_string()
 }
 
 #[cfg(test)]
@@ -618,6 +985,417 @@ mod tests {
         );
         assert_eq!(list.items.len(), 1);
         assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    // --- Site crawl (B-4) -------------------------------------------------
+
+    /// Multi-page fixture server: serves `routes` (path -> body) on
+    /// loopback and logs every requested path, so a test can prove
+    /// which pages the crawl actually fetched. Shuts down on drop.
+    struct FixtureServer {
+        port: u16,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FixtureServer {
+        fn start(routes: std::collections::HashMap<String, String>) -> FixtureServer {
+            Self::start_with_redirects(routes, std::collections::HashMap::new())
+        }
+
+        /// As `start`, plus `redirects` (path -> target URL): a request
+        /// for a redirect path answers 302 to the target, so a test can
+        /// prove what a crawl does with a link that lands elsewhere.
+        fn start_with_redirects(
+            routes: std::collections::HashMap<String, String>,
+            redirects: std::collections::HashMap<String, String>,
+        ) -> FixtureServer {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            };
+            use std::thread;
+            use std::time::Duration;
+            let routes = Arc::new(routes);
+            let redirects = Arc::new(redirects);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let thread_routes = routes.clone();
+            let thread_redirects = redirects.clone();
+            let thread_requests = requests.clone();
+            let thread_shutdown = shutdown.clone();
+            let handle = thread::spawn(move || {
+                while !thread_shutdown.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => {
+                            let _ = connection.0.set_nonblocking(false);
+                            connection
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(3));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                request.extend_from_slice(&buffer[..count]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("/")
+                        .to_string();
+                    thread_requests.lock().unwrap().push(path.clone());
+                    if let Some(target) = thread_redirects.get(&path) {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        continue;
+                    }
+                    let (status, body) = match thread_routes.get(&path) {
+                        Some(body) => ("200 OK", body.clone()),
+                        None => ("404 Not Found", String::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            FixtureServer {
+                port,
+                requests,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn requested(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|requested| requested.as_str() == path)
+                .count()
+        }
+    }
+
+    impl Drop for FixtureServer {
+        fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn crawl_fixture_routes() -> std::collections::HashMap<String, String> {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            html(
+                r#"<a href="/p2.html">two</a><a href="/p2.html">two again</a><a href="/p2.html#frag">two anchor</a><video src="/a.mp4"></video>"#,
+            ),
+        );
+        routes.insert(
+            "/p2.html".to_string(),
+            html(
+                r#"<a href="/index.html">back</a><a href="/p3.html">three</a><audio src="/b.mp3"></audio>"#,
+            ),
+        );
+        routes.insert(
+            "/p3.html".to_string(),
+            html(r#"<video src="/c.mp4"></video>"#),
+        );
+        routes
+    }
+
+    fn crawl_options(max_pages: usize, max_depth: usize, max_items: usize) -> CrawlOptions {
+        CrawlOptions {
+            max_pages,
+            max_depth,
+            max_items,
+            same_origin: true,
+            exclude_patterns: Vec::new(),
+            extensions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn crawl_follows_links_across_pages_and_dedups_revisits() {
+        let server = FixtureServer::start(crawl_fixture_routes());
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 100))
+            .await
+            .expect("crawl must succeed");
+        let urls: Vec<&str> = list.items.iter().map(|item| item.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                server.url("/a.mp4"),
+                server.url("/b.mp3"),
+                server.url("/c.mp4"),
+            ]
+        );
+        assert_eq!(list.pages_visited, 3);
+        assert!(!list.truncated);
+        // The circle (index -> p2 -> index) and the triple link to p2
+        // each fetched their page exactly once.
+        assert_eq!(server.requested("/index.html"), 1);
+        assert_eq!(server.requested("/p2.html"), 1);
+        assert_eq!(server.requested("/p3.html"), 1);
+    }
+
+    #[tokio::test]
+    async fn crawl_respects_max_pages() {
+        let server = FixtureServer::start(crawl_fixture_routes());
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(2, 5, 100))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(list.pages_visited, 2);
+        assert_eq!(list.items.len(), 2);
+        assert!(list.truncated, "p3 was still queued when the page cap hit");
+        assert_eq!(server.requested("/p3.html"), 0);
+    }
+
+    #[tokio::test]
+    async fn crawl_respects_max_items() {
+        let server = FixtureServer::start(crawl_fixture_routes());
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 2))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(list.items.len(), 2);
+        assert!(list.truncated);
+    }
+
+    #[tokio::test]
+    async fn crawl_reports_truncated_when_item_cap_leaves_a_queued_page_unvisited() {
+        // Start links P2 and P3 and holds no media; P2 fills a
+        // max_items=1 budget and links nowhere. P3 is still queued
+        // when the budget fills, so the crawl must say so even though
+        // P2 itself links onward to nothing.
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            html(r#"<a href="/p2.html">two</a><a href="/p3.html">three</a>"#),
+        );
+        routes.insert(
+            "/p2.html".to_string(),
+            html(r#"<video src="/a.mp4"></video>"#),
+        );
+        routes.insert(
+            "/p3.html".to_string(),
+            html(r#"<video src="/b.mp4"></video>"#),
+        );
+        let server = FixtureServer::start(routes);
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 1))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, server.url("/a.mp4"));
+        assert_eq!(list.pages_visited, 2);
+        assert!(
+            list.truncated,
+            "P3 was queued but never visited once the item budget filled"
+        );
+        assert_eq!(server.requested("/p3.html"), 0);
+    }
+
+    #[tokio::test]
+    async fn crawl_does_not_follow_off_origin_links() {
+        let mut other_routes = std::collections::HashMap::new();
+        other_routes.insert(
+            "/other.html".to_string(),
+            html(r#"<video src="/evil.mp4"></video>"#),
+        );
+        let other = FixtureServer::start(other_routes);
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            format!(
+                "<html><body><a href=\"{}\">elsewhere</a><video src=\"/a.mp4\"></video></body></html>",
+                other.url("/other.html")
+            ),
+        );
+        let server = FixtureServer::start(routes);
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 100))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, server.url("/a.mp4"));
+        assert_eq!(list.pages_visited, 1);
+        assert_eq!(
+            other.requested("/other.html"),
+            0,
+            "off-origin page must never be fetched"
+        );
+    }
+
+    #[tokio::test]
+    async fn crawl_does_not_harvest_a_same_origin_link_that_redirects_off_site() {
+        // Other origin: a second local server on another port.
+        let mut other_routes = std::collections::HashMap::new();
+        other_routes.insert(
+            "/other.html".to_string(),
+            html(r#"<video src="/evil.mp4"></video>"#),
+        );
+        let other = FixtureServer::start(other_routes);
+        // Start site: the index links to /hop.html, which 302s to the
+        // other server. The client follows the redirect, but the crawl
+        // must harvest nothing from where it lands.
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            html(r#"<a href="/hop.html">hop</a><video src="/a.mp4"></video>"#),
+        );
+        let mut redirects = std::collections::HashMap::new();
+        redirects.insert("/hop.html".to_string(), other.url("/other.html"));
+        let server = FixtureServer::start_with_redirects(routes, redirects);
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 100))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, server.url("/a.mp4"));
+        // The hop itself was fetched, but its landing page is another
+        // origin, so nothing from there was harvested.
+        assert_eq!(list.pages_visited, 2);
+        assert_eq!(
+            other.requested("/other.html"),
+            1,
+            "the redirect was followed by the client; the crawl must still harvest nothing from it"
+        );
+        assert!(!list.truncated);
+    }
+
+    #[tokio::test]
+    async fn crawl_depth_zero_is_the_start_page_only() {
+        let server = FixtureServer::start(crawl_fixture_routes());
+        let crawled = crawl_site_media(&server.url("/index.html"), crawl_options(10, 0, 100))
+            .await
+            .expect("crawl must succeed");
+        assert_eq!(crawled.pages_visited, 1);
+        assert_eq!(crawled.items.len(), 1);
+        assert_eq!(crawled.items[0].url, server.url("/a.mp4"));
+        assert!(!crawled.truncated);
+        let single = grab_page_media(&server.url("/index.html"))
+            .await
+            .expect("single grab must succeed");
+        assert_eq!(crawled.items, single.items);
+        assert_eq!(crawled.truncated, single.truncated);
+    }
+
+    #[tokio::test]
+    async fn crawl_honours_exclude_patterns_and_extension_allow_list() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            html(
+                r#"<a href="/skip.html">skip me</a><a href="/p2.html">two</a><video src="/a.mp4"></video><audio src="/a.mp3"></audio>"#,
+            ),
+        );
+        routes.insert(
+            "/skip.html".to_string(),
+            html(r#"<video src="/skipped.mp4"></video>"#),
+        );
+        routes.insert(
+            "/p2.html".to_string(),
+            html(r#"<video src="/c.mp4"></video><audio src="/b.mp3"></audio>"#),
+        );
+        let server = FixtureServer::start(routes);
+        let options = CrawlOptions {
+            max_pages: 10,
+            max_depth: 5,
+            max_items: 100,
+            same_origin: true,
+            exclude_patterns: vec!["skip".to_string()],
+            extensions: Some(vec!["MP4".to_string()]),
+        };
+        let list = crawl_site_media(&server.url("/index.html"), options)
+            .await
+            .expect("crawl must succeed");
+        let urls: Vec<&str> = list.items.iter().map(|item| item.url.as_str()).collect();
+        assert_eq!(urls, [server.url("/a.mp4"), server.url("/c.mp4")]);
+        assert_eq!(
+            server.requested("/skip.html"),
+            0,
+            "excluded page must never be fetched"
+        );
+        assert_eq!(list.pages_visited, 2);
+    }
+
+    #[tokio::test]
+    async fn crawl_skips_a_dead_linked_page_and_continues() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "/index.html".to_string(),
+            html(
+                r#"<a href="/gone.html">dead</a><a href="/p2.html">two</a><video src="/a.mp4"></video>"#,
+            ),
+        );
+        routes.insert(
+            "/p2.html".to_string(),
+            html(r#"<video src="/b.mp4"></video>"#),
+        );
+        let server = FixtureServer::start(routes);
+        let list = crawl_site_media(&server.url("/index.html"), crawl_options(10, 5, 100))
+            .await
+            .expect("crawl must succeed despite the dead link");
+        assert_eq!(list.items.len(), 2);
+        // The dead page was attempted but never fetched, so it does not
+        // count toward pages visited.
+        assert_eq!(list.pages_visited, 2);
+        assert!(!list.truncated);
+    }
+
+    #[tokio::test]
+    async fn crawl_start_page_failure_fails_like_a_single_grab() {
+        let result =
+            crawl_site_media("http://127.0.0.1:1/index.html", CrawlOptions::default()).await;
+        assert!(result.is_err(), "dead start page must fail, got {result:?}");
+    }
+
+    #[test]
+    fn extract_page_links_returns_hrefs_without_fragments() {
+        let links = extract_page_links(
+            &html(
+                r#"<a href="/p2.html">two</a><a href="/p2.html#frag">anchor</a><a href="https://other.example.com/x.html">off</a><a href="javascript:void(0)">js</a><a href="mailto:a@example.com">mail</a><img src="/pic.mp4"><a href="/p2.html">again</a>"#,
+            ),
+            "https://example.com/index.html",
+        );
+        assert_eq!(
+            links,
+            [
+                "https://example.com/p2.html",
+                "https://other.example.com/x.html",
+            ]
+        );
     }
 
     #[test]
