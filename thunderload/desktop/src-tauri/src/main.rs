@@ -3437,10 +3437,37 @@ async fn dismiss_native_download(job_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically hands an interrupted native-host download over to the desktop
-/// engine: flips its durable JOB_STORE origin to `JobOrigin::Desktop` BEFORE
-/// deleting `.native-jobs/{bare_id}.json`, so a concurrent `get_native_downloads`
-/// poll can never prune the row or wipe its stored browser session cookies.
+/// Hands an interrupted native-host download over to the desktop engine:
+/// flips its durable JOB_STORE origin to `JobOrigin::Desktop` BEFORE
+/// deleting `.native-jobs/{bare_id}.json`, so the row survives while the
+/// file still exists.
+///
+/// Only a job whose state file says `Interrupted` may be handed over:
+/// that status is the proof the companion no longer owns the job (the
+/// host writes it when it exits, or the poll writes it after 45 s
+/// without a heartbeat). A live companion (`Downloading`, `Paused`,
+/// `Failed`, or any other non-terminal status) still owns the job, and
+/// an unknown id has no state file at all — both are refused before
+/// anything is touched, so a refused handover never deletes the state
+/// or control files and never reports success. The frontend already
+/// gates handover to `Interrupted` rows; this is the backend enforcing
+/// the same rule as the last line of defence.
+///
+/// Ordering note: flipping the row before deleting the file does NOT
+/// guarantee no fresh `Native` row ever appears under the bare id. A
+/// poll that read the state file before the delete can still mirror a
+/// `Native` row afterwards — in particular when the caller passed the
+/// `native-`-prefixed id, the flip stores the desktop row under the
+/// prefixed id and removes the old bare row, so the poll's mirror finds
+/// no desktop row to skip and re-inserts a bare `Native` row. The
+/// handover therefore sweeps a `Native`-origin row under the bare id
+/// away after deleting the files (only while the state file is still
+/// gone, and only a `Native` row — the handed-over `Desktop` row is
+/// never touched). Native ids are UUIDs that are never reused, so that
+/// row can only be the stale mirror of this job, not a new download.
+/// A poll already mid-flight at that exact moment can still re-insert
+/// one afterwards; the next poll prunes it because the file is gone,
+/// so the duplicate is transient at worst.
 #[tauri::command]
 async fn handover_native_download(job_id: String) -> Result<(), String> {
     let bare_id = job_id.strip_prefix("native-").unwrap_or(&job_id);
@@ -3448,6 +3475,16 @@ async fn handover_native_download(job_id: String) -> Result<(), String> {
         || !bare_id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') {
         return Err("Invalid browser download identifier.".into());
     }
+    let directory = default_download_dir().join(".native-jobs");
+    let job_path = directory.join(format!("{bare_id}.json"));
+    // B-01: the state file is the only proof of who owns this job, so
+    // read it FIRST. A missing or unparseable file, a live status, or a
+    // terminal-but-finished status all refuse here — before the store
+    // is touched and before any file is deleted.
+    let status = tokio::fs::read(&job_path).await.ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|job| job.get("status").and_then(Value::as_str).map(str::to_string));
+    thunderload_engine::native_handover_decision(status.as_deref()).map_err(str::to_string)?;
     with_job_store(|store| {
         if let Some(mut record) = store.get(&job_id).or_else(|| store.get(bare_id)).cloned() {
             let old_id = record.id.clone();
@@ -3456,6 +3493,8 @@ async fn handover_native_download(job_id: String) -> Result<(), String> {
             record.state = JobState::Queued;
             record.detail = "Recovering browser checkpoint in desktop engine".to_string();
             record.error = None;
+            // The record is cloned as-is, so its stored browser session
+            // survives the flip — an authenticated resume needs it.
             // The old row is removed only after the re-identified row
             // is safely stored: if the save fails, the original row
             // must survive, or the download is lost with no record.
@@ -3464,9 +3503,8 @@ async fn handover_native_download(job_id: String) -> Result<(), String> {
             }
         }
     });
-    let directory = default_download_dir().join(".native-jobs");
     for path in [
-        directory.join(format!("{bare_id}.json")),
+        job_path.clone(),
         directory.join(format!("{bare_id}.control")),
         directory.join(format!("{bare_id}.control.tmp")),
     ] {
@@ -3475,6 +3513,19 @@ async fn handover_native_download(job_id: String) -> Result<(), String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
             Err(error) => return Err(error.to_string()),
         }
+    }
+    // B-01: sweep a stale `Native` mirror row under the bare id that a
+    // concurrent poll re-inserted after the flip removed the old row
+    // (see the ordering note above). Only while the state file is still
+    // gone, and only a `Native`-origin row — the handed-over `Desktop`
+    // row under this id (bare-id caller) or under the prefixed id is
+    // never touched.
+    if !tokio::fs::try_exists(&job_path).await.unwrap_or(true) {
+        with_job_store(|store| {
+            if store.get(bare_id).map(|record| record.origin == JobOrigin::Native).unwrap_or(false) {
+                let _ = store.remove(bare_id);
+            }
+        });
     }
     Ok(())
 }

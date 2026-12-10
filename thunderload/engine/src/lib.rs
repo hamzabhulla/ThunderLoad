@@ -15,7 +15,7 @@ pub use grabber::{
     extract_page_media, grab_page_media, grab_page_media_with_session, GrabKind, PageMedia,
     PageMediaList, MAX_ITEMS as GRAB_MAX_ITEMS,
 };
-pub use jobstore::{now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore};
+pub use jobstore::{native_handover_decision, now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore};
 pub use session::{
     auth_failure_label, error_detail, error_text, map_auth_error, SessionHeaders,
     AUTH_REQUIRED_MESSAGE,
