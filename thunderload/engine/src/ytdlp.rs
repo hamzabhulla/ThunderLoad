@@ -1942,8 +1942,18 @@ const MANIFEST_MAX_BYTES: u64 = 64 * 1024;
 /// phases forward as a base offset (a `video+audio` download prints
 /// video progress first, then audio progress from zero), and
 /// reports percent as downloaded / largest-total, clamped so it
-/// never decreases. Single-format downloads pass through unchanged
-/// apart from the total never shrinking.
+/// never decreases within a phase. Single-format downloads pass
+/// through unchanged apart from the total never shrinking.
+///
+/// Two shapes must not be confused. A genuine phase change is a
+/// counter reset to near zero after the previous phase finished:
+/// the finished phase contributes its ACTUAL bytes (the phase
+/// high-water mark), never its largest total estimate. A small
+/// backward step while the counter stays large is jitter in
+/// yt-dlp's counter, not a new phase: it adds nothing to the base
+/// and the high-water mark stands, so the reported downloaded
+/// never falls. See `push` for the discriminator and the numbers
+/// behind it.
 #[derive(Debug, Default)]
 pub struct YtDlpProgressAccumulator {
     /// Bytes of formats that finished before the current phase.
@@ -1951,13 +1961,50 @@ pub struct YtDlpProgressAccumulator {
     /// Largest cumulative total seen so far (base + current phase
     /// max). Never shrinks.
     max_total: Option<u64>,
-    /// Last raw downloaded value in the current phase.
-    last_raw_downloaded: u64,
+    /// Highest raw downloaded value seen in the current phase.
+    /// yt-dlp's counter jitters backwards within a phase, so the
+    /// last line is not the high-water mark; only the high-water
+    /// mark is the phase's actual bytes.
+    phase_high_downloaded: u64,
     /// Largest raw total seen in the current phase.
     phase_max_total: Option<u64>,
-    /// Largest percent reported so far. Never decreases.
+    /// Largest percent reported so far in the current phase. Never
+    /// decreases within a phase; reset at a genuine phase change,
+    /// so the combined percent may fall there: 100% of the video
+    /// phase is not 100% of video+audio.
     max_percent: Option<f64>,
+    /// True once some line in the current phase showed the phase
+    /// essentially finished (raw percent >= 99, or downloaded
+    /// within 1% of that line's own total). A phase is only ever
+    /// declared finished on the strength of such a line, never on
+    /// a single backward step.
+    phase_completed: bool,
 }
+
+/// A backward step is a new format phase only when BOTH hold:
+///
+/// * the counter resets to near zero: the new value is at most 1%
+///   of the phase high-water mark, or at most one small first
+///   sample (2,048 bytes) outright, so a finished phase smaller
+///   than ~100 KiB still turns over;
+/// * the previous phase finished: some line in it showed >= 99%
+///   complete (see `phase_completed`).
+///
+/// Grounded in the kept live logs (buf.log, q/2160p.log,
+/// phase.log): jitter steps keep the counter at >= 97.2% of its
+/// high-water mark (min ratio 0.9721 over 80 jitter drops) with
+/// the phase at most 64.7% complete, while both genuine changes
+/// reset to exactly 1,024 bytes (ratio <= 0.0001) after a 100.0%
+/// line. The 1% / 2,048-byte bounds sit ~100x from the genuine
+/// shape and ~97x from the jitter shape. Completion is judged
+/// against the finishing line's OWN total, never the phase's
+/// largest total estimate: in the 2160p run the estimate peaked
+/// at 6,599,869,365 while the video actually finished at
+/// 5,954,511,141 (90.2%), so a largest-total test would have
+/// missed a genuine phase change.
+const PHASE_RESET_RATIO_DENOM: u64 = 100;
+const PHASE_RESET_MAX_BYTES: u64 = 2048;
+const PHASE_COMPLETE_PERCENT: f64 = 99.0;
 
 impl YtDlpProgressAccumulator {
     pub fn new() -> Self {
@@ -1976,24 +2023,67 @@ impl YtDlpProgressAccumulator {
                 return None;
             }
         }
-        // A new phase starts when the counter drops: the previous
-        // format finished, so its total joins the base and the new
-        // format counts from there. Within one format yt-dlp's
-        // downloaded counter never goes backwards. The percent basis
-        // resets too: 100% of the video phase is not 100% of the
-        // download, so the clamp must not carry it into the audio
-        // phase (or the combined percent could never fall below it).
-        if raw.downloaded < self.last_raw_downloaded {
-            let finished = self.phase_max_total.unwrap_or(self.last_raw_downloaded);
-            self.base_downloaded = self.base_downloaded.saturating_add(finished);
-            self.phase_max_total = None;
-            self.max_percent = None;
+        // A backward step is either a new phase or jitter in
+        // yt-dlp's counter, and the two look nothing alike (see the
+        // discriminator above the struct). Only a genuine phase
+        // change moves bytes into the base, and it moves the
+        // ACTUAL bytes the finished phase downloaded — the phase
+        // high-water mark — never the largest total estimate, which
+        // can overshoot the real size by gigabytes. A jitter step
+        // is ignored outright: the high-water mark stands, so the
+        // reported downloaded never falls, and the line's total
+        // still feeds the phase max below. The percent basis resets
+        // on a genuine change too: 100% of the video phase is not
+        // 100% of the download, so the clamp must not carry it into
+        // the audio phase (or the combined percent could never fall
+        // below it). At a genuine change the combined percent
+        // recomputes against the combined total, so it may fall
+        // (100% -> 54.1% at a video->audio change is the correct
+        // combined percent, not a bug); within a phase it never
+        // decreases.
+        if raw.downloaded < self.phase_high_downloaded {
+            let reset = raw.downloaded <= self.phase_high_downloaded / PHASE_RESET_RATIO_DENOM
+                || raw.downloaded <= PHASE_RESET_MAX_BYTES;
+            if reset && self.phase_completed {
+                self.base_downloaded = self
+                    .base_downloaded
+                    .saturating_add(self.phase_high_downloaded);
+                self.phase_max_total = None;
+                self.max_percent = None;
+                self.phase_completed = false;
+                self.phase_high_downloaded = raw.downloaded;
+            }
+        } else {
+            self.phase_high_downloaded = raw.downloaded;
         }
-        self.last_raw_downloaded = raw.downloaded;
+        // A line shows its phase essentially finished when yt-dlp's
+        // own percent reaches 99, or its downloaded count reaches
+        // within 1% of the total on that same line. Judged per
+        // line, not against the phase's largest estimate (which can
+        // overshoot), and remembered for the phase, so a trailing
+        // jitter line with a jumped estimate cannot hide the
+        // 100% line that came just before it.
+        if !self.phase_completed {
+            let line_complete = raw
+                .percent
+                .map_or(false, |percent| percent >= PHASE_COMPLETE_PERCENT)
+                || raw.total.map_or(false, |total| {
+                    total > 0
+                        && raw.downloaded >= total.saturating_sub(total / PHASE_RESET_RATIO_DENOM)
+                });
+            if line_complete {
+                self.phase_completed = true;
+            }
+        }
         if let Some(total) = raw.total {
             self.phase_max_total = Some(self.phase_max_total.map_or(total, |max| max.max(total)));
         }
-        let downloaded = self.base_downloaded.saturating_add(raw.downloaded);
+        // Reported downloaded is base plus the phase high-water
+        // mark, never the jittered raw value: a backward jitter
+        // step must not pull the reported number down.
+        let downloaded = self
+            .base_downloaded
+            .saturating_add(self.phase_high_downloaded);
         let total = match (self.max_total, self.phase_max_total) {
             (prev, Some(phase_max)) => Some(
                 prev.map_or(self.base_downloaded.saturating_add(phase_max), |prev| {
@@ -2005,8 +2095,8 @@ impl YtDlpProgressAccumulator {
         self.max_total = total;
         // Percent comes from downloaded / largest-total, never from
         // yt-dlp's own percent (it falls as the estimate grows), and
-        // is clamped so it never decreases. Without any total yet,
-        // yt-dlp's percent is the only signal there is.
+        // is clamped so it never decreases within a phase. Without
+        // any total yet, yt-dlp's percent is the only signal there is.
         let percent = match total.filter(|total| *total > 0) {
             Some(total) => {
                 let computed = (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
@@ -2332,7 +2422,7 @@ pub async fn download_page(
     // Cumulative progress for this run: the raw yt-dlp lines reset
     // per format phase and carry a jumping total estimate, so the
     // accumulator (manifest line dropped, total monotonic, percent
-    // computed, never decreasing) is what the UI sees.
+    // computed, never decreasing within a phase) is what the UI sees.
     let mut progress_accum = YtDlpProgressAccumulator::new();
     // Pause and Cancel are latched: a control change observed while
     // the child is still running kills the process tree immediately
@@ -2872,6 +2962,258 @@ mod tests {
         assert_eq!(audio_done.downloaded, 1_030_000_000);
         assert_eq!(audio_done.total, Some(1_030_000_000));
         assert!((audio_done.percent.unwrap() - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn progress_accumulator_ignores_small_backward_jitter() {
+        // buf.log shape (kept 144p run): the counter jitters
+        // backwards by 1,024-202,900 bytes while the phase is at
+        // most 29.5% complete — 74 such steps. Every one of them
+        // used to add the whole phase estimate to the base, so the
+        // run reported 2,928,433,691 bytes for an 11 MB partial.
+        // None of them may move the base now, and the reported
+        // downloaded must never fall on a dip.
+        let mut accum = YtDlpProgressAccumulator::new();
+        let feed = |accum: &mut YtDlpProgressAccumulator, line: &str| {
+            parse_progress_line(line)
+                .and_then(|raw| accum.push(raw))
+                .expect("jitter lines must emit")
+        };
+        let mut high = 0u64;
+        let mut last_downloaded = 0u64;
+        let mut last_total: Option<u64> = None;
+        let mut last_percent: Option<f64> = None;
+        for step in 0..120u64 {
+            let downloaded = 3072 + step * 102_400;
+            high = high.max(downloaded);
+            // The HLS estimate jumps around (20.9M-38.9M here,
+            // 18.6M-42.6M in buf.log); the total never shrinks.
+            let total = 20_939_648 + (step % 7) * 3_000_000;
+            let percent = downloaded as f64 / total as f64 * 100.0;
+            let line = format!("download: {percent:.1}%|{downloaded}|{total}|1.00MiB/s|00:30");
+            let progress = feed(&mut accum, &line);
+            assert!(
+                progress.downloaded >= last_downloaded,
+                "downloaded fell: {} -> {}",
+                last_downloaded,
+                progress.downloaded
+            );
+            if let (Some(prev), Some(total)) = (last_total, progress.total) {
+                assert!(total >= prev, "total shrank: {prev} -> {total}");
+            }
+            if let (Some(prev), Some(percent)) = (last_percent, progress.percent) {
+                assert!(
+                    percent + 1e-9 >= prev,
+                    "percent fell within a phase: {prev} -> {percent}"
+                );
+            }
+            last_downloaded = progress.downloaded;
+            last_total = progress.total.or(last_total);
+            last_percent = progress.percent.or(last_percent);
+            if step % 10 == 9 {
+                // The jitter dip: 2,048 bytes back, exactly the
+                // first false phase change in buf.log
+                // (566,290 -> 564,242).
+                let dipped = downloaded - 2048;
+                let line = format!("download: {percent:.1}%|{dipped}|{total}|1.00MiB/s|00:30");
+                let progress = feed(&mut accum, &line);
+                assert_eq!(
+                    progress.downloaded, high,
+                    "a jitter dip must not move the reported downloaded"
+                );
+                assert!(
+                    progress.downloaded >= last_downloaded,
+                    "downloaded fell on a jitter dip"
+                );
+                last_downloaded = progress.downloaded;
+            }
+        }
+        // The last buf.log line verbatim: the partial ends at
+        // 12,384,039 bytes, and that — not 2.9 GB — is what the
+        // accumulator must report for it.
+        let last = feed(
+            &mut accum,
+            "download: 29.2%|12384039|42440412|1.00MiB/s|00:30",
+        );
+        assert_eq!(last.downloaded, 12_384_039);
+        last_downloaded = last.downloaded;
+        assert_eq!(last_downloaded, 12_384_039);
+    }
+
+    #[test]
+    fn progress_accumulator_genuine_change_carries_actual_bytes_not_estimate() {
+        // The gap the old phase test hid: it used exact totals,
+        // where estimate == actual. Here the video estimate peaks
+        // at 42,264,367 (buf.log's range) while the video actually
+        // finishes at 13,065,058 — the base must carry the actual
+        // bytes, never the estimate.
+        let mut accum = YtDlpProgressAccumulator::new();
+        let feed = |accum: &mut YtDlpProgressAccumulator, line: &str| {
+            parse_progress_line(line)
+                .and_then(|raw| accum.push(raw))
+                .expect("phase lines must emit")
+        };
+        feed(
+            &mut accum,
+            "download: 5.0%|1000000|20000000|1.00MiB/s|00:30",
+        );
+        feed(
+            &mut accum,
+            "download: 11.8%|5000000|42264367|1.00MiB/s|00:20",
+        );
+        feed(
+            &mut accum,
+            "download: 23.7%|10000000|40000000|1.00MiB/s|00:10",
+        );
+        let video_done = feed(
+            &mut accum,
+            "download: 100.0%|13065058|13065058|1.00MiB/s|00:00",
+        );
+        assert_eq!(video_done.downloaded, 13_065_058);
+        let audio_start = feed(&mut accum, "download: 0.0%|1024|11084797|1.00MiB/s|00:05");
+        // Actual video bytes (13,065,058) + 1,024 audio bytes.
+        // The old code added the 42,264,367 estimate instead:
+        // 42,265,391 here.
+        assert_eq!(audio_start.downloaded, 13_066_082);
+        // The peak estimate survives as the total (totals never
+        // shrink); only the downloaded count was wrong.
+        assert_eq!(audio_start.total, Some(42_264_367));
+        let audio_done = feed(
+            &mut accum,
+            "download: 100.0%|11084797|11084797|1.00MiB/s|00:00",
+        );
+        assert_eq!(audio_done.downloaded, 24_149_855);
+        assert_eq!(audio_done.total, Some(42_264_367));
+    }
+
+    #[test]
+    fn progress_accumulator_genuine_change_recomputes_combined_percent() {
+        // phase.log shape (kept video->audio run, stable totals):
+        // video ends 13,065,058/13,065,058 at 100%, audio starts
+        // at 1,024. The combined percent falls 100% -> 54.1%,
+        // which is the correct combined percent (finished video
+        // bytes / video+audio total), not a bug: the clamp holds
+        // within a phase, not across a genuine phase change.
+        let mut accum = YtDlpProgressAccumulator::new();
+        let feed = |accum: &mut YtDlpProgressAccumulator, line: &str| {
+            parse_progress_line(line)
+                .and_then(|raw| accum.push(raw))
+                .expect("phase lines must emit")
+        };
+        let video_done = feed(
+            &mut accum,
+            "download: 100.0%|13065058|13065058|1.00MiB/s|00:00",
+        );
+        assert_eq!(video_done.downloaded, 13_065_058);
+        assert!((video_done.percent.unwrap() - 100.0).abs() < 0.001);
+        let audio_start = feed(&mut accum, "download: 0.0%|1024|11084797|1.00MiB/s|00:05");
+        assert_eq!(audio_start.downloaded, 13_066_082);
+        assert_eq!(audio_start.total, Some(24_149_855));
+        assert!((audio_start.percent.unwrap() - 54.1).abs() < 0.01);
+        let audio_done = feed(
+            &mut accum,
+            "download: 100.0%|11084797|11084797|1.00MiB/s|00:00",
+        );
+        assert_eq!(audio_done.downloaded, 24_149_855);
+        assert_eq!(audio_done.total, Some(24_149_855));
+        assert!((audio_done.percent.unwrap() - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn progress_accumulator_kept_2160p_shape_matches_actual_file_size() {
+        // Canned equivalent of q/2160p.log (17,977 lines): the
+        // video counter rises to 5,954,511,141 with jitter dips
+        // (2,048 / 120,891 / 299,183 / 617,597 / 1,926,407 bytes,
+        // the observed steps) and totals jumping 5.29B-6.60B, then
+        // one genuine video->audio change at 100%, then audio
+        // 1,024 -> 29,923,535. The merged file on disk is
+        // 5,985,695,054 bytes; the old code reported
+        // 36,996,432,922 (6.2x). The fixed count is video+audio
+        // actual bytes, 5,984,434,676 — within 0.03% of the file
+        // (the 1,260,378-byte gap is ffmpeg container overhead,
+        // not download progress).
+        let mut accum = YtDlpProgressAccumulator::new();
+        let push = |accum: &mut YtDlpProgressAccumulator,
+                    downloaded: u64,
+                    total: Option<u64>,
+                    percent: Option<f64>| {
+            accum
+                .push(DownloadProgress {
+                    downloaded,
+                    total,
+                    percent,
+                    phase: "Downloading".into(),
+                    segments_done: None,
+                    segments_total: None,
+                })
+                .expect("2160p lines must emit")
+        };
+        let video_end: u64 = 5_954_511_141;
+        let audio_end: u64 = 29_923_535;
+        let mut last_downloaded = 0u64;
+        let mut last_total: Option<u64> = None;
+        let steps = 2000u64;
+        let jitter_steps = [2_048u64, 120_891, 299_183, 617_597, 1_926_407];
+        for step in 0..steps {
+            let downloaded = 632_097_679 + step * (video_end - 632_097_679) / steps;
+            // Totals jump like the HLS estimate: 5.29B-6.60B.
+            let total = 5_295_515_683 + (step % 5) * 265_000_000;
+            let percent = (downloaded as f64 / total as f64 * 100.0).min(100.0);
+            let progress = push(&mut accum, downloaded, Some(total), Some(percent));
+            assert!(
+                progress.downloaded >= last_downloaded,
+                "downloaded fell: {} -> {}",
+                last_downloaded,
+                progress.downloaded
+            );
+            if let (Some(prev), Some(total)) = (last_total, progress.total) {
+                assert!(total >= prev, "total shrank: {prev} -> {total}");
+            }
+            last_downloaded = progress.downloaded;
+            last_total = progress.total.or(last_total);
+            if step % 400 == 399 {
+                let dip = jitter_steps[((step / 400) % 5) as usize];
+                let dipped = downloaded.saturating_sub(dip);
+                let progress = push(&mut accum, dipped, Some(total), Some(percent));
+                assert_eq!(
+                    progress.downloaded, last_downloaded,
+                    "a jitter dip must not move the reported downloaded"
+                );
+            }
+        }
+        // The genuine change: video's last line is exactly 100%,
+        // audio's first line is 1,024 bytes.
+        let video_done = push(&mut accum, video_end, Some(video_end), Some(100.0));
+        assert_eq!(video_done.downloaded, video_end);
+        let audio_start = push(&mut accum, 1024, Some(audio_end), Some(0.0));
+        assert_eq!(audio_start.downloaded, video_end + 1024);
+        let mut audio = 1024u64;
+        while audio < audio_end {
+            audio = (audio + 3_000_000).min(audio_end);
+            let progress = push(
+                &mut accum,
+                audio,
+                Some(audio_end),
+                Some(audio as f64 / audio_end as f64 * 100.0),
+            );
+            assert!(
+                progress.downloaded >= last_downloaded,
+                "downloaded fell in the audio phase"
+            );
+            last_downloaded = progress.downloaded;
+        }
+        assert_eq!(last_downloaded, video_end + audio_end);
+        // No over-count: within 1% of the real file, and nowhere
+        // near the old 36,996,432,922.
+        let actual_file: u64 = 5_985_695_054;
+        assert!(
+            last_downloaded <= actual_file,
+            "over-counted: {last_downloaded} > {actual_file}"
+        );
+        assert!(
+            actual_file - last_downloaded < actual_file / 100,
+            "under-counted by more than 1%: {last_downloaded} vs {actual_file}"
+        );
     }
 
     #[test]
