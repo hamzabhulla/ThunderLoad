@@ -78,16 +78,99 @@ fn validate_content_range(actual: &str, start: u64, end: u64, total: u64) -> Res
     Ok(())
 }
 
+/// Whether `value` is an IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`):
+/// the only shape a Last-Modified value ever takes. Anything else —
+/// quoted or bare — is an ETag, so a bare (unquoted) ETag is never
+/// again looked up as a Last-Modified. No date crate is involved: the
+/// format is fixed-width, so a strict structural check is enough.
+fn is_http_date(value: &str) -> bool {
+    if !value.is_ascii() || value.len() != 29 {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if !WEEKDAYS.contains(&&value[0..3]) || bytes[3] != b',' || bytes[4] != b' ' {
+        return false;
+    }
+    if bytes[7] != b' ' || bytes[11] != b' ' || bytes[16] != b' ' || bytes[25] != b' ' {
+        return false;
+    }
+    if bytes[19] != b':' || bytes[22] != b':' || !value[26..29].eq("GMT") {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| value[range].parse::<u32>().ok();
+    let (Some(day), Some(year), Some(hour), Some(minute), Some(second)) = (
+        number(5..7),
+        number(12..16),
+        number(17..19),
+        number(20..22),
+        number(23..25),
+    ) else {
+        return false;
+    };
+    let Some(month) = MONTHS.iter().position(|name| *name == &value[8..11]) else {
+        return false;
+    };
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        3 | 5 | 8 | 10 => 30,
+        _ => 31,
+    };
+    day <= days_in_month
+}
+
 fn response_matches_validator(headers: &header::HeaderMap, validator: &str) -> bool {
-    let name = if validator.trim_start().starts_with('"') {
+    // A checkpoint with no validator has nothing to compare against;
+    // the callers only invoke this when one is present, and the
+    // validator-less case is decided by the total-matching logic.
+    if validator.trim().is_empty() {
+        return true;
+    }
+    // Classify by content, not by a leading quote: a Last-Modified
+    // value is always an HTTP date, so anything that is not a date is
+    // an ETag — including a bare unquoted one, which the old
+    // leading-quote test misread as a Last-Modified.
+    let is_etag = !is_http_date(validator.trim());
+    let name = if is_etag {
         header::ETAG
     } else {
         header::LAST_MODIFIED
     };
-    headers.get(name)
+    match headers
+        .get(name)
         .and_then(|value| value.to_str().ok())
-        .map(|actual| actual == validator)
-        .unwrap_or(true)
+    {
+        Some(actual) => actual == validator,
+        None => {
+            // The response omits the header this validator would be
+            // compared against. If it carries the other validator
+            // header, the saved one is unverifiable, not a change
+            // (servers routinely send ETag on the 200 but omit it on
+            // 206 responses) — the lenient in-run rule, unchanged.
+            // If it carries neither, the object cannot be verified
+            // at all, so this is a mismatch: both callers restart
+            // instead of joining unchecked bytes onto the old prefix.
+            let other = if is_etag {
+                header::LAST_MODIFIED
+            } else {
+                header::ETAG
+            };
+            headers.contains_key(other)
+        }
+    }
 }
 
 fn parse_probe_content_range(value: &str) -> Option<u64> {
@@ -216,14 +299,21 @@ pub async fn download_url(
         }
 
         if supports_ranges && total.unwrap_or(0) >= 2 * 1024 * 1024 && connections > 1 {
-            match download_segmented(&client, url, &target, total.unwrap(), connections.min(16), session, if_range.as_deref(), progress_tx.clone(), rate_limiter.clone()).await {
+            match download_segmented(&client, url, &target, total.unwrap(), connections.min(16), session, if_range.as_deref(), progress_tx.clone(), rate_limiter.clone(), control.clone()).await {
                 Ok(path) => return Ok(path),
                 Err(error) => {
-                    // Auth and webpage failures are terminal: re-running
-                    // them through a full sequential GET only repeats a
-                    // request the server already refused (P1-7).
+                    // Auth, webpage, and control failures are terminal:
+                    // re-running them through a full sequential GET only
+                    // repeats a request the server already refused (P1-7)
+                    // — or, for Pause/Cancel, restarts a transfer the
+                    // user just stopped (M-15).
                     let message = error.to_string();
-                    if message == AUTH_REQUIRED_MESSAGE || message == WEBPAGE_NOT_MEDIA_MESSAGE {
+                    if message == AUTH_REQUIRED_MESSAGE
+                        || message == WEBPAGE_NOT_MEDIA_MESSAGE
+                        || message == "Download paused"
+                        || message == "Download cancelled"
+                        || message == CONTROL_CLOSED_ERROR
+                    {
                         return Err(error);
                     }
                     // Some servers advertise byte ranges but return invalid ranges.
@@ -248,6 +338,17 @@ async fn prepare_parent(target: &Path) -> Result<()> {
     let parent = target.parent().ok_or_else(|| anyhow!("Target path has no parent folder"))?;
     fs::create_dir_all(parent).await.with_context(|| format!("Cannot create {}", parent.display()))?;
     Ok(())
+}
+
+/// M-15: whether an error is a control signal (Pause/Cancel, or
+/// the host disconnecting) rather than a transfer failure. Control
+/// errors keep their own message so the caller can tell a stopped
+/// download from a failed one.
+fn is_control_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message == "Download paused"
+        || message == "Download cancelled"
+        || message == CONTROL_CLOSED_ERROR
 }
 
 async fn download_sequential(
@@ -298,12 +399,44 @@ async fn download_sequential(
         let mut file = fs::File::create(&temp).await?;
         let mut downloaded = 0_u64;
         let mut last_report = Instant::now();
-        while let Some(chunk) = stream.next().await {
+        // M-15: the body loop polls the control channel the same way
+        // the resumable path does — between chunks, and the
+        // rate-limit wait below is interruptible — so Pause/Cancel
+        // end a fast download promptly instead of waiting out the
+        // whole transfer (or the 3600 s rate-limit cap). The select
+        // wakes the moment the channel changes, so a slow server
+        // cannot delay the signal until its next chunk arrives.
+        loop {
+            if *control.borrow() == DownloadControl::Paused {
+                return Err(anyhow!("Download paused"));
+            }
+            if *control.borrow() == DownloadControl::Cancelled {
+                return Err(anyhow!("Download cancelled"));
+            }
+            let next = tokio::select! {
+                value = stream.next() => value,
+                changed = control.changed() => {
+                    if changed.is_err() {
+                        return Err(anyhow!(CONTROL_CLOSED_ERROR));
+                    }
+                    // A re-sent Running mark just re-polls; Paused /
+                    // Cancelled are caught by the borrow check above.
+                    continue;
+                }
+            };
+            let Some(chunk) = next else { break };
             let chunk = chunk?;
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
             let wait = rate_limiter.reserve(chunk.len() as u64).await;
-            if !wait.is_zero() { tokio::time::sleep(wait).await; }
+            if !wait.is_zero() {
+                match sleep_or_control(&mut control, wait).await {
+                    None => {}
+                    Some(SegmentOutcome::Paused) => return Err(anyhow!("Download paused")),
+                    Some(SegmentOutcome::Cancelled) => return Err(anyhow!("Download cancelled")),
+                    Some(_) => return Err(anyhow!(CONTROL_CLOSED_ERROR)),
+                }
+            }
             let percent = actual_total.filter(|size| *size > 0)
                 .map(|size| downloaded as f64 * 100.0 / size as f64);
             if last_report.elapsed() >= std::time::Duration::from_millis(180) {
@@ -322,6 +455,14 @@ async fn download_sequential(
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(&temp).await;
+            // M-15: a Pause/Cancel (or a closed control channel)
+            // raised mid-transfer must reach the caller with its own
+            // message — the generic context below would otherwise
+            // swallow the reason, and `download_url` matches on these
+            // exact messages to treat them as terminal.
+            if is_control_error(&error) {
+                return Err(error);
+            }
             return Err(error).context("Sequential download failed; incomplete temporary file removed");
         }
     };
@@ -341,6 +482,31 @@ async fn download_sequential(
     });
     Ok(target.to_path_buf())
 }
+
+/// M-15: the fast path keeps no checkpoint, so Pause/Cancel are
+/// errors here, mirroring `download_sequential`'s opening-request
+/// errors — the caller (`download_url`) treats them as terminal.
+/// Returns `None` while the run should continue.
+fn fast_path_control_error(control: &tokio::sync::watch::Receiver<DownloadControl>) -> Option<anyhow::Error> {
+    match *control.borrow() {
+        DownloadControl::Paused => Some(anyhow!("Download paused")),
+        DownloadControl::Cancelled => Some(anyhow!("Download cancelled")),
+        DownloadControl::Running => None,
+    }
+}
+
+/// M-15: stop every in-flight segment task — `abort_all` drops them
+/// even mid-chunk or mid rate-limit wait — and remove the part
+/// directory, so a cancelled fast download leaves nothing behind.
+async fn abort_fast_segmented(
+    tasks: &mut tokio::task::JoinSet<Result<PathBuf>>,
+    work_dir: &Path,
+) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let _ = fs::remove_dir_all(work_dir).await;
+}
+
 async fn download_segmented(
     client: &Client,
     url: &str,
@@ -351,6 +517,7 @@ async fn download_segmented(
     if_range: Option<&str>,
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
     rate_limiter: Arc<GlobalRateLimiter>,
+    mut control: tokio::sync::watch::Receiver<DownloadControl>,
 ) -> Result<PathBuf> {
     prepare_parent(target).await?;
     let work_dir = target.parent().unwrap().join(format!(".thunderload-{}", Uuid::new_v4()));
@@ -367,6 +534,12 @@ async fn download_segmented(
     let mut tasks = tokio::task::JoinSet::new();
 
     for index in 0..connections {
+        // M-15: a signal raised before this segment starts ends the
+        // run here instead of opening another connection for it.
+        if let Some(error) = fast_path_control_error(&control) {
+            let _ = fs::remove_dir_all(&work_dir).await;
+            return Err(error);
+        }
         let start = index as u64 * chunk_size;
         if start >= total { break; }
         let end = start.saturating_add(chunk_size - 1).min(total - 1);
@@ -453,24 +626,51 @@ async fn download_segmented(
     }
 
     let mut completed_parts = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
+    // M-15: the coordinator watches the control channel while the
+    // segments run. A signal aborts every in-flight segment task
+    // and the part directory is removed, so a Cancel on a
+    // multi-connection fast download no longer waits for the whole
+    // transfer. Pause behaves the same as on the sequential fast
+    // path — an error, since this path keeps no checkpoint to
+    // resume from.
+    loop {
+        if let Some(error) = fast_path_control_error(&control) {
+            abort_fast_segmented(&mut tasks, &work_dir).await;
+            return Err(error);
+        }
+        let joined = tokio::select! {
+            joined = tasks.join_next() => joined,
+            changed = control.changed() => {
+                if changed.is_err() {
+                    abort_fast_segmented(&mut tasks, &work_dir).await;
+                    return Err(anyhow!(CONTROL_CLOSED_ERROR));
+                }
+                // A re-sent Running mark just re-polls; Paused /
+                // Cancelled are caught by the borrow check above.
+                continue;
+            }
+        };
+        let Some(joined) = joined else { break };
         match joined {
             Ok(Ok(path)) => completed_parts.push(path),
             Ok(Err(error)) => {
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                let _ = fs::remove_dir_all(&work_dir).await;
+                abort_fast_segmented(&mut tasks, &work_dir).await;
                 return Err(error);
             }
             Err(error) => {
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                let _ = fs::remove_dir_all(&work_dir).await;
+                abort_fast_segmented(&mut tasks, &work_dir).await;
                 return Err(error.into());
             }
         }
     }
     completed_parts.sort();
+
+    // A signal raised while the last segment was finishing must not
+    // be ignored by the local assembly that follows.
+    if let Some(error) = fast_path_control_error(&control) {
+        let _ = fs::remove_dir_all(&work_dir).await;
+        return Err(error);
+    }
 
     let temp_output = work_dir.join("assembled.part");
     let assemble_result = async {
@@ -685,6 +885,43 @@ mod tests {
         headers.insert(reqwest::header::LAST_MODIFIED, reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
         assert!(super::response_matches_validator(&headers, "Wed, 21 Oct 2015 07:28:00 GMT"));
         assert!(!super::response_matches_validator(&headers, "Thu, 22 Oct 2015 07:28:00 GMT"));
+    }
+
+    #[test]
+    fn missing_validator_header_is_a_mismatch_and_bare_etags_compare_as_etags() {
+        // A 206 that omits the validator for a validator-carrying
+        // checkpoint is a mismatch: the callers restart instead of
+        // joining unchecked bytes onto the old prefix.
+        let empty = reqwest::header::HeaderMap::new();
+        assert!(!super::response_matches_validator(&empty, "\"v1\""));
+        assert!(!super::response_matches_validator(&empty, "Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert!(!super::response_matches_validator(&empty, "abc123"));
+
+        // A bare unquoted ETag is compared as an ETag, not looked up
+        // as a Last-Modified.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ETAG, reqwest::header::HeaderValue::from_static("abc123"));
+        assert!(super::response_matches_validator(&headers, "abc123"));
+        assert!(!super::response_matches_validator(&headers, "def456"));
+        // A date-shaped value that fails the date check is an ETag too.
+        headers.insert(reqwest::header::ETAG, reqwest::header::HeaderValue::from_static("Wed, 99 Oct 2015 07:28:00 GMT"));
+        assert!(super::response_matches_validator(&headers, "Wed, 99 Oct 2015 07:28:00 GMT"));
+
+        // The lenient rule survives: a response carrying the other
+        // validator header leaves the saved one unverifiable, not a
+        // change — only a response carrying neither header mismatches.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::LAST_MODIFIED, reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert!(super::response_matches_validator(&headers, "\"v1\""));
+        assert!(super::response_matches_validator(&headers, "abc123"));
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ETAG, reqwest::header::HeaderValue::from_static("\"v9\""));
+        assert!(super::response_matches_validator(&headers, "Wed, 21 Oct 2015 07:28:00 GMT"));
+
+        // A validator-less checkpoint still passes: there is nothing
+        // to compare against.
+        assert!(super::response_matches_validator(&empty, ""));
+        assert!(super::response_matches_validator(&headers, ""));
     }
 
 
@@ -1173,17 +1410,19 @@ async fn fetch_server_info(
     // Probe when HEAD omits Accept-Ranges or the total (common on
     // CDN/object-storage endpoints). A valid one-byte 206 is stronger
     // evidence than the hint. A validator found only by the probe is
-    // classified by shape (quoted = ETag, otherwise Last-Modified) so the
-    // fresh checkpoint still carries it for If-Range.
+    // classified by content, not by a leading quote: an HTTP date is a
+    // Last-Modified, anything else — quoted or bare — is an ETag, so a
+    // bare ETag lands in the checkpoint's etag field and a later fetch
+    // that carries it on HEAD still matches the checkpoint.
     if probe && (!supports_ranges || total.is_none()) {
         if let Some(found) = probe_range_support(client, url, session).await {
             total = Some(found.total);
             if etag.is_none() && last_modified.is_none() {
                 if let Some(value) = found.if_range {
-                    if value.trim_start().starts_with('"') {
-                        etag = Some(value);
-                    } else {
+                    if is_http_date(value.trim()) {
                         last_modified = Some(value);
+                    } else {
+                        etag = Some(value);
                     }
                 }
             }
@@ -1217,6 +1456,47 @@ fn resume_identity_matches(
     match (saved.total, total) {
         (Some(old), Some(current)) => old == current,
         _ => true,
+    }
+}
+
+/// Identity check for a checkpoint that carries no validator at all:
+/// the URL must match and the total the server reports must be exactly
+/// the total the checkpoint recorded. A total missing on either side
+/// cannot be verified, so it does not count as a match — the caller
+/// restarts from 0 instead of joining bytes onto an unverified prefix.
+/// This is the cross-call counterpart of the lenient in-run rule in
+/// `resume_validators_conflict` (a validator missing on either side is
+/// unverifiable, not a change): with no validator to compare, the total
+/// is the only signal, and it must agree.
+///
+/// Residual risk: a same-size content swap passes this check — the
+/// total matches while the bytes differ. That is the same accepted risk
+/// the validator-less segmented run already carries (see
+/// `run_segmented_with_restart`); without a validator or a hash there
+/// is nothing else to compare against.
+fn resume_validatorless_matches(saved: &ResumeMetadata, url: &str, total: Option<u64>) -> bool {
+    saved.url == url
+        && saved.etag.is_none()
+        && saved.last_modified.is_none()
+        && matches!((saved.total, total), (Some(old), Some(current)) if old == current)
+}
+
+/// Cross-call checkpoint identity: strict when the checkpoint carries
+/// a validator (a present validator that disagrees — or is missing on
+/// the server side — refuses the checkpoint, exactly as before), and
+/// lenient only when it carries none (URL plus total must agree).
+/// `resume_identity_matches` itself is unchanged.
+fn resume_checkpoint_matches(
+    saved: &ResumeMetadata,
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    total: Option<u64>,
+) -> bool {
+    if saved.etag.is_some() || saved.last_modified.is_some() {
+        resume_identity_matches(saved, url, etag, last_modified, total)
+    } else {
+        resume_validatorless_matches(saved, url, total)
     }
 }
 
@@ -2749,17 +3029,31 @@ pub async fn download_url_resumable_with_connections(
     } else {
         None
     };
-    // A partial file without a matching strong validator is unsafe to append:
-    // the remote object may have changed since the checkpoint was written.
+    // A partial file whose checkpoint belongs to another URL — or has no
+    // checkpoint at all — is unsafe to append: there is nothing to verify
+    // the prefix against. A checkpoint with no validator is kept, not
+    // deleted: the server's response is verified before any bytes are
+    // joined onto the prefix (the Content-Range total must match the
+    // saved total; a 200 or a mismatched total restarts from 0).
+    // Deleting it here would turn every pause / restart / crash into a
+    // full re-download for servers that send neither ETag nor
+    // Last-Modified — the lenient in-run rule in
+    // `resume_validators_conflict` already treats a missing validator
+    // as unverifiable rather than changed, and the gate must agree.
     if offset > 0 {
-        let valid_checkpoint = saved_metadata.as_ref().is_some_and(|saved| {
-            saved.url == url && (saved.etag.is_some() || saved.last_modified.is_some())
-        });
-        if !valid_checkpoint {
+        let checkpoint_usable = saved_metadata
+            .as_ref()
+            .is_some_and(|saved| saved.url == url);
+        if !checkpoint_usable {
+            eprintln!("[ThunderLoad] discarding partial file for {target:?}: no checkpoint for this URL, restarting from byte 0");
             let _ = fs::remove_file(&part).await;
             let _ = fs::remove_file(&metadata_path).await;
             offset = 0;
             saved_metadata = None;
+        } else if let Some(saved) = saved_metadata.as_ref() {
+            if saved.etag.is_none() && saved.last_modified.is_none() {
+                eprintln!("[ThunderLoad] resuming validator-less checkpoint for {url}: keeping {offset} bytes with no ETag or Last-Modified; the server's Content-Range total must match the saved total ({:?}) before any bytes are joined onto the prefix", saved.total);
+            }
         }
     }
 
@@ -2798,7 +3092,7 @@ pub async fn download_url_resumable_with_connections(
     // changed or truncated remote object can never be joined onto old bytes.
     if let Some(saved) = saved_metadata.clone() {
         if saved.segments.is_some() {
-            let still_same_resource = resume_identity_matches(
+            let still_same_resource = resume_checkpoint_matches(
                 &saved,
                 url,
                 server.etag.as_deref(),
@@ -2820,6 +3114,9 @@ pub async fn download_url_resumable_with_connections(
                     progress_tx,
                 )
                 .await;
+            }
+            if saved.etag.is_none() && saved.last_modified.is_none() {
+                eprintln!("[ThunderLoad] discarding validator-less segmented checkpoint for {url}: the server no longer reports the saved total ({:?}), restarting from byte 0", saved.total);
             }
             let _ = fs::remove_file(&part).await;
             let _ = fs::remove_file(&metadata_path).await;
@@ -3014,7 +3311,7 @@ async fn download_sequential_resumable(
                 .get(header::LAST_MODIFIED)
                 .and_then(|value| value.to_str().ok());
             let identity_matches = saved_metadata.as_ref().is_some_and(|saved| {
-                resume_identity_matches(saved, url, response_etag, response_modified, Some(offset))
+                resume_checkpoint_matches(saved, url, response_etag, response_modified, Some(offset))
             });
             if total_matches && identity_matches {
                 replace_file(&part, target).await?;
@@ -3043,6 +3340,12 @@ async fn download_sequential_resumable(
         return Err(anyhow!("Download server returned HTTP {}", response.status()));
     }
 
+    // Whether the checkpoint being resumed carries no validator: the
+    // restart logs below name it, so a validator-less abandon is
+    // distinguishable from a changed-object restart.
+    let validatorless_resume = saved_metadata
+        .as_ref()
+        .is_some_and(|saved| saved.etag.is_none() && saved.last_modified.is_none());
     let mut append = offset > 0 && response.status() == StatusCode::PARTIAL_CONTENT;
     if append {
         let range = response.headers().get(header::CONTENT_RANGE)
@@ -3057,12 +3360,17 @@ async fn download_sequential_resumable(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| parse_resume_content_range(value, offset).ok().flatten());
         let still_same_resource = saved_metadata.as_ref().is_some_and(|saved| {
-            resume_identity_matches(saved, url, response_etag, response_modified, response_total)
+            resume_checkpoint_matches(saved, url, response_etag, response_modified, response_total)
         });
         if !still_same_resource {
             // If-Range should make a changed resource return 200. Be defensive:
             // if a server nevertheless returns a mismatched 206, discard the
             // old prefix and issue a fresh full GET instead of joining versions.
+            if validatorless_resume {
+                eprintln!("[ThunderLoad] abandoning validator-less resume for {url}: the server's 206 Content-Range total does not match the saved total; restarting from byte 0");
+            } else {
+                eprintln!("[ThunderLoad] abandoning resume for {url}: the server's 206 response does not match the checkpoint; restarting from byte 0");
+            }
             let restart = apply_session(session, client.get(url), url);
             response = restart.send().await.context("Could not restart a changed download")?.error_for_status().map_err(map_auth_error)?;
             append = false;
@@ -3071,6 +3379,11 @@ async fn download_sequential_resumable(
     } else if offset > 0 {
         // Server ignored Range or If-Range failed because the object changed.
         // Restart from byte zero using this full response.
+        if validatorless_resume {
+            eprintln!("[ThunderLoad] abandoning validator-less resume for {url}: the server ignored the Range request (HTTP {}), restarting from byte 0", response.status());
+        } else {
+            eprintln!("[ThunderLoad] abandoning resume for {url}: the server ignored the Range request (HTTP {}), restarting from byte 0", response.status());
+        }
         let _ = fs::remove_file(&part).await;
     } else if response.status() == StatusCode::PARTIAL_CONTENT {
         return Err(anyhow!("Server returned partial content without a requested byte range"));
@@ -3511,7 +3824,7 @@ mod resumable_tests {
 mod resumable_http_tests {
     use super::{
         download_segmented, download_url_resumable, partial_download_metadata_path, partial_download_path,
-        reserve_download_path, ResumeMetadata, write_resume_metadata, DownloadControl, DownloadOutcome,
+        read_resume_metadata, reserve_download_path, ResumeMetadata, write_resume_metadata, DownloadControl, DownloadOutcome,
         GlobalRateLimiter, SessionHeaders, WEBPAGE_NOT_MEDIA_MESSAGE,
     };
     use crate::AUTH_REQUIRED_MESSAGE;
@@ -3740,6 +4053,219 @@ mod resumable_http_tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
         assert_eq!(bytes, vec![b'B'; BODY_SIZE]);
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// Modes for the validator-less fixture server.
+    const VALIDATORLESS_HONOR_RANGE: usize = 0;
+    const VALIDATORLESS_IGNORE_RANGE: usize = 1;
+    const VALIDATORLESS_WRONG_TOTAL: usize = 2;
+
+    /// A server that sends neither ETag nor Last-Modified on any
+    /// response, so checkpoints written against it carry no validator.
+    /// `mode` selects how it answers a ranged GET: honour it (206 with
+    /// the true total), ignore it (200 with the whole body), or answer
+    /// 206 with a wrong total and different bytes. Every request is
+    /// appended to `log` as "head", "get-range" or "get-full" (by the
+    /// request, not the response) so a test can prove exactly which
+    /// requests the resume issued.
+    fn spawn_validatorless_server(
+    ) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<&'static str>>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mode = Arc::new(AtomicUsize::new(VALIDATORLESS_HONOR_RANGE));
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_mode = mode.clone();
+        let thread_log = log.clone();
+        let thread_shutdown = shutdown.clone();
+        let handle = thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => {
+                        let _ = connection.0.set_nonblocking(false);
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(3));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            request.extend_from_slice(&buffer[..count]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") { break; }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let mut lines = request.lines();
+                let first = lines.next().unwrap_or_default();
+                let is_head = first.starts_with("HEAD ");
+                let range = lines.find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range").then(|| value.trim().to_string())
+                });
+                let current_mode = thread_mode.load(Ordering::Relaxed);
+                if is_head {
+                    thread_log.lock().unwrap().push("head");
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {BODY_SIZE}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    continue;
+                }
+                thread_log.lock().unwrap().push(if range.is_some() { "get-range" } else { "get-full" });
+                let requested_start = range.as_deref()
+                    .and_then(|value| value.strip_prefix("bytes="))
+                    .and_then(|value| value.strip_suffix('-'))
+                    .and_then(|value| value.parse::<usize>().ok());
+                let wrong_total = current_mode == VALIDATORLESS_WRONG_TOTAL && requested_start.is_some();
+                let honor_range = current_mode != VALIDATORLESS_IGNORE_RANGE && requested_start.is_some();
+                let (start, fill, status, extra) = if wrong_total {
+                    (
+                        requested_start.unwrap(),
+                        b'B',
+                        "206 Partial Content",
+                        format!("Content-Range: bytes {}-{}/{}\r\n", requested_start.unwrap(), BODY_SIZE - 1, BODY_SIZE + 4096),
+                    )
+                } else if honor_range {
+                    (
+                        requested_start.unwrap(),
+                        b'A',
+                        "206 Partial Content",
+                        format!("Content-Range: bytes {}-{}/{BODY_SIZE}\r\n", requested_start.unwrap(), BODY_SIZE - 1),
+                    )
+                } else {
+                    (0, b'A', "200 OK", String::new())
+                };
+                let payload_body = vec![fill; BODY_SIZE];
+                let payload = &payload_body[start..];
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",
+                    payload.len()
+                );
+                if stream.write_all(headers.as_bytes()).is_err() { continue; }
+                for chunk in payload.chunks(1024) {
+                    if stream.write_all(chunk).is_err() { break; }
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
+        });
+        (format!("http://{address}/download.bin"), mode, log, shutdown, handle)
+    }
+
+    fn count_logged(log: &Arc<Mutex<Vec<&'static str>>>, entry: &'static str) -> usize {
+        log.lock().unwrap().iter().filter(|item| **item == entry).count()
+    }
+
+    #[tokio::test]
+    async fn validatorless_checkpoint_resumes_across_calls_without_refetching_prefix() {
+        let (url, mode, log, shutdown, server) = spawn_validatorless_server();
+        mode.store(VALIDATORLESS_HONOR_RANGE, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("thunderload-validatorless-resume-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let (outcome, _control) = run_until_pause(&url, &target).await;
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        let part = partial_download_path(&target);
+        let saved = tokio::fs::metadata(&part).await.unwrap().len();
+        assert!(saved > 0 && saved < BODY_SIZE as u64);
+        // The checkpoint carries no validator: that is the case under test.
+        let metadata = read_resume_metadata(&partial_download_metadata_path(&target)).await.expect("checkpoint metadata missing");
+        assert_eq!(metadata.etag, None);
+        assert_eq!(metadata.last_modified, None);
+        assert_eq!(metadata.total, Some(BODY_SIZE as u64));
+
+        log.lock().unwrap().clear();
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        assert!(!tokio::fs::try_exists(&part).await.unwrap());
+        assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        // The resume issued exactly one ranged GET and no full GET: the
+        // saved prefix was kept, not re-fetched.
+        assert_eq!(count_logged(&log, "get-range"), 1, "resume must request only the missing range, got {:?}", log.lock().unwrap());
+        assert_eq!(count_logged(&log, "get-full"), 0, "resume must not re-fetch the prefix, got {:?}", log.lock().unwrap());
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validatorless_resume_restarts_from_zero_when_server_ignores_range() {
+        let (url, mode, log, shutdown, server) = spawn_validatorless_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-validatorless-200-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let (outcome, _control) = run_until_pause(&url, &target).await;
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        let part = partial_download_path(&target);
+        let saved = tokio::fs::metadata(&part).await.unwrap().len();
+        assert!(saved > 0 && saved < BODY_SIZE as u64);
+        mode.store(VALIDATORLESS_IGNORE_RANGE, Ordering::Relaxed);
+        log.lock().unwrap().clear();
+
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        // The one ranged GET was answered 200 and its body used as the
+        // fresh download: no second GET, and the prefix was discarded,
+        // not appended to.
+        assert_eq!(count_logged(&log, "get-range"), 1, "expected one ranged GET, got {:?}", log.lock().unwrap());
+        assert_eq!(count_logged(&log, "get-full"), 0, "restart must reuse the 200 response, got {:?}", log.lock().unwrap());
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validatorless_resume_restarts_from_zero_on_mismatched_total() {
+        let (url, mode, log, shutdown, server) = spawn_validatorless_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-validatorless-total-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let (outcome, _control) = run_until_pause(&url, &target).await;
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        let part = partial_download_path(&target);
+        let saved = tokio::fs::metadata(&part).await.unwrap().len();
+        assert!(saved > 0 && saved < BODY_SIZE as u64);
+        mode.store(VALIDATORLESS_WRONG_TOTAL, Ordering::Relaxed);
+        log.lock().unwrap().clear();
+
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        // The ranged answer carried 'B' bytes under a wrong total: the
+        // final file must be all 'A', proving those bytes were never joined.
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        assert_eq!(count_logged(&log, "get-range"), 1, "expected one ranged GET, got {:?}", log.lock().unwrap());
+        assert_eq!(count_logged(&log, "get-full"), 1, "the mismatched 206 must trigger a fresh full GET, got {:?}", log.lock().unwrap());
         drop(control_tx);
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
@@ -4421,6 +4947,7 @@ mod resumable_http_tests {
         let client = reqwest::Client::new();
         let error = download_segmented(
             &client, &url, &target, BODY_SIZE as u64, 2, None, None, progress_tx, Arc::new(GlobalRateLimiter::new()),
+            watch::channel(DownloadControl::Running).1,
         ).await.unwrap_err();
         assert_eq!(error.to_string(), AUTH_REQUIRED_MESSAGE);
         shutdown.store(true, Ordering::Relaxed);
@@ -5034,7 +5561,7 @@ mod rate_limit_tests {
 
 #[cfg(test)]
 mod resume_metadata_tests {
-    use super::{resume_identity_matches, resume_validators_conflict, ResumeMetadata};
+    use super::{resume_checkpoint_matches, resume_identity_matches, resume_validators_conflict, ResumeMetadata};
 
     #[test]
     fn resume_refuses_a_changed_url_or_etag() {
@@ -5052,6 +5579,43 @@ mod resume_metadata_tests {
         assert!(!resume_identity_matches(&saved, "https://example.test/other.bin", Some("\"v1\""), None, Some(1000)));
         assert!(!resume_identity_matches(&saved, "https://example.test/file.bin", Some("\"v2\""), None, Some(1000)));
         assert!(!resume_identity_matches(&saved, "https://example.test/file.bin", Some("\"v1\""), None, Some(1200)));
+    }
+
+    #[test]
+    fn validatorless_checkpoint_matches_only_on_url_and_total() {
+        let bare = ResumeMetadata {
+            url: "https://example.test/file.bin".into(),
+            etag: None,
+            last_modified: None,
+            total: Some(1000),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+        };
+        // No validator anywhere: the total is the only signal, and it
+        // must agree exactly.
+        assert!(resume_checkpoint_matches(&bare, "https://example.test/file.bin", None, None, Some(1000)));
+        assert!(!resume_checkpoint_matches(&bare, "https://example.test/file.bin", None, None, Some(1200)));
+        assert!(!resume_checkpoint_matches(&bare, "https://example.test/other.bin", None, None, Some(1000)));
+        // An unverifiable total is not a match: restart from 0.
+        assert!(!resume_checkpoint_matches(&bare, "https://example.test/file.bin", None, None, None));
+        let no_total = ResumeMetadata { total: None, ..bare.clone() };
+        assert!(!resume_checkpoint_matches(&no_total, "https://example.test/file.bin", None, None, Some(1000)));
+        // A checkpoint WITH a validator stays strict: a mismatched ETag
+        // refuses the checkpoint even when the total agrees.
+        let saved = ResumeMetadata {
+            url: "https://example.test/file.bin".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(1000),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+        };
+        assert!(resume_checkpoint_matches(&saved, "https://example.test/file.bin", Some("\"v1\""), None, Some(1000)));
+        assert!(!resume_checkpoint_matches(&saved, "https://example.test/file.bin", Some("\"v2\""), None, Some(1000)));
     }
 
     #[test]
@@ -5362,7 +5926,7 @@ mod segmented_http_tests {
         let path = directory.join("payload.bin");
         let result = download_segmented(
             &client, &url, &path, probe.total, 8, None, probe.if_range.as_deref(), progress_tx,
-            Arc::new(GlobalRateLimiter::new())
+            Arc::new(GlobalRateLimiter::new()), watch::channel(DownloadControl::Running).1,
         ).await;
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
@@ -5451,7 +6015,7 @@ mod segmented_http_tests {
         let path = directory.join("payload.bin");
         let result = download_segmented(
             &pooled, &url, &path, probe.total, 8, None, probe.if_range.as_deref(), progress_tx,
-            Arc::new(GlobalRateLimiter::new()),
+            Arc::new(GlobalRateLimiter::new()), watch::channel(DownloadControl::Running).1,
         )
         .await;
         shutdown.store(true, Ordering::Relaxed);
@@ -5465,6 +6029,139 @@ mod segmented_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
+    /// HEAD is silent (no Content-Length, no Accept-Ranges, no
+    /// validators) until `head_advertises` flips, after which HEAD
+    /// carries the bare ETag plus ranges and the total. The one-byte
+    /// probe always answers 206 with the bare ETag `abc123` and no
+    /// Last-Modified, so the probe is the only source of a validator.
+    fn spawn_bare_etag_probe_server() -> (String, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let head_advertises = Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let advertises = head_advertises.clone();
+        let body = Arc::new((0..BODY_SIZE).map(|index| (index % 251) as u8).collect::<Vec<u8>>());
+        let handle = thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => {
+                        let _ = connection.0.set_nonblocking(false);
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let request_body = body.clone();
+                let advertises = advertises.clone();
+                thread::spawn(move || {
+                    loop {
+                        let mut raw = Vec::new();
+                        let mut buffer = [0_u8; 1024];
+                        let head_complete = loop {
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break false,
+                                Ok(count) => {
+                                    raw.extend_from_slice(&buffer[..count]);
+                                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break true;
+                                    }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(_) => break false,
+                            }
+                        };
+                        if !head_complete {
+                            return;
+                        }
+                        let request = String::from_utf8_lossy(&raw);
+                        let method = request.split_whitespace().next().unwrap_or("");
+                        let range = request.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("range").then(|| value.trim().to_string())
+                        });
+                        if method == "HEAD" {
+                            let headers = if advertises.load(Ordering::Relaxed) {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {BODY_SIZE}\r\nAccept-Ranges: bytes\r\nETag: abc123\r\n\r\n"
+                                )
+                            } else {
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".to_string()
+                            };
+                            if stream.write_all(headers.as_bytes()).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        if range.as_deref() == Some("bytes=0-0") {
+                            let headers = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/{BODY_SIZE}\r\nETag: abc123\r\n\r\n"
+                            );
+                            if stream.write_all(headers.as_bytes()).is_err() {
+                                return;
+                            }
+                            if stream.write_all(&request_body[..1]).is_err() {
+                                return;
+                            }
+                        } else {
+                            let headers = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {BODY_SIZE}\r\nETag: abc123\r\n\r\n"
+                            );
+                            if stream.write_all(headers.as_bytes()).is_err() {
+                                return;
+                            }
+                            if stream.write_all(&request_body).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{address}/file.bin"), head_advertises, shutdown, handle)
+    }
+
+    #[tokio::test]
+    async fn probe_found_bare_etag_is_stored_as_etag_and_resumes_across_head_variance() {
+        // A bare (unquoted) ETag found only by the one-byte probe used to
+        // be classified as a Last-Modified by its lack of a leading quote,
+        // so the checkpoint carried it in last_modified. Steady state
+        // still resumed (both sides misclassified identically), but a
+        // later fetch whose HEAD carried the same bare ETag in the ETag
+        // header failed identity and discarded the checkpoint. The probe
+        // value is now classified by content — an HTTP date is a
+        // Last-Modified, anything else is an ETag — so the checkpoint
+        // stores it in etag and resumes across HEAD-present/HEAD-absent
+        // fetches.
+        let (url, head_advertises, shutdown, server) = spawn_bare_etag_probe_server();
+        let pooled = client().unwrap();
+        // First fetch: HEAD is silent, so the probe supplies the bare ETag.
+        let first = super::fetch_server_info(&pooled, &url, None, true).await;
+        assert_eq!(first.total, Some(BODY_SIZE as u64));
+        assert!(first.supports_ranges);
+        assert_eq!(first.etag.as_deref(), Some("abc123"));
+        assert_eq!(first.last_modified, None);
+        let checkpoint = super::fresh_segmented_metadata(&url, BODY_SIZE as u64, 8, &first, None);
+        assert_eq!(checkpoint.etag.as_deref(), Some("abc123"));
+        assert_eq!(checkpoint.last_modified, None);
+        // Second fetch: HEAD now carries the same bare ETag (CDN node
+        // variance / HEAD failure on the first call). Identity must still
+        // match, so the checkpoint resumes instead of restarting from 0.
+        head_advertises.store(true, Ordering::Relaxed);
+        let second = super::fetch_server_info(&pooled, &url, None, true).await;
+        assert_eq!(second.etag.as_deref(), Some("abc123"));
+        assert!(super::resume_identity_matches(
+            &checkpoint, &url, second.etag.as_deref(), second.last_modified.as_deref(), second.total,
+        ));
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
     // Slice 7b (Gemini claim 7): the connections value the caller passes
     // is the value the engine uses — 2 connections means exactly two
     // Range requests, not the old hardcoded 8. (Gemini claim 14) the
@@ -5617,6 +6314,263 @@ mod segmented_http_tests {
         assert_eq!(error.to_string(), AUTH_REQUIRED_MESSAGE);
         assert_eq!(plain_gets.load(Ordering::Relaxed), 0, "the sequential fallback must never issue a plain GET after a segmented auth failure");
         assert!(!tokio::fs::try_exists(&path).await.unwrap(), "no file must be left behind on a terminal auth failure");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// Slow fixture for the fast-path control tests: HEAD advertises a
+    /// ranged object, and every GET body (whole or ranged) is trickled
+    /// out in small writes, so the transfer is provably still in
+    /// flight when the test raises Pause/Cancel — a fast fixture
+    /// would finish before the signal lands.
+    fn spawn_trickle_server(
+        total: usize,
+        chunk: usize,
+        delay: Duration,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let handle = thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => {
+                        let _ = connection.0.set_nonblocking(false);
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(count) => {
+                                request.extend_from_slice(&buffer[..count]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let first = request.lines().next().unwrap_or_default().to_string();
+                    let range = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_string())
+                    });
+                    if first.starts_with("HEAD ") {
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(headers.as_bytes());
+                        return;
+                    }
+                    let bounds = range
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("bytes="))
+                        .and_then(|value| value.split_once('-'))
+                        .and_then(|(start, end)| {
+                            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                        })
+                        .filter(|(start, end)| *start <= *end && *end < total);
+                    let (start, end, status) = match bounds {
+                        Some((start, end)) => (start, end, "206 Partial Content"),
+                        None => (0, total - 1, "200 OK"),
+                    };
+                    let len = end - start + 1;
+                    let range_header = if bounds.is_some() {
+                        format!("Content-Range: bytes {start}-{end}/{total}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {len}\r\n{range_header}ETag: \"v1\"\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        return;
+                    }
+                    for offset in (start..=end).step_by(chunk) {
+                        let piece_end = (offset + chunk - 1).min(end);
+                        let piece: Vec<u8> =
+                            (offset..=piece_end).map(|index| (index % 251) as u8).collect();
+                        if stream.write_all(&piece).is_err() {
+                            return;
+                        }
+                        thread::sleep(delay);
+                    }
+                });
+            }
+        });
+        (format!("http://{address}/file.bin"), shutdown, handle)
+    }
+
+    /// Waits until the run reports its first downloaded bytes, so the
+    /// test raises its signal mid-transfer rather than before the
+    /// first chunk (which the opening-request watch would catch
+    /// instead of the body loop under test).
+    async fn wait_for_first_progress(
+        progress_rx: &mut mpsc::UnboundedReceiver<DownloadProgress>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match progress_rx.recv().await {
+                    Some(progress) if progress.downloaded > 0 => break,
+                    Some(_) => continue,
+                    None => panic!("progress channel closed before the first byte"),
+                }
+            }
+        })
+        .await
+        .expect("no progress arrived; the download never started streaming");
+    }
+
+    /// M-15: Cancel raised while the sequential body loop is streaming
+    /// must end the run at once. Before the fix the loop never polled
+    /// control and this fixture's transfer runs ~50 s, so the 10 s
+    /// timeout below fails on the old code.
+    #[tokio::test]
+    async fn fast_sequential_cancel_ends_mid_body() {
+        let (url, shutdown, server) = spawn_trickle_server(4 * 1024 * 1024, 8192, Duration::from_millis(100));
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-cancel-seq-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<DownloadProgress>();
+        let url_for_run = url.clone();
+        let target_for_run = target.clone();
+        let task = tokio::spawn(async move {
+            download_url(&url_for_run, &target_for_run, 1, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await
+        });
+        wait_for_first_progress(&mut progress_rx).await;
+        control_tx.send(DownloadControl::Cancelled).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancelled sequential download did not stop promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("Download cancelled"), "expected the cancel error, got: {error}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind after a cancel");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// M-15: Cancel raised while the segmented path is streaming must
+    /// abort the in-flight segment tasks at once and remove the part
+    /// directory. Before the fix the segmented path took no control
+    /// channel at all, so this fixture's transfer ran ~25 s per
+    /// segment and the 10 s timeout below fails on the old code.
+    #[tokio::test]
+    async fn fast_segmented_cancel_aborts_in_flight_segments() {
+        let (url, shutdown, server) = spawn_trickle_server(8 * 1024 * 1024, 8192, Duration::from_millis(100));
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-cancel-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<DownloadProgress>();
+        let url_for_run = url.clone();
+        let target_for_run = target.clone();
+        let task = tokio::spawn(async move {
+            download_url(&url_for_run, &target_for_run, 4, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await
+        });
+        wait_for_first_progress(&mut progress_rx).await;
+        control_tx.send(DownloadControl::Cancelled).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancelled segmented download did not stop promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("Download cancelled"), "expected the cancel error, got: {error}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind after a cancel");
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".thunderload-"))
+            .collect();
+        assert!(leftovers.is_empty(), "cancelled segmented run left part directories behind: {leftovers:?}");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// M-15: Pause on the segmented fast path halts the run like
+    /// Cancel does — this path keeps no checkpoint to resume from,
+    /// so Pause is an error here, matching the sequential fast path.
+    #[tokio::test]
+    async fn fast_segmented_pause_halts_download() {
+        let (url, shutdown, server) = spawn_trickle_server(8 * 1024 * 1024, 8192, Duration::from_millis(100));
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-pause-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<DownloadProgress>();
+        let url_for_run = url.clone();
+        let target_for_run = target.clone();
+        let task = tokio::spawn(async move {
+            download_url(&url_for_run, &target_for_run, 4, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await
+        });
+        wait_for_first_progress(&mut progress_rx).await;
+        control_tx.send(DownloadControl::Paused).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("paused segmented download did not stop promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("Download paused"), "expected the pause error, got: {error}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind after a pause");
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".thunderload-"))
+            .collect();
+        assert!(leftovers.is_empty(), "paused segmented run left part directories behind: {leftovers:?}");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// M-15: the rate-limit wait was an uninterruptible sleep, so a
+    /// Cancel during it waited out the whole delay — here the first
+    /// chunk at 10 B/s reserves a wait of hundreds of seconds. The
+    /// wait must end the moment Cancel lands.
+    #[tokio::test]
+    async fn fast_sequential_cancel_interrupts_rate_limit_wait() {
+        let (url, _range_requests, shutdown, server) = spawn_segment_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-cancel-wait-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let limiter = Arc::new(GlobalRateLimiter::new());
+        limiter.set_limit(10);
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel::<DownloadProgress>();
+        let url_for_run = url.clone();
+        let target_for_run = target.clone();
+        let task = tokio::spawn(async move {
+            download_url(&url_for_run, &target_for_run, 1, None, progress_tx, limiter, control_rx).await
+        });
+        // The fixture answers at once, so 500 ms is ample for the
+        // first chunk to land and the rate-limit wait to start.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        control_tx.send(DownloadControl::Cancelled).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("cancel during the rate-limit wait did not stop promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("Download cancelled"), "expected the cancel error, got: {error}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind after a cancel");
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         tokio::fs::remove_dir_all(directory).await.unwrap();
