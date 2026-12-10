@@ -4,7 +4,7 @@
 // Windows opens a black console titled with the exe path next to the app
 // window — and closing that console kills the app process. Debug builds
 // keep the console so eprintln! logs stay visible during development.
-use std::{collections::HashMap, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use serde::{Deserialize, Serialize};
@@ -175,23 +175,72 @@ fn job_store_completed(job_id: &str) -> bool {
 /// history still covers the UI, just without backend durability.
 static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
 
-/// Runs `f` with the job store when it exists. A failed write still
-/// never breaks a download — the mutating `JobStore` methods log a
-/// failed persist themselves — but a write skipped here used to be
-/// silent too: a poisoned lock dropped the whole update with no
-/// trace. That skip is now logged. (An unset store stays a silent
-/// no-op by design — see `setup`, which logs once when the app-data
-/// directory itself is unavailable.)
+/// Runs `f` with the job store when it exists. A failed write must
+/// never break a download, so errors stay non-fatal — but they are no
+/// longer silent: every store call reports its result through
+/// `note_job_store`, and a missing store or a poisoned lock is logged
+/// once here. The checkpoint files on disk remain the resume mechanism
+/// either way.
 fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
     let Some(store) = JOB_STORE.get() else {
+        if !JOB_STORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("ThunderLoad job store: unavailable (app data directory could not be opened); downloads continue without backend durability");
+        }
         return;
     };
-    match store.lock() {
-        Ok(mut store) => f(&mut store),
-        Err(error) => {
-            eprintln!("ThunderLoad job store: lock poisoned, skipping job store update: {error}")
+    let Ok(mut store) = store.lock() else {
+        if !JOB_STORE_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("ThunderLoad job store: lock poisoned; job history will not be saved for this run");
+        }
+        return;
+    };
+    f(&mut store);
+}
+
+/// The last job-store write failure, if any. A failed write never
+/// breaks a download, but it must not be silent either: `note_job_store`
+/// records it here so the frontend can surface it (see
+/// `get_job_store_error`). The stderr line for the same failure comes
+/// from the engine's `persist` funnel (one line per failed persist),
+/// not from here, so a single failed write is logged exactly once.
+#[derive(Debug, Clone, Serialize)]
+struct JobStoreError {
+    operation: String,
+    message: String,
+    at_ms: u64,
+}
+
+static LAST_JOB_STORE_ERROR: OnceLock<Mutex<Option<JobStoreError>>> = OnceLock::new();
+
+fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
+    LAST_JOB_STORE_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+// One line per failure mode, not one per call: a persistently broken
+// store would otherwise spam the log on every progress tick.
+static JOB_STORE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+static JOB_STORE_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Records the result of one job-store write. On failure it remembers
+/// the last failure for `get_job_store_error`, so a persistently
+/// failing `jobs.json` (disk full, permissions, locked file) is
+/// diagnosable instead of invisible. It deliberately does NOT log:
+/// the engine's `persist` funnel already writes the one stderr line
+/// for the failed write, and a second line here would log every
+/// failure twice. The result is returned unchanged, so call sites keep
+/// their existing control flow and a failed write still never breaks a
+/// download.
+fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Result<T> {
+    if let Err(error) = &result {
+        if let Ok(mut last) = last_job_store_error().lock() {
+            *last = Some(JobStoreError {
+                operation: operation.to_string(),
+                message: error.to_string(),
+                at_ms: thunderload_engine::now_ms(),
+            });
         }
     }
+    result
 }
 
 /// The stored browser session for one job, if it handed one off.
@@ -378,15 +427,15 @@ async fn finish_desktop_download(
                 if let Some(mut record) = store.get(job_id).cloned() {
                     if record.target_path.as_deref() != Some(final_path.as_str()) {
                         record.target_path = Some(final_path.clone());
-                        let _ = store.upsert(record);
+                        let _ = note_job_store("upsert", store.upsert(record));
                     }
                 }
-                let _ = store.update_state(
+                let _ = note_job_store("update_state", store.update_state(
                     job_id,
                     JobState::Completed,
                     Some(&format!("Saved · {final_path}")),
                     None,
-                );
+                ));
             });
             let _ = app.emit("download-complete", json!({ "jobId": job_id, "path": final_path }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
@@ -399,21 +448,21 @@ async fn finish_desktop_download(
                 delete_desktop_resume_files(target).await;
             }
             with_job_store(|store| {
-                let _ = store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None);
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
             let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Ok(DownloadOutcome::Paused) => {
             with_job_store(|store| {
-                let _ = store.update_state(job_id, JobState::Paused, Some("Paused · partial file saved"), None);
-                let _ = store.refresh_segments(job_id);
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some("Paused · partial file saved"), None));
+                let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
             let _ = app.emit("download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
         }
         Ok(DownloadOutcome::Cancelled) => {
             with_job_store(|store| {
-                let _ = store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None);
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
             let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
@@ -424,7 +473,7 @@ async fn finish_desktop_download(
                 delete_desktop_resume_files(target).await;
             }
             with_job_store(|store| {
-                let _ = store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None);
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
             let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
@@ -432,13 +481,13 @@ async fn finish_desktop_download(
         Err(error) => {
             let error_text = error.clone();
             with_job_store(|store| {
-                let _ = store.update_state(
+                let _ = note_job_store("update_state", store.update_state(
                     job_id,
                     JobState::Failed,
                     Some("Transfer interrupted · partial data kept"),
                     Some(&error_text),
-                );
-                let _ = store.refresh_segments(job_id);
+                ));
+                let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
             let _ = app.emit("download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
@@ -963,7 +1012,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
         }
         let cancelled_detail = if job_is_live(&job_id) { "Recording stopped · partial file kept" } else { "Cancelled" };
         with_job_store(|store| {
-            let _ = store.update_state(&job_id, JobState::Cancelled, Some(cancelled_detail), None);
+            let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some(cancelled_detail), None));
         });
         // No task is alive to report the cancellation (e.g. the job was
         // already Paused, so its task ended), so emit it here — otherwise
@@ -1008,8 +1057,15 @@ async fn start_download(
     // next startup and resumed from the checkpoint.
     let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Direct, Some(&target));
     record.scheduled_at_ms = scheduled_at;
+    // The connections this job started with, recorded in the durable
+    // row so a resume after an app restart keeps the original count
+    // instead of silently taking the live setting. The dispatcher
+    // passes the recorded count back on resume (or the live setting
+    // for a job with none recorded yet), so this is refreshed on
+    // every (re)start.
+    record.connections = Some(connections);
     with_job_store(|store| {
-        let _ = store.start_job(record);
+        let _ = note_job_store("start_job", store.start_job(record));
     });
     // A desktop resume of a browser-started job reuses the stored
     // handoff; a desktop-started job has none (None).
@@ -1045,7 +1101,7 @@ async fn start_download(
                 let (downloaded, total, percent) = (progress.downloaded, progress.total, progress.percent);
                 let (segments_done, segments_total) = (progress.segments_done, progress.segments_total);
                 with_job_store(|store| {
-                    let _ = store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total);
+                    let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
                 let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
@@ -1106,7 +1162,7 @@ async fn start_hls_download(
     record.representation_id = representation_id.clone();
     record.audio_representation_id = audio_representation_id.clone();
     with_job_store(|store| {
-        let _ = store.start_job(record);
+        let _ = note_job_store("start_job", store.start_job(record));
     });
     let session = job_session(&job_id);
     let name = match target_path {
@@ -1121,7 +1177,7 @@ async fn start_hls_download(
                     let error_text = error.to_string();
                     if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
                     with_job_store(|store| {
-                        let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
                     });
                     return Err(error_text);
                 }
@@ -1139,7 +1195,7 @@ async fn start_hls_download(
         Err(error_text) => {
             if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
             with_job_store(|store| {
-                let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
             });
             return Err(error_text);
         }
@@ -1152,7 +1208,7 @@ async fn start_hls_download(
     if *control_rx.borrow() == DownloadControl::Cancelled {
         if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
         with_job_store(|store| {
-            let _ = store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None);
+            let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
         });
         let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
         return Err("Download cancelled before it started.".into());
@@ -1163,7 +1219,7 @@ async fn start_hls_download(
         if let Some(mut stored) = store.get(&job_id).cloned() {
             stored.target_path = Some(target.to_string_lossy().to_string());
             stored.name = name.clone();
-            let _ = store.upsert(stored);
+            let _ = note_job_store("upsert", store.upsert(stored));
         }
     });
     // The session was loaded up front for the extension probe above;
@@ -1196,7 +1252,7 @@ async fn start_hls_download(
                 let (downloaded, total, percent) = (progress.downloaded, progress.total, progress.percent);
                 let (segments_done, segments_total) = (progress.segments_done, progress.segments_total);
                 with_job_store(|store| {
-                    let _ = store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total);
+                    let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
                 let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
@@ -1258,7 +1314,7 @@ async fn start_hls_live_download(
     // and get_jobs can return it to the frontend.
     record.live = true;
     with_job_store(|store| {
-        let _ = store.start_job(record);
+        let _ = note_job_store("start_job", store.start_job(record));
     });
     let session = job_session(&job_id);
     let transition_rx = control_rx.clone();
@@ -1281,7 +1337,7 @@ async fn start_hls_live_download(
                 let (downloaded, total, percent) = (progress.downloaded, progress.total, progress.percent);
                 let (segments_done, segments_total) = (progress.segments_done, progress.segments_total);
                 with_job_store(|store| {
-                    let _ = store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total);
+                    let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
                 let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
@@ -1297,27 +1353,27 @@ async fn start_hls_live_download(
             Ok(DownloadOutcome::Completed) => {
                 mark_job_completed(&job_for_task, &task_target);
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_for_task, JobState::Completed, Some(&format!("Saved · {}", task_target.to_string_lossy())), None);
+                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Completed, Some(&format!("Saved · {}", task_target.to_string_lossy())), None));
                 });
                 let _ = app_for_task.emit("download-complete", json!({ "jobId": job_for_task, "path": task_target.to_string_lossy() }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
             Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None);
+                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
                 });
                 let _ = app_for_task.emit("download-cancelled", json!({ "jobId": job_for_task }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
             Ok(DownloadOutcome::Paused) => {
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_for_task, JobState::Paused, Some("Paused · partial recording kept"), None);
+                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Paused, Some("Paused · partial recording kept"), None));
                 });
                 let _ = app_for_task.emit("download-paused", json!({ "jobId": job_for_task, "targetPath": task_target.to_string_lossy() }));
             }
             Ok(DownloadOutcome::Cancelled) => {
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None);
+                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
                 });
                 let _ = app_for_task.emit("download-cancelled", json!({ "jobId": job_for_task }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
@@ -1325,7 +1381,7 @@ async fn start_hls_live_download(
             Err(error) => {
                 let error_text = error.clone();
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_for_task, JobState::Failed, Some("Transfer interrupted · partial data kept"), Some(&error_text));
+                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Failed, Some("Transfer interrupted · partial data kept"), Some(&error_text)));
                 });
                 let _ = app_for_task.emit("download-error", json!({ "jobId": job_for_task, "error": error, "targetPath": task_target.to_string_lossy() }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
@@ -2633,7 +2689,7 @@ async fn start_dash_download(
     record.representation_id = Some(representation_id.clone());
     record.audio_representation_id = audio_representation_id.clone();
     with_job_store(|store| {
-        let _ = store.start_job(record);
+        let _ = note_job_store("start_job", store.start_job(record));
     });
     let session = job_session(&job_id);
     // Resume reuses the paused job's target so the on-disk DASH checkpoint
@@ -2653,7 +2709,7 @@ async fn start_dash_download(
                 // instead of leaving a stuck Downloading row behind.
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
                 with_job_store(|store| {
-                    let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                    let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
                 });
                 return Err(error_text);
             }
@@ -2668,7 +2724,7 @@ async fn start_dash_download(
                     let error_text = error.to_string();
                     if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
                     with_job_store(|store| {
-                        let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
                     });
                     return Err(error_text);
                 }
@@ -2684,7 +2740,7 @@ async fn start_dash_download(
                     let error_text = error.to_string();
                     if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
                     with_job_store(|store| {
-                        let _ = store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text));
+                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
                     });
                     return Err(error_text);
                 }
@@ -2699,7 +2755,7 @@ async fn start_dash_download(
     if *control_rx.borrow() == DownloadControl::Cancelled {
         if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
         with_job_store(|store| {
-            let _ = store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None);
+            let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
         });
         let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
         return Err("Download cancelled before it started.".into());
@@ -2711,7 +2767,7 @@ async fn start_dash_download(
         if let Some(mut stored) = store.get(&job_id).cloned() {
             stored.target_path = Some(target.to_string_lossy().to_string());
             stored.name = target.file_name().and_then(|value| value.to_str()).unwrap_or(&name).to_string();
-            let _ = store.upsert(stored);
+            let _ = note_job_store("upsert", store.upsert(stored));
         }
     });
     // Keep a second receiver alive in the task until the outcome is
@@ -2741,7 +2797,7 @@ async fn start_dash_download(
                 let (downloaded, total, percent) = (progress.downloaded, progress.total, progress.percent);
                 let (segments_done, segments_total) = (progress.segments_done, progress.segments_total);
                 with_job_store(|store| {
-                    let _ = store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total);
+                    let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
                 let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
@@ -2856,7 +2912,7 @@ async fn start_ytdlp_download(
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = Some(format_selector.clone());
     with_job_store(|store| {
-        let _ = store.start_job(record);
+        let _ = note_job_store("start_job", store.start_job(record));
     });
     let session = job_session(&job_id);
     let transition_rx = control_rx.clone();
@@ -2879,7 +2935,7 @@ async fn start_ytdlp_download(
                 let (downloaded, total, percent) = (progress.downloaded, progress.total, progress.percent);
                 let (segments_done, segments_total) = (progress.segments_done, progress.segments_total);
                 with_job_store(|store| {
-                    let _ = store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total);
+                    let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
                 let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
@@ -3047,6 +3103,21 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
     let mut jobs = Vec::new();
     while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") { continue; }
+        // M-23: a dismissed job's state file can reappear after the
+        // delete — a companion state save already in flight when the
+        // dismiss deleted the file. The poll must not mirror it back
+        // into the queue, or the delete silently un-deletes itself.
+        // The id is the file stem, so this skips it before any read
+        // or rewrite; the stale-prune below removes its store row.
+        if entry
+            .path()
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(native_dismissed)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let content = match tokio::fs::read_to_string(entry.path()).await {
             Ok(content) => content,
             Err(_) => continue,
@@ -3056,33 +3127,25 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
             let updated = job.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() as u64;
-            // The companion refreshes active, paused and retryable jobs every
-            // ten seconds. A stale heartbeat means the native host has exited;
-            // direct jobs can then hand their checkpoint to the desktop engine.
-            if ["Downloading", "Paused", "Failed"].contains(&status)
-                && updated > 0 && now.saturating_sub(updated) > 45_000 {
-                job["status"] = json!("Interrupted");
-                job["detail"] = json!("Browser companion disconnected. Resume can continue the saved direct-download checkpoint.");
-                job["error"] = json!("The native host stopped before this job finished.");
-                job["updatedAt"] = json!(now);
-                // P1-24: strip the browser session from the copy written
-                // back to disk — the in-memory `job` keeps it, because
-                // the mirror upsert below needs it for a later desktop
-                // handover resume. The rewritten file is 0o600 on Unix:
-                // it lives in Downloads, next to files any app can read.
-                let mut disk_job = job.clone();
-                if let Some(object) = disk_job.as_object_mut() {
-                    object.remove("session");
-                }
-                if let Ok(bytes) = serde_json::to_vec(&disk_job) {
-                    let temporary = entry.path().with_extension("json.tmp");
-                    if tokio::fs::write(&temporary, bytes).await.is_ok() {
-                        #[cfg(unix)]
-                        let _ = tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).await;
-                        if rename_with_retry(&temporary, &entry.path()).await.is_err() {
-                            let _ = tokio::fs::remove_file(&temporary).await;
-                        }
-                    }
+            // M-24: the companion refreshes live jobs every ten
+            // seconds, but a stale heartbeat is only evidence of
+            // silence, not proof the companion exited — a suspended
+            // laptop, a loaded machine, or a companion paused >45 s
+            // produces the same signal. The poll must not rewrite the
+            // companion-owned file to `Interrupted` on silence alone:
+            // that flip made the job handover-eligible while the
+            // companion might still be writing the same target. Record
+            // the silence desktop-side only, as a derived flag on the
+            // mirrored row — the file's own status, detail, error and
+            // timestamp stay exactly as the companion wrote them, and
+            // the mirror below keeps the live state. Only the
+            // companion itself may write `Interrupted` (its disconnect
+            // path), and only that status authorises a handover; a
+            // silent job is taken over only through the explicit
+            // `handover_silent_native_download` command.
+            if native_job_is_silent(status, updated, now) {
+                if let Some(object) = job.as_object_mut() {
+                    object.insert("companionSilent".to_string(), json!(true));
                 }
             }
             jobs.push(job);
@@ -3093,7 +3156,8 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
     // the database records every job, not just desktop ones. The native
     // host owns the state files — the store only mirrors them. Rows whose
     // state file was dismissed are pruned below (only when the file is
-    // really gone; a corrupt-but-present file keeps its row).
+    // really gone; a corrupt-but-present file keeps its row) — except
+    // M-23 tombstoned rows, whose resurrected file must not keep them.
     let native_ids: Vec<String> = jobs
         .iter()
         .filter_map(|job| job.get("id").and_then(Value::as_str).map(str::to_string))
@@ -3110,9 +3174,16 @@ async fn get_native_downloads() -> Result<Vec<Value>, String> {
         }
     }
     for id in stale {
-        if !tokio::fs::try_exists(directory.join(format!("{id}.json"))).await.unwrap_or(true) {
+        // M-23: a tombstoned row is pruned even though its state file
+        // is present — the file is a resurrected write of a job the
+        // user dismissed, not a live job.
+        if native_dismissed(&id)
+            || !tokio::fs::try_exists(directory.join(format!("{id}.json")))
+                .await
+                .unwrap_or(true)
+        {
             with_job_store(|store| {
-                let _ = store.remove(&id);
+                let _ = note_job_store("remove", store.remove(&id));
             });
         }
     }
@@ -3140,7 +3211,7 @@ fn mirror_native_records(store: &mut JobStore, jobs: &[Value]) {
                     continue;
                 }
                 // A live row's session carries over when the state file
-                // has none (the host strips it from stale files) — but
+                // has none (an unauthenticated job never had one) — but
                 // never into a terminal row. A Failed job is terminal
                 // too: its row must not re-inherit the session from its
                 // live phase, or the bearer session sits in the store
@@ -3155,7 +3226,7 @@ fn mirror_native_records(store: &mut JobStore, jobs: &[Value]) {
                     record.session = existing.session.clone();
                 }
             }
-            let _ = store.upsert(record);
+            let _ = note_job_store("upsert", store.upsert(record));
         }
     }
 }
@@ -3201,6 +3272,10 @@ fn native_value_to_record(job: &Value) -> Option<JobRecord> {
         // live recording comes back as a VOD row and its target is not
         // protected from cancel/delete.
         live: job.get("live").and_then(Value::as_bool).unwrap_or(false),
+        // Native state files carry no start-time connection count; a
+        // handed-over job records its own when the dispatcher starts
+        // it, so the mirror row stays unset until then.
+        connections: None,
         origin: JobOrigin::Native,
         state,
         downloaded: job.get("downloaded").and_then(Value::as_u64).unwrap_or(0),
@@ -3247,6 +3322,38 @@ async fn get_jobs() -> Vec<JobRecord> {
     }
 }
 
+/// The last job-store write failure, if any — the read path for the
+/// in-memory record `note_job_store` keeps. The frontend can poll this
+/// after a download (or on startup) and warn that history is not being
+/// saved, instead of the failure staying invisible. `None` means no
+/// write has failed since launch.
+#[tauri::command]
+async fn get_job_store_error() -> Option<JobStoreError> {
+    last_job_store_error().lock().ok().and_then(|last| last.clone())
+}
+
+/// Read-only durability check: whether the store holds a row for this
+/// id. The start commands discard the `start_job` result, so after a
+/// start settles the frontend asks here instead — a row the store
+/// holds is durable, so the unsaved mark for it must go, while a
+/// missing row (or an unavailable store) leaves the mark in place.
+/// The check runs after the start invoke settles, and `start_job`
+/// runs synchronously inside that command before it returns, so the
+/// answer observes the start's own write.
+#[tauri::command]
+async fn job_is_saved(job_id: String) -> Result<bool, String> {
+    let mut store_available = false;
+    let mut saved = false;
+    with_job_store(|store| {
+        store_available = true;
+        saved = store.get(&job_id).is_some();
+    });
+    if !store_available {
+        return Err("The job history is not available, so the job could not be confirmed saved.".into());
+    }
+    Ok(saved)
+}
+
 /// One frontend queue item as sent by `sync_jobs` — the shape the
 /// frontend already keeps in local storage. Only rows the store does
 /// not know yet are inserted (migration for pre-Slice-5 history and for
@@ -3289,6 +3396,11 @@ struct SyncJob {
     /// playlists. Absent for rows sent by older frontends.
     #[serde(default)]
     live: bool,
+    /// Connections the job started with, when the frontend recorded
+    /// one. Carried so a row synced before its first backend start
+    /// keeps the count instead of coming back unset.
+    #[serde(default)]
+    connections: Option<usize>,
 }
 
 fn sync_job_to_record(job: SyncJob) -> JobRecord {
@@ -3339,26 +3451,54 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         detail: job.detail,
         error: job.error,
         live: job.live,
+        connections: job.connections,
         created_at_ms: if job.created_at == 0 { now } else { job.created_at },
         updated_at_ms: now,
     }
 }
 
+/// What one `sync_jobs` call managed to save: how many rows were
+/// added, and the ids the store refused. The ids matter — the
+/// frontend marks exactly those rows unsaved instead of guessing
+/// from a count, and a row the store already knows never lands in
+/// `failed`.
+#[derive(serde::Serialize)]
+struct SyncJobsResult {
+    added: usize,
+    failed: Vec<String>,
+}
+
 #[tauri::command]
-async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<usize, String> {
+async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
     let mut added = 0;
+    let mut failed = Vec::new();
+    let mut store_available = false;
     with_job_store(|store| {
+        store_available = true;
         for job in jobs {
             if store.get(&job.id).is_some() {
                 continue;
             }
+            let id = job.id.clone();
             let record = sync_job_to_record(job);
-            if store.upsert(record).is_ok() {
+            // A failed write must reach the caller: the old Ok(added)
+            // counted only successes, so a refused upsert looked like a
+            // row the store already knew and the job lived only in
+            // memory. The write itself still never breaks a download —
+            // this only reports it.
+            if note_job_store("upsert", store.upsert(record)).is_ok() {
                 added += 1;
+            } else {
+                failed.push(id);
             }
         }
     });
-    Ok(added)
+    if !store_available {
+        return Err(
+            "The job history is not available, so nothing was saved for the next startup.".into(),
+        );
+    }
+    Ok(SyncJobsResult { added, failed })
 }
 
 /// Deletes one durable row (used when the user removes a job from the
@@ -3387,9 +3527,11 @@ async fn remove_job(job_id: String) -> Result<(), String> {
     // control channel for `job_has_live_task` to see — never delete
     // them while the row is in a companion-live state;
     // `dismiss_native_download` is their removal path. Once the row
-    // is Interrupted or Cancelled the companion is gone (the poll
-    // flips it after 45 s without a heartbeat), so the M-20 delete
-    // proceeds. Dropping the row itself is fine either way.
+    // is Interrupted or Cancelled the companion is gone (the host
+    // writes Interrupted on disconnect, or the user takes a silent
+    // job over explicitly — a stale heartbeat alone never flips it),
+    // so the M-20 delete proceeds. Dropping the row itself is fine
+    // either way.
     if cancel_may_delete_target(job_is_live(&job_id), completed)
         && !job_has_live_task(&job_id)
         && !job_is_live_native(&job_id)
@@ -3400,9 +3542,25 @@ async fn remove_job(job_id: String) -> Result<(), String> {
             }
         }
     }
+    let mut store_available = false;
+    let mut remove_failed = false;
     with_job_store(|store| {
-        let _ = store.remove(&job_id);
+        store_available = true;
+        // A failed delete must reach the caller: the old Ok(()) hid
+        // it, so the UI dropped a row the backend still holds and the
+        // job came back on the next startup. A missing row is not a
+        // failure — remove() reports Ok(false) for an unknown id, and
+        // there is nothing to resurrect then.
+        if note_job_store("remove", store.remove(&job_id)).is_err() {
+            remove_failed = true;
+        }
     });
+    if !store_available {
+        return Err("The job history is not available, so the job could not be removed.".into());
+    }
+    if remove_failed {
+        return Err("The job could not be removed from the job history.".into());
+    }
     Ok(())
 }
 
@@ -3421,7 +3579,7 @@ async fn cancel_queued_job(job_id: String) -> Result<(), String> {
     with_job_store(|store| {
         match store.get(&job_id).map(|job| job.state) {
             Some(JobState::Queued) => {
-                let _ = store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None);
+                let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
             }
             Some(_) => refused = true,
             None => {}
@@ -3506,6 +3664,140 @@ async fn control_native_download(job_id: String, action: String) -> Result<(), S
     Ok(())
 }
 
+/// How long a dismiss (and a silent takeover) waits for the companion
+/// to answer a control file, and how often it re-reads the state file
+/// while waiting. The companion picks a control file up within ~250 ms
+/// (its own watcher interval), so 5 s is generous. A companion that
+/// answered recently and never confirms within the wait is plainly
+/// alive and did not stop in time — the dismiss fails instead and the
+/// job stays in the queue for a retry. A companion silent for over
+/// 45 s that never confirms is a different case (M-24): the files may
+/// go, but only with the control left on disk as a standing order.
+const NATIVE_DISMISS_WAIT: Duration = Duration::from_secs(5);
+const NATIVE_DISMISS_POLL: Duration = Duration::from_millis(100);
+
+/// A heartbeat older than this means the companion has gone silent —
+/// not that it is gone (M-24: silence is only evidence the companion
+/// has not heartbeated). The poll, the dismiss, and the silent
+/// takeover all read this one constant so the paths cannot drift
+/// apart.
+const NATIVE_COMPANION_STALE_AFTER: Duration = Duration::from_secs(45);
+
+/// Native jobs the user dismissed, by bare id. A dismiss records its
+/// id here BEFORE deleting the state file: a companion state save
+/// already in flight can land after the delete and recreate
+/// `{id}.json` — without this set the next `get_native_downloads`
+/// poll would mirror the job straight back into the queue, a delete
+/// that silently un-deletes. The poll skips tombstoned ids and prunes
+/// their store rows, so a resurrected file is inert on disk and never
+/// shown again. Entries live for the app session (like
+/// `COMPLETED_JOBS`); a restart re-mirrors a resurrected file once,
+/// and the next dismiss re-records it.
+static DISMISSED_NATIVE_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn dismissed_native_ids() -> &'static Mutex<HashSet<String>> {
+    DISMISSED_NATIVE_IDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_native_dismissed(job_id: &str) {
+    if let Ok(mut ids) = dismissed_native_ids().lock() {
+        ids.insert(job_id.to_string());
+    }
+}
+
+fn unmark_native_dismissed(job_id: &str) {
+    if let Ok(mut ids) = dismissed_native_ids().lock() {
+        ids.remove(job_id);
+    }
+}
+
+fn native_dismissed(job_id: &str) -> bool {
+    dismissed_native_ids().lock().map(|ids| ids.contains(job_id)).unwrap_or(false)
+}
+
+/// Whether a live native job's heartbeat is stale enough to treat its
+/// companion as silent. Silence is not proof the companion is gone
+/// (M-24) — only that it has not heartbeated for over
+/// `NATIVE_COMPANION_STALE_AFTER`. No `updatedAt` at all counts as
+/// fresh — the job was only just written — and a clock that puts `now`
+/// before the heartbeat never counts as stale.
+fn native_heartbeat_stale(updated_at_ms: u64, now_ms: u64) -> bool {
+    updated_at_ms > 0
+        && now_ms.saturating_sub(updated_at_ms) > NATIVE_COMPANION_STALE_AFTER.as_millis() as u64
+}
+
+/// Whether a live native job has gone quiet long enough to suspect its
+/// companion, from the facts the poll already has. Only live statuses
+/// (`Downloading`, `Paused`, `Failed`) can be silent: a terminal
+/// status needs no heartbeat, so however old its timestamp is, it is
+/// not silence. Pure so the rule is unit-testable without the desktop
+/// app: the poll annotates the mirrored row from this, and never
+/// touches the companion's file on its say-so.
+fn native_job_is_silent(status: &str, updated_at_ms: u64, now_ms: u64) -> bool {
+    ["Downloading", "Paused", "Failed"].contains(&status)
+        && native_heartbeat_stale(updated_at_ms, now_ms)
+}
+
+/// What a dismiss may do with the companion's files, decided from the
+/// facts the command has already established. `DeleteFiles` means the
+/// companion confirmed the cancel, or never owned the job — so no later
+/// companion save can resurrect it. `DeleteFilesLeaveCancel` means the
+/// companion was told to cancel but never confirmed, and its heartbeat
+/// has been silent for over 45 s: the files may go, but the cancel
+/// control file stays on disk as a standing order, so a companion that
+/// wakes later reads it and stops instead of carrying on with a job
+/// the user dismissed. `KeepFiles` means the job stays exactly as it
+/// is and the message tells the user why, so the dismiss can be
+/// retried instead of silently un-deleting itself. Pure so the rule is
+/// unit-testable without the desktop app: the command establishes the
+/// four inputs and acts on the outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeDismissDecision {
+    DeleteFiles,
+    DeleteFilesLeaveCancel,
+    KeepFiles(&'static str),
+}
+
+fn native_dismiss_decision(
+    status: Option<&str>,
+    heartbeat_stale: bool,
+    control_write_ok: bool,
+    confirmed_cancelled: bool,
+) -> NativeDismissDecision {
+    // No live owner — no state file, or a terminal status — means
+    // nothing can resurrect the job, so the files may go whatever the
+    // other inputs say.
+    let live = matches!(status, Some("Downloading") | Some("Paused") | Some("Failed"));
+    if !live {
+        return NativeDismissDecision::DeleteFiles;
+    }
+    // The companion confirmed the cancel: it stopped and removed the
+    // partial, so the files may go.
+    if confirmed_cancelled {
+        return NativeDismissDecision::DeleteFiles;
+    }
+    // The companion was never told to stop — nothing was sent, so
+    // deleting would leave a live companion writing with no standing
+    // order. Keep every file.
+    if !control_write_ok {
+        return NativeDismissDecision::KeepFiles(
+            "Could not tell the browser companion to stop this download, so it was not dismissed. Try again.",
+        );
+    }
+    // M-24: told, but no confirmation. A stale heartbeat is only
+    // evidence of silence, not proof the companion is gone — so the
+    // files may go only with the cancel left on disk as a standing
+    // order (see `DeleteFilesLeaveCancel`). A companion that answered
+    // recently is plainly alive and did not stop in time: keep the
+    // files for a retry.
+    if heartbeat_stale {
+        return NativeDismissDecision::DeleteFilesLeaveCancel;
+    }
+    NativeDismissDecision::KeepFiles(
+        "The browser download did not stop in time — it is still running, so it was not dismissed. Try again.",
+    )
+}
+
 #[tauri::command]
 async fn dismiss_native_download(job_id: String) -> Result<(), String> {
     if job_id.is_empty() || job_id.len() > 64
@@ -3514,51 +3806,104 @@ async fn dismiss_native_download(job_id: String) -> Result<(), String> {
     }
     let directory = default_download_dir().join(".native-jobs");
     let job_path = directory.join(format!("{job_id}.json"));
-    // D10: if the companion may still own this job (Downloading/Paused/
-    // Failed), its task is alive — possibly waiting in its pause/retry
-    // loop, heartbeating the state file every ten seconds. Ask it to
-    // cancel through the control file and wait until it records Cancelled
-    // before deleting the state file; deleting first would let the
-    // companion's next state save resurrect the job in the desktop queue.
-    // A heartbeat stale for more than 45 seconds means the companion is
-    // already gone (the same threshold `get_native_downloads` uses for
-    // Interrupted), so no wait is needed. Interrupted/Completed/Cancelled
-    // jobs have no live owner and their files are deleted immediately.
+    // D10 (M-23): if the companion may still own this job (Downloading/
+    // Paused/Failed), its task is alive — possibly waiting in its
+    // pause/retry loop, heartbeating the state file every ten seconds.
+    // Ask it to cancel through the control file and wait until it
+    // records Cancelled before deleting the state file; deleting first
+    // would let the companion's next state save resurrect the job in
+    // the desktop queue. The control write is CHECKED now, not
+    // ignored: if the companion was never told to stop, nothing is
+    // deleted. And if the companion never confirms within
+    // `NATIVE_DISMISS_WAIT`, the dismiss FAILS and every file stays —
+    // the job stays in the queue for a retry instead of silently
+    // un-deleting itself. M-24: a heartbeat stale for more than 45
+    // seconds is only evidence of silence, not proof the companion is
+    // gone, so a stale live job goes through the same cancel handshake
+    // instead of skipping it — the files go only if the cancel was
+    // told and the companion stayed silent through the wait, and then
+    // the cancel control file stays on disk as a standing order, so a
+    // companion that wakes later reads it and stops. Interrupted/
+    // Completed/Cancelled jobs have no live owner and their files are
+    // deleted immediately.
+    let mut decision = NativeDismissDecision::DeleteFiles;
     if let Ok(bytes) = tokio::fs::read(&job_path).await {
         if let Ok(job) = serde_json::from_slice::<Value>(&bytes) {
-            let status = job.get("status").and_then(Value::as_str).unwrap_or("");
-            if ["Downloading", "Paused", "Failed"].contains(&status) {
-                let updated = job.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default().as_millis() as u64;
-                if updated == 0 || now.saturating_sub(updated) <= 45_000 {
-                    let _ = write_native_control_file(&directory, &job_id, "cancel").await;
-                    let deadline = Instant::now() + Duration::from_secs(5);
+            let status = job.get("status").and_then(Value::as_str);
+            let updated = job.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis() as u64;
+            let stale = native_heartbeat_stale(updated, now);
+            if matches!(status, Some("Downloading") | Some("Paused") | Some("Failed")) {
+                // The companion may still own this job — live or only
+                // silent (M-24) — so it must be told, and it must
+                // confirm. A failed control write is logged and ends
+                // the cancel attempt here — the wait below only runs
+                // when the companion was actually told.
+                let control_write_ok = match write_native_control_file(&directory, &job_id, "cancel").await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("ThunderLoad dismiss: could not write cancel control for {job_id}: {error}");
+                        false
+                    }
+                };
+                let mut confirmed = false;
+                if control_write_ok {
+                    let deadline = Instant::now() + NATIVE_DISMISS_WAIT;
                     loop {
                         let cancelled = tokio::fs::read(&job_path).await.ok()
                             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                             .and_then(|job| job.get("status").and_then(Value::as_str).map(str::to_string))
                             .map(|status| status == "Cancelled")
                             .unwrap_or(false);
-                        if cancelled || Instant::now() >= deadline { break; }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if cancelled {
+                            confirmed = true;
+                            break;
+                        }
+                        if Instant::now() >= deadline { break; }
+                        tokio::time::sleep(NATIVE_DISMISS_POLL).await;
                     }
                 }
+                decision = native_dismiss_decision(status, stale, control_write_ok, confirmed);
             }
         }
     }
-    for path in [
-        directory.join(format!("{job_id}.json")),
-        directory.join(format!("{job_id}.control")),
-        directory.join(format!("{job_id}.control.tmp")),
-    ] {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error.to_string()),
+    match decision {
+        NativeDismissDecision::KeepFiles(message) => Err(message.to_string()),
+        decision => {
+            // Record the dismissal BEFORE deleting: a companion state
+            // save already in flight can recreate the file after the
+            // delete, and the poll must not mirror it back.
+            mark_native_dismissed(&job_id);
+            // M-24: a stale companion that never confirmed the cancel
+            // keeps its standing order — the control file stays on
+            // disk, so a companion that wakes later reads it and stops
+            // instead of carrying on with a dismissed job.
+            let leave_control = matches!(decision, NativeDismissDecision::DeleteFilesLeaveCancel);
+            let mut paths = vec![
+                directory.join(format!("{job_id}.json")),
+                directory.join(format!("{job_id}.control.tmp")),
+            ];
+            if !leave_control {
+                paths.push(directory.join(format!("{job_id}.control")));
+            }
+            for path in paths {
+                match tokio::fs::remove_file(path).await {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => {
+                        // The delete failed, so the job is not really
+                        // dismissed: lift the tombstone, or the poll
+                        // would hide a job whose state file is still
+                        // there and the user could never dismiss it.
+                        unmark_native_dismissed(&job_id);
+                        return Err(error.to_string());
+                    }
+                }
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Hands an interrupted native-host download over to the desktop engine:
@@ -3567,15 +3912,19 @@ async fn dismiss_native_download(job_id: String) -> Result<(), String> {
 /// file still exists.
 ///
 /// Only a job whose state file says `Interrupted` may be handed over:
-/// that status is the proof the companion no longer owns the job (the
-/// host writes it when it exits, or the poll writes it after 45 s
-/// without a heartbeat). A live companion (`Downloading`, `Paused`,
-/// `Failed`, or any other non-terminal status) still owns the job, and
-/// an unknown id has no state file at all — both are refused before
-/// anything is touched, so a refused handover never deletes the state
-/// or control files and never reports success. The frontend already
-/// gates handover to `Interrupted` rows; this is the backend enforcing
-/// the same rule as the last line of defence.
+/// that status is the proof the companion no longer owns the job — the
+/// host itself writes it when it exits (its disconnect path). The poll
+/// never writes it (M-24): a heartbeat stale for over 45 s is only
+/// evidence of silence, so a merely-silent job stays live and is
+/// refused here; taking one over needs the explicit
+/// `handover_silent_native_download` command. A live companion
+/// (`Downloading`, `Paused`, `Failed`, or any other non-terminal
+/// status) still owns the job, and an unknown id has no state file at
+/// all — both are refused before anything is touched, so a refused
+/// handover never deletes the state or control files and never reports
+/// success. The frontend already gates handover to `Interrupted` rows;
+/// this is the backend enforcing the same rule as the last line of
+/// defence.
 ///
 /// Ordering note: flipping the row before deleting the file does NOT
 /// guarantee no fresh `Native` row ever appears under the bare id. A
@@ -3592,6 +3941,71 @@ async fn dismiss_native_download(job_id: String) -> Result<(), String> {
 /// A poll already mid-flight at that exact moment can still re-insert
 /// one afterwards; the next poll prunes it because the file is gone,
 /// so the duplicate is transient at worst.
+/// Finishes a native handover once the caller has established the
+/// companion no longer owns the job: flips the durable store row to
+/// `JobOrigin::Desktop` BEFORE deleting the companion files, then
+/// sweeps a stale `Native` mirror row — the ordering
+/// `handover_native_download` has always used (see its doc comment for
+/// why the flip comes first and why the sweep exists). `leave_control`
+/// keeps `{bare_id}.control` on disk: the silent takeover uses it for
+/// a pause order the companion has not confirmed yet, so a companion
+/// that wakes later reads it and parks instead of writing the target
+/// again.
+async fn complete_native_handover(
+    job_id: &str,
+    bare_id: &str,
+    directory: &Path,
+    leave_control: bool,
+) -> Result<(), String> {
+    let job_path = directory.join(format!("{bare_id}.json"));
+    with_job_store(|store| {
+        if let Some(mut record) = store.get(job_id).or_else(|| store.get(bare_id)).cloned() {
+            let old_id = record.id.clone();
+            record.id = job_id.to_string();
+            record.origin = JobOrigin::Desktop;
+            record.state = JobState::Queued;
+            record.detail = "Recovering browser checkpoint in desktop engine".to_string();
+            record.error = None;
+            // The record is cloned as-is, so its stored browser session
+            // survives the flip — an authenticated resume needs it.
+            // The old row is removed only after the re-identified row
+            // is safely stored: if the save fails, the original row
+            // must survive, or the download is lost with no record.
+            if note_job_store("upsert", store.upsert(record)).is_ok() && old_id != job_id {
+                let _ = note_job_store("remove", store.remove(&old_id));
+            }
+        }
+    });
+    let mut paths = vec![
+        job_path.clone(),
+        directory.join(format!("{bare_id}.control.tmp")),
+    ];
+    if !leave_control {
+        paths.push(directory.join(format!("{bare_id}.control")));
+    }
+    for path in paths {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    // B-01: sweep a stale `Native` mirror row under the bare id that a
+    // concurrent poll re-inserted after the flip removed the old row
+    // (see the ordering note on `handover_native_download`). Only while
+    // the state file is still gone, and only a `Native`-origin row —
+    // the handed-over `Desktop` row under this id (bare-id caller) or
+    // under the prefixed id is never touched.
+    if !tokio::fs::try_exists(&job_path).await.unwrap_or(true) {
+        with_job_store(|store| {
+            if store.get(bare_id).map(|record| record.origin == JobOrigin::Native).unwrap_or(false) {
+                let _ = note_job_store("remove", store.remove(bare_id));
+            }
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn handover_native_download(job_id: String) -> Result<(), String> {
     let bare_id = job_id.strip_prefix("native-").unwrap_or(&job_id);
@@ -3609,47 +4023,163 @@ async fn handover_native_download(job_id: String) -> Result<(), String> {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|job| job.get("status").and_then(Value::as_str).map(str::to_string));
     thunderload_engine::native_handover_decision(status.as_deref()).map_err(str::to_string)?;
-    with_job_store(|store| {
-        if let Some(mut record) = store.get(&job_id).or_else(|| store.get(bare_id)).cloned() {
-            let old_id = record.id.clone();
-            record.id = job_id.clone();
-            record.origin = JobOrigin::Desktop;
-            record.state = JobState::Queued;
-            record.detail = "Recovering browser checkpoint in desktop engine".to_string();
-            record.error = None;
-            // The record is cloned as-is, so its stored browser session
-            // survives the flip — an authenticated resume needs it.
-            // The old row is removed only after the re-identified row
-            // is safely stored: if the save fails, the original row
-            // must survive, or the download is lost with no record.
-            if store.upsert(record).is_ok() && old_id != job_id {
-                let _ = store.remove(&old_id);
+    complete_native_handover(&job_id, bare_id, &directory, false).await
+}
+
+/// The `status` and `updatedAt` of a native state file: `(status,
+/// updated_at_ms)`, or `(None, 0)` when the file is missing,
+/// unparseable, or carries no usable status.
+async fn read_native_job_state(job_path: &Path) -> (Option<String>, u64) {
+    let job = tokio::fs::read(job_path).await.ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    match job {
+        Some(job) => (
+            job.get("status").and_then(Value::as_str).map(str::to_string),
+            job.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
+        ),
+        None => (None, 0),
+    }
+}
+
+/// Whether a silent native job may be taken over on the user's explicit
+/// say-so, decided from the facts the command has already established.
+/// `Proceed` means the job is live but its companion has been silent
+/// for over 45 s — the user, who knows whether the browser closed or
+/// crashed, is the one making the call, not the desktop guessing from
+/// silence. `Refuse` means the companion may still own the job, or
+/// there is nothing to take over. Pure so the rule is unit-testable
+/// without the desktop app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSilentHandoverDecision {
+    Proceed,
+    Refuse(&'static str),
+}
+
+fn native_silent_handover_decision(
+    status: Option<&str>,
+    heartbeat_stale: bool,
+) -> NativeSilentHandoverDecision {
+    let live = matches!(status, Some("Downloading") | Some("Paused") | Some("Failed"));
+    if !live {
+        return NativeSilentHandoverDecision::Refuse(match status {
+            Some("Interrupted") => "The browser download already stopped, so use the ordinary handover for it.",
+            Some("Completed") => "The browser download is already completed, so there is nothing to hand over.",
+            Some("Cancelled") => "The browser download was cancelled in the browser, so there is nothing to hand over.",
+            _ => "The browser download is unknown — no browser state was found for this download.",
+        });
+    }
+    // A live job whose companion answered recently is plainly still
+    // owned: silence has not even begun, so no explicit takeover may
+    // touch it.
+    if !heartbeat_stale {
+        return NativeSilentHandoverDecision::Refuse(
+            "The browser companion answered recently, so it still owns this download.",
+        );
+    }
+    NativeSilentHandoverDecision::Proceed
+}
+
+/// Takes over a browser download whose companion has gone silent, on
+/// the user's explicit say-so — the M-24 path for a job the ordinary
+/// handover must refuse. Silence alone never authorises this: the
+/// state file must show a live status (`Downloading`, `Paused`,
+/// `Failed`) with a heartbeat stale for over 45 s, and the user is the
+/// one deciding the companion is gone (they know whether the browser
+/// closed or crashed), not the desktop guessing from silence.
+///
+/// A `Downloading` job may still be writing the target, so the
+/// companion is first asked to pause through the control file and the
+/// command waits up to `NATIVE_DISMISS_WAIT` for it to record
+/// `Paused` — a running companion answers within ~250 ms (its own
+/// watcher interval). If it confirms, it has stopped writing and the
+/// takeover proceeds. If it never answers, the takeover still proceeds
+/// on the user's explicit say-so, but the pause control file is LEFT
+/// on disk as a standing order: a companion that wakes later (a
+/// suspended laptop, not a dead one) reads it before it writes again
+/// and parks instead. `Paused`/`Failed` jobs are already parked and
+/// write nothing, so no pause is needed for them. If the state file
+/// changes to anything else while waiting (the companion cancelled,
+/// finished, or marked it `Interrupted` itself), the takeover is
+/// refused and nothing is touched.
+///
+/// Residual risk, stated plainly: a companion suspended at the moment
+/// of takeover wakes with its in-memory job intact. The standing pause
+/// order stops it writing, but if something later sends it a `resume`
+/// for this id (the browser extension still lists the job), it would
+/// resume writing the same target the desktop engine is now writing.
+/// Only the user's explicit takeover of a silent job opens that
+/// window; the ordinary handover (companion-written `Interrupted`)
+/// never does.
+#[tauri::command]
+async fn handover_silent_native_download(job_id: String) -> Result<(), String> {
+    let bare_id = job_id.strip_prefix("native-").unwrap_or(&job_id);
+    if bare_id.is_empty() || bare_id.len() > 64
+        || !bare_id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') {
+        return Err("Invalid browser download identifier.".into());
+    }
+    let directory = default_download_dir().join(".native-jobs");
+    let job_path = directory.join(format!("{bare_id}.json"));
+    // The state file is the only proof of who owns this job, so read
+    // it FIRST — before the store is touched and before any file is
+    // deleted.
+    let (status, updated) = read_native_job_state(&job_path).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64;
+    let stale = native_heartbeat_stale(updated, now);
+    match native_silent_handover_decision(status.as_deref(), stale) {
+        NativeSilentHandoverDecision::Proceed => {}
+        NativeSilentHandoverDecision::Refuse(message) => return Err(message.to_string()),
+    }
+    let status = status.as_deref().unwrap_or("");
+    // A Downloading job may still be writing the target: ask the
+    // companion to pause and wait for it to record Paused. The control
+    // write is fail-closed — if the companion cannot even be told to
+    // pause, nothing is taken over.
+    let mut pause_confirmed = false;
+    if status == "Downloading" {
+        write_native_control_file(&directory, bare_id, "pause").await.map_err(|error| {
+            format!("Could not tell the browser companion to pause this download: {error}. Nothing was taken over.")
+        })?;
+        let deadline = Instant::now() + NATIVE_DISMISS_WAIT;
+        loop {
+            let (current, _) = read_native_job_state(&job_path).await;
+            match current.as_deref() {
+                Some("Paused") => {
+                    pause_confirmed = true;
+                    break;
+                }
+                Some("Downloading") => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(NATIVE_DISMISS_POLL).await;
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "The browser download changed while it was being taken over (now {other}), so nothing was taken over."
+                    ));
+                }
+                None => {
+                    return Err("The browser download record is no longer available, so nothing was taken over.".to_string());
+                }
             }
-        }
-    });
-    for path in [
-        job_path.clone(),
-        directory.join(format!("{bare_id}.control")),
-        directory.join(format!("{bare_id}.control.tmp")),
-    ] {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error.to_string()),
         }
     }
-    // B-01: sweep a stale `Native` mirror row under the bare id that a
-    // concurrent poll re-inserted after the flip removed the old row
-    // (see the ordering note above). Only while the state file is still
-    // gone, and only a `Native`-origin row — the handed-over `Desktop`
-    // row under this id (bare-id caller) or under the prefixed id is
-    // never touched.
-    if !tokio::fs::try_exists(&job_path).await.unwrap_or(true) {
-        with_job_store(|store| {
-            if store.get(bare_id).map(|record| record.origin == JobOrigin::Native).unwrap_or(false) {
-                let _ = store.remove(bare_id);
-            }
-        });
+    // The companion is silent and (for a Downloading job) either
+    // confirmed the pause or ignored it through the whole wait. The
+    // user explicitly asked for this takeover, so proceed — but if the
+    // pause was never confirmed, leave the pause control file on disk
+    // as a standing order, and tombstone the id either way, so a
+    // companion that wakes later and recreates the state file never
+    // mirrors the job back into the queue.
+    mark_native_dismissed(bare_id);
+    let leave_control = status == "Downloading" && !pause_confirmed;
+    if let Err(error) = complete_native_handover(&job_id, bare_id, &directory, leave_control).await
+    {
+        // The takeover failed partway — the tombstone would hide a job
+        // whose state file is still there, so lift it.
+        unmark_native_dismissed(bare_id);
+        return Err(error);
     }
     Ok(())
 }
@@ -3729,7 +4259,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, handover_silent_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job])
         .run(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
 }
@@ -4849,9 +5379,13 @@ mod native_host_tests {
 mod live_job_tests {
     use super::{
         cancel_may_delete_target, default_download_dir, finish_may_delete_target, job_completed,
-        job_store_completed, mark_job_completed, mirror_native_records, native_value_to_record,
-        sync_job_to_record, with_job_store, JobKind, JobRecord, JobState, JobStore, SyncJob,
-        JOB_STORE, Mutex,
+        job_store_completed, last_job_store_error, mark_job_completed, mark_native_dismissed,
+        mirror_native_records, native_dismiss_decision, native_dismissed, native_heartbeat_stale,
+        native_job_is_silent, native_silent_handover_decision, native_value_to_record,
+        note_job_store, sync_job_to_record, unmark_native_dismissed, with_job_store, JobKind,
+        JobRecord, JobState, JobStore, NativeDismissDecision, NativeSilentHandoverDecision,
+        SyncJob, JOB_STORE, Mutex, NATIVE_COMPANION_STALE_AFTER, NATIVE_DISMISS_POLL,
+        NATIVE_DISMISS_WAIT,
     };
     use serde_json::json;
 
@@ -4962,6 +5496,7 @@ mod live_job_tests {
             detail: "Paused · partial recording kept".to_string(),
             error: None,
             live: true,
+            connections: None,
         };
         let record = sync_job_to_record(live);
         assert!(
@@ -4985,6 +5520,7 @@ mod live_job_tests {
             detail: "Paused".to_string(),
             error: None,
             live: false,
+            connections: None,
         };
         assert!(
             !sync_job_to_record(vod).live,
@@ -5091,6 +5627,260 @@ mod live_job_tests {
             "the live session must survive save/load"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_store_failures_are_recorded_not_swallowed() {
+        // No failure has been recorded yet: a successful write records nothing.
+        assert!(
+            last_job_store_error().lock().unwrap().is_none(),
+            "no job-store write has run yet, so no failure can be recorded"
+        );
+        let _ = note_job_store("upsert", Ok(()));
+        assert!(
+            last_job_store_error().lock().unwrap().is_none(),
+            "a successful write must not record a failure"
+        );
+        // A failed write is recorded with its operation and error...
+        let _ = note_job_store(
+            "upsert",
+            Err::<(), std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+        );
+        let recorded = last_job_store_error()
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a failed write must be recorded");
+        assert_eq!(recorded.operation, "upsert");
+        assert!(
+            recorded.message.contains("denied"),
+            "unexpected message: {}",
+            recorded.message
+        );
+        assert!(recorded.at_ms > 0, "the record must carry a timestamp");
+        // ...and a later success does not clear it: the last failure stays
+        // visible until a newer failure replaces it.
+        let _ = note_job_store("remove", Ok(true));
+        assert_eq!(
+            last_job_store_error().lock().unwrap().as_ref().unwrap().operation,
+            "upsert",
+            "a success must not clear the last recorded failure"
+        );
+        // A real failing store, driven through `with_job_store` the way the
+        // download paths drive it: `jobs.json` under a path whose parent is
+        // a file, so every save fails and the error used to die in `let _ =`.
+        let dir = std::env::temp_dir().join(format!(
+            "thunderload-jobstore-error-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blocker"), b"not a directory").unwrap();
+        let path = dir.join("blocker").join("jobs.json");
+        let (store, _note) = JobStore::load(&path, std::time::Duration::from_secs(0));
+        let _ = JOB_STORE.set(std::sync::Mutex::new(store));
+        with_job_store(|store| {
+            let _ = note_job_store(
+                "start_job",
+                store.start_job(JobRecord::new_desktop(
+                    "t1",
+                    "f.zip",
+                    "https://example.com/f.zip",
+                    JobKind::Direct,
+                    None,
+                )),
+            );
+        });
+        let recorded = last_job_store_error()
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a failing store write through with_job_store must be recorded");
+        assert_eq!(recorded.operation, "start_job");
+        assert!(
+            !recorded.message.is_empty(),
+            "the record must carry the save error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_wait_poll_and_staleness_constants_are_pinned() {
+        // The audit found the 5 s wait / 100 ms poll untested, and the
+        // 45 s staleness threshold duplicated as a literal in two
+        // places. Pin all three so a future edit changes them
+        // deliberately, not by accident. The silent takeover shares
+        // the same wait and poll (it asks the companion the same way),
+        // so this pins its budget too.
+        assert_eq!(NATIVE_DISMISS_WAIT, std::time::Duration::from_secs(5));
+        assert_eq!(NATIVE_DISMISS_POLL, std::time::Duration::from_millis(100));
+        assert_eq!(NATIVE_COMPANION_STALE_AFTER, std::time::Duration::from_secs(45));
+    }
+
+    #[test]
+    fn dismiss_heartbeat_staleness_matches_the_poll_rule() {
+        // No updatedAt at all counts as fresh — the job was only just
+        // written, so the companion cannot already be gone.
+        assert!(!native_heartbeat_stale(0, 1_000_000));
+        // Exactly at the threshold is still fresh; one millisecond
+        // past it is silent — the same boundary the poll uses for its
+        // companion-silent annotation. Silence is not proof the
+        // companion is gone (M-24), only that it has not heartbeated.
+        assert!(!native_heartbeat_stale(1_000_000, 1_000_000 + 45_000));
+        assert!(native_heartbeat_stale(1_000_000, 1_000_000 + 45_001));
+        // A clock that puts now before the heartbeat never counts as
+        // stale.
+        assert!(!native_heartbeat_stale(1_000_000, 999_000));
+    }
+
+    #[test]
+    fn dismiss_deletes_only_when_told_and_confirmed_or_silent() {
+        // The rule, row by row. A live companion that was told and
+        // confirmed may be deleted.
+        for status in ["Downloading", "Paused", "Failed"] {
+            assert_eq!(
+                native_dismiss_decision(Some(status), false, true, true),
+                NativeDismissDecision::DeleteFiles,
+                "a live {status} job whose companion confirmed the cancel must be deletable"
+            );
+        }
+        // M-23, first half: the control write failed, so the companion
+        // was never told — deleting would let its next save resurrect
+        // the job. The dismiss must keep every file and say so.
+        assert!(
+            matches!(
+                native_dismiss_decision(Some("Downloading"), false, false, false),
+                NativeDismissDecision::KeepFiles(message) if message.contains("Could not tell")
+            ),
+            "a dismiss whose control write failed must keep the state file"
+        );
+        // M-23, second half: told, but the companion never confirmed
+        // within the wait — same outcome, the files stay.
+        assert!(
+            matches!(
+                native_dismiss_decision(Some("Paused"), false, true, false),
+                NativeDismissDecision::KeepFiles(message) if message.contains("did not stop in time")
+            ),
+            "a dismiss whose companion never confirmed must keep the state file"
+        );
+        // M-24: a stale heartbeat is only evidence of silence, not
+        // proof the companion is gone — so a stale job whose companion
+        // was never told keeps its files just like a fresh one. The
+        // old rule (stale means deletable without a cancel) is gone.
+        assert!(
+            matches!(
+                native_dismiss_decision(Some("Downloading"), true, false, false),
+                NativeDismissDecision::KeepFiles(message) if message.contains("Could not tell")
+            ),
+            "a stale job whose companion was never told must keep the state file — silence is not proof it is gone"
+        );
+        // M-24: told, silent through the whole wait — the files may
+        // go, but ONLY with the cancel left on disk as a standing
+        // order, so a companion that wakes later reads it and stops.
+        for status in ["Downloading", "Paused", "Failed"] {
+            assert_eq!(
+                native_dismiss_decision(Some(status), true, true, false),
+                NativeDismissDecision::DeleteFilesLeaveCancel,
+                "a live {status} job told to cancel but silent through the wait must be deletable only with the cancel left on disk"
+            );
+        }
+        // No live owner — missing file, or a terminal status — means
+        // nothing can resurrect the job, whatever the other inputs say.
+        for status in [None, Some("Interrupted"), Some("Completed"), Some("Cancelled"), Some("")] {
+            assert_eq!(
+                native_dismiss_decision(status, false, false, false),
+                NativeDismissDecision::DeleteFiles,
+                "a job with status {status:?} has no live owner and must be deletable"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_job_is_flagged_not_flipped() {
+        // M-24: silence is only evidence the companion has not
+        // heartbeated. A live job past the threshold is silent; a
+        // fresh one is not; a terminal job never is, however old its
+        // heartbeat.
+        assert!(native_job_is_silent("Downloading", 1_000_000, 1_000_000 + 45_001));
+        assert!(native_job_is_silent("Paused", 1_000_000, 1_000_000 + 45_001));
+        assert!(native_job_is_silent("Failed", 1_000_000, 1_000_000 + 45_001));
+        assert!(!native_job_is_silent("Downloading", 1_000_000, 1_000_000 + 45_000));
+        assert!(!native_job_is_silent("Downloading", 0, 1_000_000));
+        assert!(!native_job_is_silent("Completed", 1_000_000, 1_000_000 + 45_001));
+        assert!(!native_job_is_silent("Interrupted", 1_000_000, 1_000_000 + 45_001));
+        assert!(!native_job_is_silent("Cancelled", 1_000_000, 1_000_000 + 45_001));
+        // And the mirror keeps the live state for a silent job: the
+        // store row must never become Interrupted on silence alone, or
+        // the job would look handover-eligible while the companion may
+        // still own it.
+        let silent = json!({"id": "n-silent", "kind": "direct", "status": "Downloading", "url": "https://example.test/file.bin", "targetPath": "/tmp/file.bin", "updatedAt": 1_000_000, "companionSilent": true});
+        let record = native_value_to_record(&silent).expect("a silent native row must convert");
+        assert_eq!(
+            record.state,
+            JobState::Downloading,
+            "a silent-but-live job must mirror as live, never Interrupted"
+        );
+    }
+
+    #[test]
+    fn silent_handover_needs_silence_and_an_explicit_call() {
+        // M-24: only a live job whose companion has been silent for
+        // over 45 s may be taken over this way — and only because the
+        // user explicitly asked, never on the desktop's say-so.
+        for status in ["Downloading", "Paused", "Failed"] {
+            assert_eq!(
+                native_silent_handover_decision(Some(status), true),
+                NativeSilentHandoverDecision::Proceed,
+                "a silent {status} job may be taken over on the user's explicit say-so"
+            );
+            assert!(
+                matches!(
+                    native_silent_handover_decision(Some(status), false),
+                    NativeSilentHandoverDecision::Refuse(message) if message.contains("answered recently")
+                ),
+                "a live {status} job with a fresh heartbeat must be refused"
+            );
+        }
+        // Interrupted already has its own handover path; everything
+        // else has nothing to take over.
+        assert!(
+            matches!(
+                native_silent_handover_decision(Some("Interrupted"), true),
+                NativeSilentHandoverDecision::Refuse(message) if message.contains("ordinary handover")
+            ),
+            "an Interrupted job must go through the ordinary handover, not the silent one"
+        );
+        for status in [None, Some("Completed"), Some("Cancelled"), Some("")] {
+            assert!(
+                matches!(
+                    native_silent_handover_decision(status, true),
+                    NativeSilentHandoverDecision::Refuse(_)
+                ),
+                "a job with status {status:?} must be refused even when silent"
+            );
+        }
+    }
+
+    #[test]
+    fn dismissed_ids_are_remembered_and_can_be_lifted() {
+        // A unique id: the tombstone set is process-wide and tests run
+        // in parallel, so no other test may observe this entry.
+        let id = format!("dismiss-test-{}", std::process::id());
+        assert!(!native_dismissed(&id));
+        assert!(!native_dismissed("some-other-id"));
+        mark_native_dismissed(&id);
+        assert!(
+            native_dismissed(&id),
+            "a dismissed id must be remembered for the session"
+        );
+        assert!(!native_dismissed("some-other-id"));
+        // Lifted again (the failed-delete path in the command): the id
+        // must stop being treated as dismissed.
+        unmark_native_dismissed(&id);
+        assert!(!native_dismissed(&id));
     }
 }
 
