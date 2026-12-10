@@ -204,6 +204,7 @@
       '.p-head,.p-progress,.p-connect{flex:none}',
       '.p-scroll{overflow-y:auto;min-height:0}',
       '.p-q{pointer-events:none;flex:none;padding:2px 6px;border:1px solid #1e293b;border-radius:4px;background:#0b1220;color:#aebdce;font:600 10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
+      '.p-size{pointer-events:none;flex:none;color:#8b9eb2;font:500 11px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;white-space:nowrap}',
       '.p-connect{pointer-events:auto;display:block;width:100%;min-height:30px;margin-top:10px;padding:0 12px;border:1px solid #30d158;border-radius:8px;background:transparent;color:#7ee2a0;font:600 12px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer}',
       '.p-connect:hover{background:rgba(48,209,88,.15)}',
       '.p-connect:disabled{opacity:.5;cursor:wait}',
@@ -595,6 +596,13 @@
     download.textContent = "Download";
     download.addEventListener("click", () => startDownload({ ...panelPrimary, selectedVariant: variant }, target));
     row.append(label);
+    const sizeLabel = variantSizeLabel(variant);
+    if (sizeLabel) {
+      const size = document.createElement("span");
+      size.className = "p-size";
+      size.textContent = sizeLabel;
+      row.append(size);
+    }
     if (isBest) {
       const best = document.createElement("span");
       best.className = "p-best";
@@ -767,6 +775,17 @@
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
     if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
     return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
+  }
+
+  // Size next to a quality row: the engine's byte count when it knows
+  // one ("~" when it estimated it from bitrate x duration), the
+  // bitrate when it does not, nothing when it knows neither. Same
+  // rule as the popup's variantSizeLabel, formatted with the panel's
+  // own formatBytes.
+  function variantSizeLabel(variant) {
+    if (variant?.sizeBytes) return (variant.sizeEstimated ? "~" : "") + formatBytes(variant.sizeBytes);
+    if (variant?.bandwidth) return Math.round(variant.bandwidth / 1000) + " kbps";
+    return "";
   }
 
   function progressText(state) {
@@ -1019,6 +1038,13 @@
     download.textContent = "Download";
     download.addEventListener("click", () => startYtDlpDownload(variant, target));
     row.append(label);
+    const sizeLabel = variantSizeLabel(variant);
+    if (sizeLabel) {
+      const size = document.createElement("span");
+      size.className = "p-size";
+      size.textContent = sizeLabel;
+      row.append(size);
+    }
     if (isBest) {
       const best = document.createElement("span");
       best.className = "p-best";
@@ -1303,9 +1329,16 @@
     button.disabled = true;
     setPanelRowButtonsDisabled(true);
     try {
-      const formatSelector = variant.audioRepresentationId
-        ? variant.representationId + "+" + variant.audioRepresentationId
-        : variant.representationId;
+      // The engine's formatSelector already carries the fallback
+      // chain (picked format / same height / best), the same chain
+      // the popup uses, so a probed format that vanishes on the
+      // download run degrades instead of failing. Older variants
+      // without it fall back to the plain
+      // representationId+audio build.
+      const formatSelector = variant.formatSelector
+        || (variant.audioRepresentationId
+          ? variant.representationId + "+" + variant.audioRepresentationId
+          : variant.representationId);
       const filename = panelYtDlp?.title ? panelYtDlp.title + ".mp4" : "video.mp4";
       // X7: background waits 30 s for a native call; 45 s here.
       const result = await sendMessageTimeout({

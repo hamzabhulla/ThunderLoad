@@ -222,21 +222,31 @@ function ensureNativePort() {
       timedOutRequestIds.delete(message.id);
       return;
     }
-    if (message && message.id === "unknown" && message.ok === false && typeof message.error === "string" && pendingRequests.size) {
-      // Group 5: the host answers a malformed frame with id
-      // "unknown" (native-host reader), which matches no pending
-      // request, so the caller waited out the 30 s timeout while
-      // the host had already answered. Frames are processed in
-      // order, so the malformed frame was the in-flight request:
-      // resolve the oldest pending request with the host's error.
-      const oldestId = pendingRequests.keys().next().value;
-      const resolveOldest = pendingRequests.get(oldestId);
-      pendingRequests.delete(oldestId);
-      clearTimeout(pendingRequestTimers.get(oldestId));
-      pendingRequestTimers.delete(oldestId);
-      resolveOldest(message);
-      return;
-    }
+    // M-32: a host reply with id "unknown" is NEVER resolved
+    // against a pending request. The host sends it when a frame
+    // it received was malformed (native-host reader), and the
+    // frame carries no id, so the extension cannot tell which
+    // request it belonged to. The old code resolved the oldest
+    // pending request on the assumption that frames are processed
+    // in order, but with two or more requests in flight (popup
+    // scan + panel inspect + intercept retry routinely overlap)
+    // the malformed frame may belong to a different request: the
+    // wrong caller got the error and the real caller waited out
+    // its full timeout. That holds with exactly one request
+    // pending too: a request that already timed out may be the
+    // malformed one, and its "unknown" reply may arrive after a
+    // new request was posted, so even "only one pending" is a
+    // guess, not an attribution. The frame is left unassigned on
+    // purpose: it falls through below and is broadcast as a
+    // NATIVE_EVENT, so the popup shows the host's own error, and
+    // every pending request still resolves by its own id or its
+    // own timeout. Failing every pending request would be wrong
+    // as well: a malformed frame keeps the host stream in sync
+    // and the host reads on, so the other in-flight replies still
+    // arrive with their real ids; only a fatal frame error shuts
+    // the host down, and that already rejects all pending via
+    // onDisconnect. No new matching heuristic replaces the old
+    // one — there is nothing in the frame to match on.
     if (message && message.id && pendingRequests.has(message.id)) {
       const resolve = pendingRequests.get(message.id);
       pendingRequests.delete(message.id);
