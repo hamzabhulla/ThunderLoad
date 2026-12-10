@@ -18,7 +18,8 @@ type GrabResult = { items: GrabItem[]; truncated: boolean; pagesVisited?: number
 // reads it. (It was declared and never read.)
 type Progress = { downloaded: number; total?: number; percent?: number; segments_done?: number; segments_total?: number };
 type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; source?: "native"; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number };
-type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean };
+type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number };
+type SyncJobsResult = { added: number; failed: string[] };
 
 const HISTORY_KEY = "thunderload.history.v2";
 // The v2 history key was never a user choice: the v1 control was
@@ -275,7 +276,11 @@ function storedJobToItem(row: StoredJob): Item {
     // Restore the live flag, or a live row re-seeded from the durable
     // store loses live routing and takes the VOD start path, which
     // rejects live playlists.
-    live: row.live ? true : undefined
+    live: row.live ? true : undefined,
+    // Restore the recorded start-time connection count, or a resume
+    // after an app restart silently takes the live setting instead
+    // of the count the job started with.
+    connections: row.connections
   };
 }
 function itemToSyncJob(item: Item) {
@@ -288,7 +293,11 @@ function itemToSyncJob(item: Item) {
     error: item.error ?? null,
     // Carry the live flag when syncing to the durable store, or a live
     // row loses it and comes back as VOD.
-    live: item.live ?? false
+    live: item.live ?? false,
+    // Carry the recorded start-time count when syncing to the
+    // durable store, or a row synced before its first backend start
+    // comes back without one.
+    connections: item.connections ?? null
   };
 }
 function pageInfo(page: Page) {
@@ -369,6 +378,73 @@ export default function App() {
   const [variants, setVariants] = useState<Variant[]>([]);
   const [inspecting, setInspecting] = useState(false);
   const [notice, setNotice] = useState("Ready.");
+  // M-27: ids the durable store refused to save. A durable-store
+  // write must never fail silently: sync_jobs reports the ids it
+  // could not save and remove_job rejects when the row could not be
+  // dropped, so every caller below awaits the write and names the
+  // failure instead of fire-and-forget. The mark lives in state, not
+  // on the item, so it is never persisted as the row's own detail or
+  // error. The mark is not permanent: it is cleared the moment a
+  // later durable write for the id is confirmed — a sync_jobs call
+  // that does not report the id failed, or a start whose row the
+  // store confirms it holds (see syncJobs and
+  // clearUnsavedIfSaved). Until then the badge is honest: the job
+  // genuinely will not survive a restart.
+  const [unsavedIds, setUnsavedIds] = useState<string[]>([]);
+  function markUnsaved(ids: string[]) {
+    setUnsavedIds((current) => [...current, ...ids.filter((id) => !current.includes(id))]);
+  }
+  // M-27: the other half of markUnsaved. Only ever called with ids a
+  // durable write has just confirmed — never on assumption — so a
+  // cleared mark means the store holds the row.
+  function clearUnsaved(ids: string[]) {
+    if (!ids.length) return;
+    setUnsavedIds((current) => current.filter((id) => !ids.includes(id)));
+  }
+  // The badge hides while the job is in flight (Downloading, Pausing,
+  // Cancelling): a start settles the mark through clearUnsavedIfSaved
+  // below, so by the time the job rests the badge only shows when the
+  // store genuinely lacks the row.
+  function isUnsaved(item: Item) {
+    return unsavedIds.includes(item.id) && !["Downloading", "Pausing", "Cancelling"].includes(item.status);
+  }
+  // M-27: one sync_jobs call with its failure detected, never
+  // swallowed. Returns the ids the store refused (all of them when
+  // the command itself rejects); an empty return means every job is
+  // durable. Callers await this instead of fire-and-forget,
+  // following the cancel_queued_job pattern, and name the failure in
+  // the notice.
+  async function syncJobs(jobs: Item[]): Promise<string[]> {
+    try {
+      const result = await invoke<SyncJobsResult>("sync_jobs", { jobs: jobs.map(itemToSyncJob) });
+      if (result.failed.length) markUnsaved(result.failed);
+      // A row the store already knows is skipped, never reported
+      // failed, so an id absent from `failed` after a successful call
+      // is durable — either this call just saved it or the store
+      // already held it. Clear the mark for exactly those ids: a
+      // failed add-time sync is superseded by this confirmed write.
+      clearUnsaved(jobs.map((item) => item.id).filter((id) => !result.failed.includes(id)));
+      return result.failed;
+    } catch {
+      const ids = jobs.map((item) => item.id);
+      markUnsaved(ids);
+      return ids;
+    }
+  }
+  // M-27: a start supersedes a failed add-time sync — start_job
+  // upserts the row — but the start commands discard the store
+  // result, so a resolved start alone proves nothing about the
+  // write. Ask the store whether it holds the row and clear the mark
+  // only on a yes. A no, or a refused check, leaves the mark: the
+  // badge stays honest then, the job genuinely will not survive a
+  // restart.
+  async function clearUnsavedIfSaved(jobId: string) {
+    try {
+      if (await invoke<boolean>("job_is_saved", { jobId })) clearUnsaved([jobId]);
+    } catch {
+      // Store unreachable — nothing is confirmed, leave the mark.
+    }
+  }
   const [videoNotice, setVideoNotice] = useState("");
   // Site grabber: paste-a-page-URL path. The desktop reads the page's
   // static HTML only, so `grabbed` may miss media that a login or
@@ -757,7 +833,7 @@ export default function App() {
   useEffect(() => {
     if (seededRef.current) return;
     seededRef.current = true;
-    void invoke<Array<StoredJob>>("get_jobs").then((rows) => {
+    void invoke<Array<StoredJob>>("get_jobs").then(async (rows) => {
       const stored = rows.filter((row) => row.origin !== "native").map(storedJobToItem);
       const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
       // Ids whose stored row the C1 skip below dropped. The local row
@@ -784,7 +860,17 @@ export default function App() {
       const merged = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt).map(forgetStaleSchedule);
       setItems(merged);
       const desktop = merged.filter((item) => item.source !== "native" && !skipped.has(item.id));
-      if (desktop.length) void invoke("sync_jobs", { jobs: desktop.map(itemToSyncJob) }).catch(() => {});
+      // Awaited, not fire-and-forget: a refused save must surface, or
+      // jobs from the last session live only in memory and local
+      // history and vanish on the next restart with no user signal.
+      if (desktop.length) {
+        const failed = await syncJobs(desktop);
+        if (failed.length) {
+          setNotice(failed.length === 1
+            ? "One job from the last session could not be saved to the job history and will not survive a restart."
+            : failed.length + " jobs from the last session could not be saved to the job history and will not survive a restart.");
+        }
+      }
     }).catch(() => {}).finally(() => setSeeded(true));
   }, []);
 
@@ -1190,12 +1276,21 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // inspector shows the job's own value, not the live setting.
           setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections } : entry));
         } else {
+          // A resumed direct download keeps the connections it started
+          // with — the live setting applies to a fresh start only.
+          // start_download records the start-time count in the
+          // durable store, so a resume after an app restart reuses it
+          // instead of the current setting; a job started before its
+          // connections were recorded (item.connections unset) falls
+          // back to the live setting, as before, and that start
+          // records it.
+          const startConnections = item.connections ?? connections;
           const targetPath = await invoke<string>("start_download", {
-            jobId: item.id, url: item.url, filename: item.name, targetPath: item.targetPath || null, connections, scheduledAt: null
+            jobId: item.id, url: item.url, filename: item.name, targetPath: item.targetPath || null, connections: startConnections, scheduledAt: null
           });
           // Remember the connections this job started with, so the
           // inspector shows the job's own value, not the live setting.
-          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections: startConnections } : entry));
         }
       } catch (error) {
         // P1-19: the backend aborted a start whose Cancel landed
@@ -1210,6 +1305,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // C1/C2: the start settled (target landed or failed) — the id
         // leaves the in-flight set so cancel() routes by status again.
         startingIds.current.delete(item.id);
+        // M-27: the start settled too, so ask the store whether the
+        // row landed — a start whose start_job upsert succeeded clears
+        // the unsaved mark, one whose write failed (or never ran)
+        // leaves it. Runs on every settle path, including the
+        // cancelled-before-start return in the catch above.
+        await clearUnsavedIfSaved(item.id);
       }
     });
   }, [items, parallel, connections, scheduleTick, seeded]);
@@ -1352,13 +1453,22 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     setItems((current) => [...current, item]);
     // Record the queued job in the durable store immediately, so it
     // survives a restart even if it never gets a download slot before
-    // the app closes.
-    void invoke("sync_jobs", { jobs: [itemToSyncJob(item)] }).catch(() => {});
-    setNotice(scheduledAt ? "Added to queue. Registering scheduled wake…" : "Added to queue.");
+    // the app closes. Awaited, not fire-and-forget: a failed save
+    // must surface, or the job lives only in memory and vanishes on
+    // restart with no user signal. A failed save also keeps the
+    // notice: a registered wake must not overwrite it.
+    const saveFailed = (await syncJobs([item])).includes(item.id);
+    if (saveFailed) {
+      setNotice("Added to queue, but the job could not be saved to the job history and will not survive a restart.");
+    } else {
+      setNotice(scheduledAt ? "Added to queue. Registering scheduled wake…" : "Added to queue.");
+    }
     if (scheduledAt && scheduledFor) {
       void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: scheduledFor })
-        .then((status) => setNotice(status))
-        .catch((error) => setNotice("Queued locally, but a scheduled wake task could not be registered: " + String(error)));
+        .then((status) => { if (!saveFailed) setNotice(status); })
+        .catch((error) => setNotice(saveFailed
+          ? "Added to queue, but the job could not be saved to the job history and a scheduled wake task could not be registered."
+          : "Queued locally, but a scheduled wake task could not be registered: " + String(error)));
     }
     // The Add-dialog inputs are cleared only when this add came from the
     // dialog's own submit (clearForm). Retry, grabber, subtitle and
@@ -1443,8 +1553,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // so a selection pointing at the old id would find nothing
         // and the inspector would close — carry it to the new id.
         setSelectedId((current) => current === item.id ? bareId : current);
-        void invoke("sync_jobs", { jobs: [itemToSyncJob(recovered)] }).catch(() => {});
-        setNotice("Browser checkpoint moved to the desktop queue.");
+        // Awaited, not fire-and-forget: a failed save must surface,
+        // or the recovered row lives only in memory and vanishes on
+        // restart with no user signal.
+        const saveFailed = (await syncJobs([recovered])).includes(recovered.id);
+        setNotice(saveFailed
+          ? "Browser checkpoint moved to the desktop queue, but it could not be saved to the job history and will not survive a restart."
+          : "Browser checkpoint moved to the desktop queue.");
         return;
       }
       if (!item.targetPath) { retry(item); return; }
@@ -1632,9 +1747,20 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       await invoke("cancel_download", { jobId: item.id, targetPath: item.targetPath }).catch(() => {});
     }
     // Drop the durable row too, or a removed job would be re-seeded from
-    // the database on the next startup.
+    // the database on the next startup. Awaited: if the store refuses
+    // the delete, the row stays in the queue with the failure named, or
+    // the UI would claim the job is gone while the backend still has it.
     if (item?.source !== "native") {
-      void invoke("remove_job", { jobId: id }).catch(() => {});
+      try {
+        await invoke("remove_job", { jobId: id });
+      } catch (error) {
+        setItems((current) => current.map((entry) => entry.id === id
+          ? { ...entry, error: "Could not remove from the job history, it will return on the next startup" }
+          : entry));
+        setNotice("Could not remove \"" + (item?.name || id) + "\" from the job history: " + String(error));
+        release();
+        return;
+      }
     }
     // The job is gone: its rate sample must not linger and skew the
     // status-bar aggregate.
@@ -1668,11 +1794,24 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     await Promise.all(finished.filter((item) => item.source === "native")
       .map((item) => invoke("dismiss_native_download", { jobId: item.id.replace(/^native-/, "") }).catch(() => {})));
     // Drop the durable rows too, or cleared jobs would be re-seeded from
-    // the database on the next startup.
-    await Promise.all(finished.filter((item) => item.source !== "native")
-      .map((item) => invoke("remove_job", { jobId: item.id }).catch(() => {})));
-    finished.forEach((item) => speedSamples.current.delete(item.id));
-    setItems((current) => current.filter((item) => item.status !== "Completed" && item.status !== "Cancelled"));
+    // the database on the next startup. A row whose delete fails stays
+    // in the queue with the failure named, or the UI would claim it is
+    // gone while the backend still has it.
+    const removed = await Promise.all(finished.filter((item) => item.source !== "native")
+      .map((item) => invoke("remove_job", { jobId: item.id })
+        .then(() => ({ id: item.id, ok: true as const }))
+        .catch(() => ({ id: item.id, ok: false as const }))));
+    const failedIds = new Set(removed.filter((entry) => !entry.ok).map((entry) => entry.id));
+    if (failedIds.size) {
+      setItems((current) => current.map((entry) => failedIds.has(entry.id)
+        ? { ...entry, error: "Could not remove from the job history, it will return on the next startup" }
+        : entry));
+      setNotice(failedIds.size === 1
+        ? "One finished job could not be removed from the job history and will return on the next startup."
+        : failedIds.size + " finished jobs could not be removed from the job history and will return on the next startup.");
+    }
+    finished.forEach((item) => { if (!failedIds.has(item.id)) speedSamples.current.delete(item.id); });
+    setItems((current) => current.filter((item) => (item.status !== "Completed" && item.status !== "Cancelled") || failedIds.has(item.id)));
   }
   // Inspect a YouTube/social page with yt-dlp and list its formats as
   // variants (kind "ytdlp", representationId = format id). A missing
@@ -2115,7 +2254,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         const speed = speedCell(item);
         const eta = etaCell(item);
         return <tr key={item.id} className={"dl-row" + (selectedId === item.id ? " selected" : "")} onClick={() => { setSelectedId(item.id); setInspectorTab("overview"); }} tabIndex={0} onContextMenu={(event) => { event.preventDefault(); setSelectedId(item.id); setInspectorTab("overview"); setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 230), id: item.id }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedId(item.id); setInspectorTab("overview"); } }}>
-          <td className="col-name"><span className="dl-name" title={item.name}>{item.name}</span><span className="dl-sub" title={item.url}>{hostOf(item.url) || item.kind}</span>{item.error && <span className="error-text">{item.error}</span>}</td>
+          <td className="col-name"><span className="dl-name" title={item.name}>{item.name}</span><span className="dl-sub" title={item.url}>{hostOf(item.url) || item.kind}</span>{item.error && <span className="error-text">{item.error}</span>}{isUnsaved(item) && <span className="error-text">Not saved to job history, will not survive a restart</span>}</td>
           <td className="col-progress"><div className="progress"><span style={{ width: item.percent + "%" }} /></div><span className="dl-percent">{item.percent}%</span></td>
           <td className="col-num">{item.total ? bytes(item.downloaded) + " / " + bytes(item.total) : item.downloaded ? bytes(item.downloaded) : "–"}</td>
           <td className={"col-num" + (speed === "–" ? " muted" : "")}>{speed}</td>
@@ -2168,6 +2307,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           {item.scheduledAt && <div><dt>Scheduled for</dt><dd>{new Date(item.scheduledAt).toLocaleString()}</dd></div>}
           <div><dt>Resume capability</dt><dd>{item.live ? "No — live recording, Pause is terminal" : item.targetPath && ["Paused", "Failed", "Interrupted", "Queued"].includes(item.status) ? "Yes — checkpoint saved" : item.targetPath ? "Partial data on disk — a checkpoint is saved when the transfer pauses" : "No"}</dd></div>
           {item.error && <div><dt>Error</dt><dd className="error-text">{item.error}</dd></div>}
+          {isUnsaved(item) && <div><dt>Job history</dt><dd className="error-text">Not saved, this job will not survive a restart</dd></div>}
         </dl>
         <p className="inspector-detail">{item.detail}</p>
         <div className="inspector-actions">{actionButtons(item)}</div>
@@ -2182,11 +2322,11 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       </div>}
       {inspectorTab === "segments" && <div className="inspector-body">
         <dl className="kv">
-          <div><dt>Connections</dt><dd>{item.connections !== undefined ? item.connections + " per file" : connections + " per file (current setting — this job started before its connections were recorded)"}</dd></div>
+          <div><dt>Connections</dt><dd>{item.connections !== undefined ? item.connections + " per file" : connections + " per file (current setting — no start count recorded for this job)"}</dd></div>
           <div><dt>Segments</dt><dd>{item.segmentsDone !== undefined && item.segmentsTotal !== undefined ? item.segmentsDone + " of " + item.segmentsTotal + " done" : "This transfer does not report per-segment progress."}</dd></div>
           <div><dt>Downloaded</dt><dd>{bytes(item.downloaded)}{item.total ? " of " + bytes(item.total) : ""}</dd></div>
         </dl>
-        <p className="footnote">Connections are the ones this job started with. New jobs use Settings → Connections per file. Segment counts show while a segmented transfer runs; a transfer that does not report segments says so above.</p>
+        <p className="footnote">Connections are the ones this job last started with — a resumed direct download keeps the count it started with when one was recorded, while an HLS/DASH resume uses the current setting. A job with no recorded count resumes at the current setting. New jobs use Settings → Connections per file. Segment counts show while a segmented transfer runs; a transfer that does not report segments says so above.</p>
       </div>}
       {inspectorTab === "activity" && <div className="inspector-body">
         <ul className="activity-list">
@@ -2400,7 +2540,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
 
         {page === "settings" && <section className="panel settings-panel">
           <div className="settings-section"><div><h2>Transfer behaviour</h2><p>Saved locally. Applies to new downloads.</p></div>
-            <label className="setting-row"><span><strong>Connections per file</strong><small>Parallel connections per file, for direct, HLS and DASH downloads. Applies to new downloads; a resumed direct download keeps the connections it started with; HLS/DASH resumes use the current setting.</small></span><select className="select-field" value={connections} onChange={(event) => setConnections(Number(event.target.value))}>{[1, 2, 4, 8, 16].map((n) => <option key={n} value={n}>{n} {n === 1 ? "connection" : "connections"}</option>)}</select></label>
+            <label className="setting-row"><span><strong>Connections per file</strong><small>Parallel connections per file, for direct, HLS and DASH downloads. Applies to new downloads; a resumed direct download keeps the connections it started with, when one was recorded — a job with no recorded count resumes at the current setting; HLS/DASH resumes use the current setting.</small></span><select className="select-field" value={connections} onChange={(event) => setConnections(Number(event.target.value))}>{[1, 2, 4, 8, 16].map((n) => <option key={n} value={n}>{n} {n === 1 ? "connection" : "connections"}</option>)}</select></label>
             <label className="setting-row"><span><strong>Simultaneous downloads</strong></span><select className="select-field" value={parallel} onChange={(event) => setParallel(Number(event.target.value))}>{[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} {n === 1 ? "download" : "downloads"}</option>)}</select></label>
             <label className="setting-row"><span><strong>Speed limit</strong><small>Applies to active direct, HLS and DASH transfers in each ThunderLoad process. Browser companion and desktop share this saved setting; each process enforces its own aggregate cap. Zero means unlimited.</small></span><select className="select-field" value={speedLimit} onChange={(event) => setSpeedLimit(Number(event.target.value))}>
               <option value={0}>Unlimited</option><option value={262144}>256 KB/s</option><option value={524288}>512 KB/s</option><option value={1048576}>1 MB/s</option><option value={2097152}>2 MB/s</option><option value={5242880}>5 MB/s</option><option value={10485760}>10 MB/s</option>
