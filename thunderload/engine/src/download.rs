@@ -4064,6 +4064,80 @@ mod resumable_http_tests {
     const VALIDATORLESS_IGNORE_RANGE: usize = 1;
     const VALIDATORLESS_WRONG_TOTAL: usize = 2;
 
+    /// One connection of the validator-less fixture server: read the
+    /// request, answer HEAD with headers only, otherwise answer the
+    /// ranged GET per the current mode and stream the body in 1 KiB
+    /// chunks with 12 ms sleeps.
+    fn handle_validatorless_connection(
+        mut stream: std::net::TcpStream,
+        mode: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") { break; }
+                }
+            }
+        }
+        let request = String::from_utf8_lossy(&request);
+        let mut lines = request.lines();
+        let first = lines.next().unwrap_or_default();
+        let is_head = first.starts_with("HEAD ");
+        let range = lines.find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("range").then(|| value.trim().to_string())
+        });
+        let current_mode = mode.load(Ordering::Relaxed);
+        if is_head {
+            log.lock().unwrap().push("head");
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {BODY_SIZE}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            return;
+        }
+        log.lock().unwrap().push(if range.is_some() { "get-range" } else { "get-full" });
+        let requested_start = range.as_deref()
+            .and_then(|value| value.strip_prefix("bytes="))
+            .and_then(|value| value.strip_suffix('-'))
+            .and_then(|value| value.parse::<usize>().ok());
+        let wrong_total = current_mode == VALIDATORLESS_WRONG_TOTAL && requested_start.is_some();
+        let honor_range = current_mode != VALIDATORLESS_IGNORE_RANGE && requested_start.is_some();
+        let (start, fill, status, extra) = if wrong_total {
+            (
+                requested_start.unwrap(),
+                b'B',
+                "206 Partial Content",
+                format!("Content-Range: bytes {}-{}/{}\r\n", requested_start.unwrap(), BODY_SIZE - 1, BODY_SIZE + 4096),
+            )
+        } else if honor_range {
+            (
+                requested_start.unwrap(),
+                b'A',
+                "206 Partial Content",
+                format!("Content-Range: bytes {}-{}/{BODY_SIZE}\r\n", requested_start.unwrap(), BODY_SIZE - 1),
+            )
+        } else {
+            (0, b'A', "200 OK", String::new())
+        };
+        let payload_body = vec![fill; BODY_SIZE];
+        let payload = &payload_body[start..];
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",
+            payload.len()
+        );
+        if stream.write_all(headers.as_bytes()).is_err() { return; }
+        for chunk in payload.chunks(1024) {
+            if stream.write_all(chunk).is_err() { break; }
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
     /// A server that sends neither ETag nor Last-Modified on any
     /// response, so checkpoints written against it carry no validator.
     /// `mode` selects how it answers a ranged GET: honour it (206 with
@@ -4071,7 +4145,10 @@ mod resumable_http_tests {
     /// 206 with a wrong total and different bytes. Every request is
     /// appended to `log` as "head", "get-range" or "get-full" (by the
     /// request, not the response) so a test can prove exactly which
-    /// requests the resume issued.
+    /// requests the resume issued. Each connection runs on its own
+    /// thread, like a real server: a connection whose body the client
+    /// abandons must not block the server from answering the next
+    /// request (see `handle_validatorless_connection`).
     fn spawn_validatorless_server(
     ) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<&'static str>>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4085,7 +4162,7 @@ mod resumable_http_tests {
         let thread_shutdown = shutdown.clone();
         let handle = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
+                let (stream, _) = match listener.accept() {
                     Ok(connection) => {
                         let _ = connection.0.set_nonblocking(false);
                         connection
@@ -4096,69 +4173,21 @@ mod resumable_http_tests {
                     }
                     Err(_) => break,
                 };
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                loop {
-                    match stream.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            request.extend_from_slice(&buffer[..count]);
-                            if request.windows(4).any(|window| window == b"\r\n\r\n") { break; }
-                        }
-                    }
-                }
-                let request = String::from_utf8_lossy(&request);
-                let mut lines = request.lines();
-                let first = lines.next().unwrap_or_default();
-                let is_head = first.starts_with("HEAD ");
-                let range = lines.find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("range").then(|| value.trim().to_string())
+                // One thread per connection. The previous
+                // single-threaded shape deadlocked the
+                // mismatched-total test: the client abandons the 206
+                // body unread to issue the restart GET, and on
+                // Windows/macOS the ~500 KiB body does not fit the
+                // default socket buffers, so the server blocked in
+                // write_all and never reached accept again — the
+                // restart request timed out after the 30 s read
+                // timeout. On Linux the body fits the autotuned
+                // buffers, which is why the same test passed there.
+                let thread_mode = thread_mode.clone();
+                let thread_log = thread_log.clone();
+                thread::spawn(move || {
+                    handle_validatorless_connection(stream, thread_mode, thread_log)
                 });
-                let current_mode = thread_mode.load(Ordering::Relaxed);
-                if is_head {
-                    thread_log.lock().unwrap().push("head");
-                    let headers = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {BODY_SIZE}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(headers.as_bytes());
-                    continue;
-                }
-                thread_log.lock().unwrap().push(if range.is_some() { "get-range" } else { "get-full" });
-                let requested_start = range.as_deref()
-                    .and_then(|value| value.strip_prefix("bytes="))
-                    .and_then(|value| value.strip_suffix('-'))
-                    .and_then(|value| value.parse::<usize>().ok());
-                let wrong_total = current_mode == VALIDATORLESS_WRONG_TOTAL && requested_start.is_some();
-                let honor_range = current_mode != VALIDATORLESS_IGNORE_RANGE && requested_start.is_some();
-                let (start, fill, status, extra) = if wrong_total {
-                    (
-                        requested_start.unwrap(),
-                        b'B',
-                        "206 Partial Content",
-                        format!("Content-Range: bytes {}-{}/{}\r\n", requested_start.unwrap(), BODY_SIZE - 1, BODY_SIZE + 4096),
-                    )
-                } else if honor_range {
-                    (
-                        requested_start.unwrap(),
-                        b'A',
-                        "206 Partial Content",
-                        format!("Content-Range: bytes {}-{}/{BODY_SIZE}\r\n", requested_start.unwrap(), BODY_SIZE - 1),
-                    )
-                } else {
-                    (0, b'A', "200 OK", String::new())
-                };
-                let payload_body = vec![fill; BODY_SIZE];
-                let payload = &payload_body[start..];
-                let headers = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",
-                    payload.len()
-                );
-                if stream.write_all(headers.as_bytes()).is_err() { continue; }
-                for chunk in payload.chunks(1024) {
-                    if stream.write_all(chunk).is_err() { break; }
-                    thread::sleep(Duration::from_millis(12));
-                }
             }
         });
         (format!("http://{address}/download.bin"), mode, log, shutdown, handle)
