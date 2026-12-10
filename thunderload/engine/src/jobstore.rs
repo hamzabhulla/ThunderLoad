@@ -136,6 +136,81 @@ pub enum JobOrigin {
     Native,
 }
 
+/// How a scheduled download repeats (M-11). `None` on the row means
+/// the existing one-shot behaviour: fire once at `scheduled_at_ms`
+/// and never again. Serialized lowercase ("daily" / "weekly") so the
+/// frontend passes the same words back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recurrence {
+    Daily,
+    Weekly,
+}
+
+/// Milliseconds in one day. Recurrence math works in whole days
+/// anchored to UTC: a daily series fires at the same UTC time of day,
+/// a weekly series on the same UTC weekday. In a zone with daylight
+/// saving the local fire time shifts by the DST offset on transition
+/// days — the engine has no time-zone database (and no chrono
+/// dependency), so this is the documented trade-off, not a silent
+/// bug. Zones without DST (including the user's) are unaffected.
+pub const MS_PER_DAY: u64 = 86_400_000;
+const MS_PER_WEEK: u64 = MS_PER_DAY * 7;
+
+/// Default cap on consecutive failed scheduled starts for a recurring
+/// series (M-11): when the cap is hit the series stops instead of
+/// retrying forever. `recurrence_max_retries: None` on the row means
+/// this default.
+pub const DEFAULT_RECURRENCE_MAX_RETRIES: u32 = 3;
+
+/// Weekday (0 = Sunday .. 6 = Saturday) of a day count since the Unix
+/// epoch. 1970-01-01 was a Thursday (4).
+fn weekday_of_days(days_since_epoch: u64) -> u8 {
+    ((days_since_epoch + 4) % 7) as u8
+}
+
+/// First occurrence strictly after `after_ms` on the series grid.
+/// The grid is anchored at `anchor_ms` (the first scheduled start):
+/// daily means every 24 h at the anchor's UTC time of day; weekly
+/// means the stored weekday (falling back to the anchor's weekday
+/// when it is missing or out of range) at the anchor's UTC time of
+/// day. Occurrences the app was closed for are skipped, never fired
+/// as a backlog — the result is always after `after_ms`. None only
+/// when the arithmetic overflows (an anchor near u64::MAX).
+pub fn next_occurrence(
+    recurrence: Recurrence,
+    weekday: Option<u8>,
+    anchor_ms: u64,
+    after_ms: u64,
+) -> Option<u64> {
+    let time_of_day = anchor_ms % MS_PER_DAY;
+    match recurrence {
+        Recurrence::Daily => {
+            // Before the anchor the first grid point is the anchor
+            // itself (it is the first scheduled start).
+            if after_ms < anchor_ms {
+                return Some(anchor_ms);
+            }
+            let elapsed = after_ms - anchor_ms;
+            let days = elapsed / MS_PER_DAY + 1;
+            anchor_ms.checked_add(days.checked_mul(MS_PER_DAY)?)
+        }
+        Recurrence::Weekly => {
+            let target = weekday
+                .filter(|day| *day <= 6)
+                .unwrap_or_else(|| weekday_of_days(anchor_ms / MS_PER_DAY));
+            let after_day = after_ms / MS_PER_DAY;
+            let after_weekday = weekday_of_days(after_day);
+            let delta_days = u64::from((target + 7 - after_weekday) % 7);
+            let mut candidate = (after_day + delta_days) * MS_PER_DAY + time_of_day;
+            if candidate <= after_ms {
+                candidate = candidate.checked_add(MS_PER_WEEK)?;
+            }
+            Some(candidate)
+        }
+    }
+}
+
 /// One row of the durable job database. Every field has a serde default so
 /// a row written by an older build — or hand-edited — still parses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,8 +254,32 @@ pub struct JobRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_representation_id: Option<String>,
     /// Scheduled start (ms since epoch) for a queued job, if any.
+    /// For a recurring series this is always the NEXT occurrence —
+    /// armed by `advance_schedule` when the previous one fires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at_ms: Option<u64>,
+    /// Recurrence of a scheduled download (M-11): None is the
+    /// existing one-shot behaviour. Old rows without these fields
+    /// load as one-shot (the struct-level serde default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Recurrence>,
+    /// Weekday of the series (0 = Sunday .. 6 = Saturday), only for
+    /// a weekly recurrence. The frontend derives it from the first
+    /// start time; the engine falls back to the anchor's weekday
+    /// when it is missing or out of range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence_weekday: Option<u8>,
+    /// Series end (ms since epoch): no occurrence at or after this
+    /// instant fires. None means the series repeats indefinitely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence_end_ms: Option<u64>,
+    /// Cap on consecutive failed scheduled starts for this series.
+    /// None means the default (`DEFAULT_RECURRENCE_MAX_RETRIES`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence_max_retries: Option<u32>,
+    /// Consecutive failed scheduled starts so far. Reset to 0 by
+    /// any start that gets as far as `start_job`.
+    pub recurrence_retries: u32,
     /// Browser session handed off with this job (cookies + referer +
     /// user-agent), if it was started from the browser. Stored only in
     /// this file on the user's own machine; never returned to the
@@ -216,6 +315,11 @@ impl Default for JobRecord {
             representation_id: None,
             audio_representation_id: None,
             scheduled_at_ms: None,
+            recurrence: None,
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
+            recurrence_retries: 0,
             session: None,
             detail: String::new(),
             error: None,
@@ -250,6 +354,29 @@ impl JobRecord {
             .file_name()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_else(|| "download".to_string())
+    }
+
+    /// True when this row carries a recurring schedule (M-11).
+    pub fn is_recurring(&self) -> bool {
+        self.recurrence.is_some()
+    }
+
+    /// The retry cap for this series: the stored value, or the
+    /// default when the row carries none.
+    pub fn recurrence_retry_cap(&self) -> u32 {
+        self.recurrence_max_retries
+            .unwrap_or(DEFAULT_RECURRENCE_MAX_RETRIES)
+    }
+
+    /// Drops every recurrence field and the armed start time: the
+    /// series is over (ended, cancelled, or failed too often).
+    fn clear_schedule(&mut self) {
+        self.recurrence = None;
+        self.recurrence_weekday = None;
+        self.recurrence_end_ms = None;
+        self.recurrence_max_retries = None;
+        self.recurrence_retries = 0;
+        self.scheduled_at_ms = None;
     }
 }
 
@@ -489,6 +616,22 @@ impl JobStore {
             record.percent = existing.percent;
             record.segments_done = existing.segments_done;
             record.segments_total = existing.segments_total;
+            // A recurring series keeps its schedule across a (re)start
+            // (M-11): the next occurrence was armed by
+            // `advance_schedule` before this start, and the fresh
+            // record carries no schedule (the frontend passes none) —
+            // without this the start would wipe the armed next run
+            // and the series would silently die after its first fire.
+            // A start that gets this far also breaks the failure
+            // streak, so the retry count resets.
+            if existing.recurrence.is_some() {
+                record.recurrence = existing.recurrence;
+                record.recurrence_weekday = existing.recurrence_weekday;
+                record.recurrence_end_ms = existing.recurrence_end_ms;
+                record.recurrence_max_retries = existing.recurrence_max_retries;
+                record.recurrence_retries = 0;
+                record.scheduled_at_ms = existing.scheduled_at_ms;
+            }
             // A fresh record never carries a session (desktop-started
             // jobs have none; the stored one is loaded after start_job),
             // so a resume must not wipe the session a browser-started
@@ -547,7 +690,9 @@ impl JobStore {
                 job.target_path = None;
                 job.checkpoint_path = None;
                 job.session = None;
-                job.scheduled_at_ms = None;
+                // A cancelled series is over: its recurrence must not
+                // keep re-arming it (M-11).
+                job.clear_schedule();
             }
             if state == JobState::Failed {
                 // A failed job can never resume from this row's session
@@ -675,13 +820,28 @@ impl JobStore {
     /// so the job becomes Interrupted and resumable from its checkpoint.
     /// Queued, Paused, Failed, Completed and Cancelled rows are
     /// untouched. Returns how many rows were flipped.
+    ///
+    /// A recurring row is the exception (M-11): its occurrence died
+    /// with the app, but the series must not die with it — it goes
+    /// back to the queue for the armed next run (already the row's
+    /// `scheduled_at_ms`), and the partial file stays, so the next
+    /// run resumes it. A stale armed time (the app was closed past
+    /// it) fires once on the next dispatcher pass — the same
+    /// start-when-available the OS wake tasks use — and the advance
+    /// then puts the series back on its grid.
     pub fn mark_interrupted_on_startup(&mut self) -> io::Result<usize> {
         let snapshot = self.jobs.clone();
         let mut flipped = 0;
         for job in self.jobs.iter_mut() {
             if job.state == JobState::Downloading {
-                job.state = JobState::Interrupted;
-                job.detail = "App closed while downloading · resume from the saved checkpoint".to_string();
+                if job.recurrence.is_some() {
+                    job.state = JobState::Queued;
+                    job.detail = "App closed while downloading · next scheduled run resumes the partial file"
+                        .to_string();
+                } else {
+                    job.state = JobState::Interrupted;
+                    job.detail = "App closed while downloading · resume from the saved checkpoint".to_string();
+                }
                 job.updated_at_ms = now_ms();
                 flipped += 1;
             }
@@ -693,6 +853,263 @@ impl JobStore {
             }
         }
         Ok(flipped)
+    }
+
+    /// Next run for the recurring row at `index`, or None when the
+    /// row is not recurring or the series is over (the next grid
+    /// point is at or past its end time — no occurrence fires at or
+    /// after the end instant). A stale armed time (the app was
+    /// closed past it) is recomputed from the series grid, so a
+    /// missed occurrence never arms a time in the past. Pure: the
+    /// caller clears the schedule when this returns None for an
+    /// over series.
+    fn recurring_next_run(&self, index: usize) -> Option<u64> {
+        let job = &self.jobs[index];
+        let recurrence = job.recurrence?;
+        let armed = job.scheduled_at_ms?;
+        let now = now_ms();
+        let next = if armed > now {
+            armed
+        } else {
+            next_occurrence(recurrence, job.recurrence_weekday, armed, now)?
+        };
+        if job.recurrence_end_ms.is_some_and(|end| next >= end) {
+            return None;
+        }
+        Some(next)
+    }
+
+    /// Flips the recurring row at `index` back to the queue for its
+    /// next run. A completed occurrence starts fresh — progress and
+    /// target are reset, each occurrence a fresh download, never a
+    /// resume of the last one's finished file (the finished file
+    /// itself stays on disk). A failed occurrence keeps its target
+    /// and checkpoint instead: the engine preserved the partial so
+    /// the next run resumes it, and clearing the reference here
+    /// would orphan the checkpoint — the next startup would import
+    /// it as a brand-new Interrupted row. The caller saves.
+    fn requeue_row(&mut self, index: usize, next: u64) {
+        let job = &mut self.jobs[index];
+        // Read the state before overwriting it: only a failed
+        // occurrence resumes its partial.
+        let failed = job.state == JobState::Failed;
+        job.state = JobState::Queued;
+        job.downloaded = 0;
+        job.percent = None;
+        job.segments_done = None;
+        job.segments_total = None;
+        if !failed {
+            job.target_path = None;
+            job.checkpoint_path = None;
+        }
+        job.scheduled_at_ms = Some(next);
+        job.detail = "Waiting for next scheduled run".to_string();
+        job.error = None;
+        job.updated_at_ms = now_ms();
+    }
+
+    /// Re-arms a recurring series after one occurrence fired (M-11).
+    /// The next occurrence is computed from the fired time and
+    /// stored as the row's `scheduled_at_ms`, so a crash after this
+    /// call cannot lose the series — the next run is already armed.
+    /// Idempotent: a second call for the same occurrence (the row
+    /// already points past it) returns the armed time without
+    /// advancing again, so a series never fires twice for one
+    /// occurrence. A stale fired time (the app was closed past it)
+    /// jumps straight to the next future grid point instead of
+    /// arming a past time the dispatcher would fire at once.
+    /// Returns the next fire time, or None when there is none
+    /// (one-shot job, unknown id, or the series reached its end —
+    /// the schedule fields are cleared then).
+    pub fn advance_schedule(&mut self, id: &str, fired_at_ms: u64) -> io::Result<Option<u64>> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(None);
+        };
+        let job = &self.jobs[index];
+        let Some(recurrence) = job.recurrence else {
+            return Ok(None);
+        };
+        if let Some(armed) = job.scheduled_at_ms {
+            if armed > fired_at_ms {
+                return Ok(Some(armed));
+            }
+        }
+        let after = fired_at_ms.max(now_ms());
+        let next = next_occurrence(recurrence, job.recurrence_weekday, fired_at_ms, after);
+        let over = match next {
+            None => true,
+            Some(next) => job.recurrence_end_ms.is_some_and(|end| next >= end),
+        };
+        let snapshot = self.jobs[index].clone();
+        if over {
+            self.jobs[index].clear_schedule();
+        } else {
+            self.jobs[index].scheduled_at_ms = next;
+        }
+        if let Err(error) = self.save() {
+            self.jobs[index] = snapshot;
+            return Err(error);
+        }
+        Ok(if over { None } else { next })
+    }
+
+    /// Records a failed scheduled start for a recurring series
+    /// (M-11). Each failure consumes one retry; the series stays
+    /// armed for its next occurrence (already armed by
+    /// `advance_schedule` at fire time) until the cap is hit, then
+    /// the schedule is cleared and the row stays Failed so the user
+    /// sees the stopped series. The returned time is the armed time
+    /// while it is still future, otherwise the next grid point after
+    /// now — a stale armed time (the advance at fire time failed, so
+    /// the row still carries the fired past time) is recomputed,
+    /// never returned verbatim, so the dispatcher waits for the real
+    /// next run instead of firing at once. Returns the next fire
+    /// time while the series continues, or None when it stopped (or
+    /// the job is not a recurring series).
+    pub fn note_schedule_failure(&mut self, id: &str) -> io::Result<Option<u64>> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if self.jobs[index].recurrence.is_none() {
+            return Ok(None);
+        }
+        let snapshot = self.jobs[index].clone();
+        let cap = self.jobs[index].recurrence_retry_cap();
+        self.jobs[index].recurrence_retries += 1;
+        if self.jobs[index].recurrence_retries >= cap {
+            self.jobs[index].clear_schedule();
+            // The stopped series is a failed job, not a queued one
+            // that will never fire: earlier failures already flipped
+            // the row back to Queued, so say Failed here.
+            self.jobs[index].state = JobState::Failed;
+            self.jobs[index].detail = format!("Series stopped after {cap} failed starts");
+            self.jobs[index].updated_at_ms = now_ms();
+            if let Err(error) = self.save() {
+                self.jobs[index] = snapshot;
+                return Err(error);
+            }
+            return Ok(None);
+        }
+        // The armed time may be stale (the advance at fire time
+        // failed, so the row still carries the fired past time):
+        // return the armed time only while it is still future,
+        // otherwise the next grid point after now — the same rule
+        // `recurring_next_run` applies. Returning the stored past
+        // time verbatim would have the dispatcher fire the series
+        // at once instead of waiting for its next run.
+        let next = match self.recurring_next_run(index) {
+            Some(next) => next,
+            None => {
+                // No future grid point exists: the series ended
+                // while the armed time went stale. Clear the
+                // schedule and leave the row Failed, like the
+                // cap-hit branch above.
+                self.jobs[index].clear_schedule();
+                self.jobs[index].state = JobState::Failed;
+                self.jobs[index].detail = "Series ended".to_string();
+                self.jobs[index].updated_at_ms = now_ms();
+                if let Err(error) = self.save() {
+                    self.jobs[index] = snapshot;
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        };
+        {
+            let job = &mut self.jobs[index];
+            // Only a row no live task owns goes back to the queue:
+            // a rejection from the start command means no task
+            // spawned, so Failed (or Queued) is the only state that
+            // can reach here — a Downloading row is left alone.
+            if matches!(job.state, JobState::Failed | JobState::Queued) {
+                job.state = JobState::Queued;
+            }
+            job.scheduled_at_ms = Some(next);
+            job.detail = "Start failed · retrying at next scheduled run".to_string();
+            job.updated_at_ms = now_ms();
+        }
+        if let Err(error) = self.save() {
+            self.jobs[index] = snapshot;
+            return Err(error);
+        }
+        Ok(Some(next))
+    }
+
+    /// Re-queues a recurring row whose occurrence finished
+    /// (Completed or Failed) for its next run (M-11). Returns the
+    /// next fire time, or None when the row is not a finished
+    /// recurring series or the series has ended (the schedule
+    /// fields are cleared then, the terminal state kept).
+    pub fn requeue_recurring(&mut self, id: &str) -> io::Result<Option<u64>> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if self.jobs[index].recurrence.is_none()
+            || !matches!(
+                self.jobs[index].state,
+                JobState::Completed | JobState::Failed
+            )
+        {
+            return Ok(None);
+        }
+        let snapshot = self.jobs[index].clone();
+        match self.recurring_next_run(index) {
+            Some(next) => {
+                self.requeue_row(index, next);
+                if let Err(error) = self.save() {
+                    self.jobs[index] = snapshot;
+                    return Err(error);
+                }
+                Ok(Some(next))
+            }
+            None => {
+                self.jobs[index].clear_schedule();
+                if let Err(error) = self.save() {
+                    self.jobs[index] = snapshot;
+                    return Err(error);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Startup recovery for recurring series (M-11): rows that
+    /// finished (Completed/Failed) while still carrying an armed
+    /// next run go back to the queue, and rows whose series ended
+    /// while the app was closed lose their schedule. Heals the gap
+    /// where the app closed between an occurrence finishing and the
+    /// frontend re-queueing it. Returns how many rows were
+    /// re-queued.
+    pub fn requeue_finished_recurring(&mut self) -> io::Result<usize> {
+        let mut requeued = 0;
+        let mut changed = false;
+        let snapshot = self.jobs.clone();
+        for index in 0..self.jobs.len() {
+            let job = &self.jobs[index];
+            if job.recurrence.is_none()
+                || !matches!(job.state, JobState::Completed | JobState::Failed)
+            {
+                continue;
+            }
+            match self.recurring_next_run(index) {
+                Some(next) => {
+                    self.requeue_row(index, next);
+                    requeued += 1;
+                    changed = true;
+                }
+                None => {
+                    self.jobs[index].clear_schedule();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Err(error) = self.save() {
+                self.jobs = snapshot;
+                return Err(error);
+            }
+        }
+        Ok(requeued)
     }
 
     /// First-run migration: discovers checkpoint files in the download
@@ -837,6 +1254,11 @@ impl JobStore {
                 representation_id: info.representation_id,
                 audio_representation_id: info.audio_representation_id,
                 scheduled_at_ms: None,
+                recurrence: None,
+                recurrence_weekday: None,
+                recurrence_end_ms: None,
+                recurrence_max_retries: None,
+                recurrence_retries: 0,
                 session: info.session,
                 detail,
                 error: None,
@@ -866,6 +1288,11 @@ impl JobStore {
                 representation_id: None,
                 audio_representation_id: None,
                 scheduled_at_ms: None,
+                recurrence: None,
+                recurrence_weekday: None,
+                recurrence_end_ms: None,
+                recurrence_max_retries: None,
+                recurrence_retries: 0,
                 session,
                 detail: "Found a saved direct-download checkpoint · resume continues from the partial file".to_string(),
                 error: None,
@@ -922,6 +1349,11 @@ mod tests {
             representation_id: None,
             audio_representation_id: None,
             scheduled_at_ms: None,
+            recurrence: None,
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
+            recurrence_retries: 0,
             session: None,
             detail: "Downloading".to_string(),
             error: None,
@@ -1767,6 +2199,463 @@ mod tests {
             .expect_err("completed handover must refuse");
         assert!(native_dir.join(format!("{done_id}.json")).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // M-11: recurring scheduler tests. Day 20_000 since the epoch is
+    // 2024-10-04, a Friday (weekday 5); 09:00 UTC is 32_400_000 ms
+    // into the day. Pure next-occurrence tests use that fixed
+    // anchor; store tests use a future anchor (tomorrow 09:00 UTC)
+    // so the "next grid point after now" rule does not move them.
+    const NINE_AM_MS: u64 = 9 * 3_600_000;
+
+    fn fixed_anchor() -> u64 {
+        20_000 * MS_PER_DAY + NINE_AM_MS
+    }
+
+    fn future_anchor() -> u64 {
+        (now_ms() / MS_PER_DAY + 1) * MS_PER_DAY + NINE_AM_MS
+    }
+
+    fn recurring_record(id: &str, recurrence: Recurrence, first_ms: u64) -> JobRecord {
+        let mut record = sample_record(id);
+        record.state = JobState::Queued;
+        record.scheduled_at_ms = Some(first_ms);
+        record.recurrence = Some(recurrence);
+        record.recurrence_weekday = if recurrence == Recurrence::Weekly {
+            Some(weekday_of_days(first_ms / MS_PER_DAY))
+        } else {
+            None
+        };
+        record
+    }
+
+    #[test]
+    fn daily_next_occurrence_steps_one_day_and_skips_missed() {
+        let anchor = fixed_anchor();
+        assert_eq!(
+            next_occurrence(Recurrence::Daily, None, anchor, anchor),
+            Some(anchor + MS_PER_DAY),
+            "the next daily occurrence after the anchor is one day later, same time"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Daily, None, anchor, anchor + 3 * MS_PER_DAY + 3_600_000),
+            Some(anchor + 4 * MS_PER_DAY),
+            "occurrences missed while the app was closed are skipped, never backfilled"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Daily, None, anchor, anchor - 1),
+            Some(anchor),
+            "asking before the anchor yields the anchor itself"
+        );
+    }
+
+    #[test]
+    fn weekly_next_occurrence_lands_on_the_stored_weekday() {
+        // Anchor is a Friday 09:00; the series repeats on Mondays.
+        let anchor = fixed_anchor();
+        assert_eq!(weekday_of_days(anchor / MS_PER_DAY), 5, "test anchor must be a Friday");
+        let monday = anchor + 3 * MS_PER_DAY;
+        assert_eq!(
+            next_occurrence(Recurrence::Weekly, Some(1), anchor, anchor),
+            Some(monday),
+            "first weekly repeat after a Friday start is the following Monday"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Weekly, Some(1), anchor, monday),
+            Some(monday + MS_PER_WEEK),
+            "asking at the Monday occurrence yields the next Monday, never the same one"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Weekly, Some(1), anchor, monday + 3_600_000),
+            Some(monday + MS_PER_WEEK),
+            "asking an hour after the Monday occurrence yields the next Monday"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Weekly, None, anchor, anchor),
+            Some(anchor + MS_PER_WEEK),
+            "a missing weekday falls back to the anchor's weekday"
+        );
+        assert_eq!(
+            next_occurrence(Recurrence::Weekly, Some(9), anchor, anchor),
+            Some(anchor + MS_PER_WEEK),
+            "an out-of-range weekday falls back to the anchor's weekday"
+        );
+    }
+
+    #[test]
+    fn advance_schedule_arms_next_run_and_is_idempotent() {
+        let dir = test_dir("advance");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        store.upsert(recurring_record("daily-1", Recurrence::Daily, anchor)).unwrap();
+        assert_eq!(
+            store.advance_schedule("daily-1", anchor).unwrap(),
+            Some(anchor + MS_PER_DAY),
+            "firing arms tomorrow, same time"
+        );
+        assert_eq!(store.get("daily-1").unwrap().scheduled_at_ms, Some(anchor + MS_PER_DAY));
+        assert_eq!(
+            store.advance_schedule("daily-1", anchor).unwrap(),
+            Some(anchor + MS_PER_DAY),
+            "a second advance for the same occurrence must not advance twice"
+        );
+        assert_eq!(
+            store.advance_schedule("daily-1", anchor + MS_PER_DAY).unwrap(),
+            Some(anchor + 2 * MS_PER_DAY)
+        );
+        // A stale fired time (the app was closed past it) jumps to
+        // the next future grid point, never arms a past time.
+        let stale = store.advance_schedule("daily-1", anchor - 30 * MS_PER_DAY).unwrap().unwrap();
+        assert!(stale > now_ms(), "a stale advance must land in the future");
+        assert_eq!((stale - anchor) % MS_PER_DAY, 0, "the jump stays on the daily grid");
+        // The armed time itself genuinely past (not just a stale
+        // fired time against a future armed time): the jump still
+        // lands on the next future grid point.
+        let mut row = store.get("daily-1").unwrap().clone();
+        row.scheduled_at_ms = Some(anchor - 30 * MS_PER_DAY);
+        store.upsert(row).unwrap();
+        let jumped = store.advance_schedule("daily-1", anchor - 30 * MS_PER_DAY).unwrap().unwrap();
+        assert!(jumped > now_ms(), "a past armed time must jump to the future");
+        assert_eq!((jumped - anchor) % MS_PER_DAY, 0, "the jump stays on the daily grid");
+        // One-shot and unknown jobs have no next run.
+        assert_eq!(store.advance_schedule("missing", anchor).unwrap(), None);
+        let mut one_shot = sample_record("once");
+        one_shot.state = JobState::Queued;
+        one_shot.scheduled_at_ms = Some(anchor);
+        store.upsert(one_shot).unwrap();
+        assert_eq!(store.advance_schedule("once", anchor).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_schedule_stops_series_at_end_time() {
+        let dir = test_dir("advance-end");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let mut record = recurring_record("daily-end", Recurrence::Daily, anchor);
+        record.recurrence_end_ms = Some(anchor + 2 * MS_PER_DAY);
+        store.upsert(record).unwrap();
+        assert_eq!(store.advance_schedule("daily-end", anchor).unwrap(), Some(anchor + MS_PER_DAY));
+        // The next grid point is exactly the end instant: no
+        // occurrence fires at or after the end, so the series ends.
+        assert_eq!(store.advance_schedule("daily-end", anchor + MS_PER_DAY).unwrap(), None);
+        let row = store.get("daily-end").unwrap();
+        assert!(row.recurrence.is_none(), "an ended series loses its recurrence");
+        assert!(row.scheduled_at_ms.is_none(), "an ended series loses its armed time");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_failure_counts_retries_and_stops_at_cap() {
+        let dir = test_dir("retry-cap");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut record = recurring_record("daily-retry", Recurrence::Daily, anchor);
+        record.state = JobState::Failed;
+        record.scheduled_at_ms = Some(next);
+        store.upsert(record).unwrap();
+        // Default cap is 3: two failures keep the series armed.
+        assert_eq!(store.note_schedule_failure("daily-retry").unwrap(), Some(next));
+        assert_eq!(store.get("daily-retry").unwrap().recurrence_retries, 1);
+        assert_eq!(store.get("daily-retry").unwrap().state, JobState::Queued);
+        assert_eq!(store.note_schedule_failure("daily-retry").unwrap(), Some(next));
+        assert_eq!(store.get("daily-retry").unwrap().recurrence_retries, 2);
+        // The third failure hits the cap: the series stops.
+        assert_eq!(store.note_schedule_failure("daily-retry").unwrap(), None);
+        let row = store.get("daily-retry").unwrap();
+        assert!(row.recurrence.is_none(), "a capped-out series loses its recurrence");
+        assert!(row.scheduled_at_ms.is_none());
+        assert_eq!(row.state, JobState::Failed, "the stopped series stays Failed, visible to the user");
+        assert!(row.detail.contains("3 failed starts"));
+        // A stored cap of 1 stops the series on the first failure.
+        let mut strict = recurring_record("daily-strict", Recurrence::Daily, anchor);
+        strict.recurrence_max_retries = Some(1);
+        strict.state = JobState::Failed;
+        strict.scheduled_at_ms = Some(next);
+        store.upsert(strict).unwrap();
+        assert_eq!(store.note_schedule_failure("daily-strict").unwrap(), None);
+        assert!(store.get("daily-strict").unwrap().recurrence.is_none());
+        // One-shot jobs have no series to count against.
+        assert_eq!(store.note_schedule_failure("missing").unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_schedule_failure_recomputes_stale_armed_time() {
+        let dir = test_dir("retry-stale");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        // The armed time is genuinely past: the advance at fire time
+        // failed, so the row still carries the fired time.
+        let past = anchor - 2 * MS_PER_DAY;
+        assert!(past < now_ms(), "test setup: the armed time must be past");
+        let mut record = recurring_record("daily-stale", Recurrence::Daily, anchor);
+        record.state = JobState::Failed;
+        record.scheduled_at_ms = Some(past);
+        store.upsert(record).unwrap();
+        let next = store.note_schedule_failure("daily-stale").unwrap().unwrap();
+        assert!(next > now_ms(), "a stale armed time must recompute to a future grid point");
+        assert_eq!((next - anchor) % MS_PER_DAY, 0, "the recomputed time stays on the daily grid");
+        let row = store.get("daily-stale").unwrap();
+        assert_eq!(row.scheduled_at_ms, Some(next), "the recomputed time is stored, not just returned");
+        assert_eq!(row.state, JobState::Queued);
+        // A stale armed time past the series end stops the series
+        // instead of returning the past time: the next grid point
+        // after now is at or past the end (the end is one day after
+        // the stale armed time, and the grid steps a day at a time).
+        let mut ended = recurring_record("daily-stale-end", Recurrence::Daily, anchor);
+        ended.state = JobState::Failed;
+        ended.scheduled_at_ms = Some(past);
+        ended.recurrence_end_ms = Some(past + MS_PER_DAY);
+        store.upsert(ended).unwrap();
+        assert_eq!(store.note_schedule_failure("daily-stale-end").unwrap(), None);
+        let row = store.get("daily-stale-end").unwrap();
+        assert!(row.recurrence.is_none(), "an ended series loses its recurrence");
+        assert!(row.scheduled_at_ms.is_none());
+        assert_eq!(row.state, JobState::Failed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_job_carries_recurrence_and_resets_retries() {
+        let dir = test_dir("start-carry");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut record = recurring_record("daily-start", Recurrence::Daily, anchor);
+        record.recurrence_retries = 2;
+        record.scheduled_at_ms = Some(next);
+        store.upsert(record).unwrap();
+        // A fresh start record carries no schedule — the armed next
+        // run must survive the start, or the series would die after
+        // its first fire.
+        let fresh = JobRecord::new_desktop(
+            "daily-start",
+            "archive.zip",
+            "https://example.com/archive.zip",
+            JobKind::Direct,
+            Some(std::path::Path::new("/tmp/archive.zip")),
+        );
+        assert!(fresh.recurrence.is_none());
+        assert!(fresh.scheduled_at_ms.is_none());
+        store.start_job(fresh).unwrap();
+        let row = store.get("daily-start").unwrap();
+        assert_eq!(row.recurrence, Some(Recurrence::Daily));
+        assert_eq!(row.scheduled_at_ms, Some(next), "the armed next run survives the start");
+        assert_eq!(row.recurrence_retries, 0, "a start that registers breaks the failure streak");
+        // One-shot behaviour is unchanged: a start clears the stale
+        // one-shot time instead of carrying it over.
+        let mut one_shot = sample_record("once-start");
+        one_shot.state = JobState::Queued;
+        one_shot.scheduled_at_ms = Some(anchor);
+        store.upsert(one_shot).unwrap();
+        let fresh_once = JobRecord::new_desktop(
+            "once-start",
+            "archive.zip",
+            "https://example.com/archive.zip",
+            JobKind::Direct,
+            Some(std::path::Path::new("/tmp/archive.zip")),
+        );
+        store.start_job(fresh_once).unwrap();
+        assert_eq!(store.get("once-start").unwrap().scheduled_at_ms, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_recurring_returns_row_to_queue_for_next_run() {
+        let dir = test_dir("requeue");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut record = recurring_record("daily-done", Recurrence::Daily, anchor);
+        record.state = JobState::Completed;
+        record.scheduled_at_ms = Some(next);
+        record.downloaded = 5000;
+        record.percent = Some(100.0);
+        record.target_path = Some("/tmp/archive.zip".to_string());
+        record.checkpoint_path = Some("/tmp/archive.zip.thunderload.part.meta.json".to_string());
+        record.error = Some("old".to_string());
+        store.upsert(record).unwrap();
+        assert_eq!(store.requeue_recurring("daily-done").unwrap(), Some(next));
+        let row = store.get("daily-done").unwrap();
+        assert_eq!(row.state, JobState::Queued);
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        assert_eq!(row.downloaded, 0, "each occurrence is a fresh download");
+        assert_eq!(row.percent, None);
+        assert!(row.target_path.is_none(), "the finished file is not reused as the next target");
+        assert!(row.error.is_none());
+        // A series whose end has passed does not re-queue.
+        let mut ended = recurring_record("daily-ended", Recurrence::Daily, anchor);
+        ended.state = JobState::Completed;
+        ended.scheduled_at_ms = Some(next);
+        ended.recurrence_end_ms = Some(next);
+        store.upsert(ended).unwrap();
+        assert_eq!(store.requeue_recurring("daily-ended").unwrap(), None);
+        let row = store.get("daily-ended").unwrap();
+        assert!(row.recurrence.is_none());
+        assert_eq!(row.state, JobState::Completed, "the ended series keeps its terminal state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_recurring_requeue_keeps_checkpoint_and_imports_no_ghost() {
+        let dir = test_dir("requeue-failed");
+        let downloads = dir.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        // A failed occurrence's partial + checkpoint, as the engine
+        // leaves them on disk.
+        fs::write(
+            downloads.join("archive.zip.thunderload.part.meta.json"),
+            r#"{"url":"https://example.com/archive.zip","etag":"abc","last_modified":null,"total":1000}"#,
+        )
+        .unwrap();
+        fs::write(downloads.join("archive.zip.thunderload.part"), vec![0u8; 400]).unwrap();
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut record = recurring_record("daily-failed", Recurrence::Daily, anchor);
+        record.state = JobState::Failed;
+        record.scheduled_at_ms = Some(next);
+        record.downloaded = 400;
+        record.percent = Some(40.0);
+        record.target_path = Some(downloads.join("archive.zip").to_string_lossy().to_string());
+        record.checkpoint_path = Some(
+            downloads.join("archive.zip.thunderload.part.meta.json").to_string_lossy().to_string(),
+        );
+        store.upsert(record).unwrap();
+        assert_eq!(store.requeue_recurring("daily-failed").unwrap(), Some(next));
+        let row = store.get("daily-failed").unwrap();
+        assert_eq!(row.state, JobState::Queued);
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        assert_eq!(
+            row.target_path.as_deref(),
+            Some(downloads.join("archive.zip").to_string_lossy().as_ref()),
+            "the failed occurrence keeps its target so the next run resumes the partial"
+        );
+        assert!(
+            row.checkpoint_path.is_some(),
+            "the checkpoint reference is kept with the target"
+        );
+        // Restart simulation: reload the store from disk, then run
+        // the startup orphan import — the checkpoint is still owned
+        // by the re-queued row, so no ghost Interrupted row appears.
+        drop(store);
+        let (mut reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert_eq!(reloaded.all().len(), 1);
+        assert!(
+            reloaded.import_orphans(&downloads).unwrap().is_empty(),
+            "no ghost row for an owned checkpoint"
+        );
+        assert_eq!(reloaded.all().len(), 1);
+        assert_eq!(reloaded.get("daily-failed").unwrap().state, JobState::Queued);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_rows_without_recurrence_fields_load_as_one_shot() {
+        // A row written by an older build has no recurrence keys at
+        // all: it must parse as a plain one-shot job, never as a
+        // series, and advancing it must be a no-op.
+        let dir = test_dir("old-rows");
+        let path = dir.join("jobs.json");
+        let text = r#"{"version":1,"jobs":[{"id":"old-1","name":"archive.zip","url":"https://example.com/archive.zip","kind":"direct","origin":"desktop","state":"Queued","downloaded":0,"detail":"Waiting in queue","createdAtMs":1700000000000,"updatedAtMs":1700000000000,"scheduledAtMs":1700000001000}]}"#;
+        fs::write(&path, text).unwrap();
+        let (mut store, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none());
+        let row = store.get("old-1").expect("old row must load");
+        assert!(row.recurrence.is_none());
+        assert_eq!(row.recurrence_retries, 0);
+        assert_eq!(store.advance_schedule("old-1", 1_700_000_001_000).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recurring_fields_round_trip_through_save_and_load() {
+        let dir = test_dir("recur-round-trip");
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let mut record = recurring_record("weekly-1", Recurrence::Weekly, anchor);
+        record.recurrence_end_ms = Some(anchor + 21 * MS_PER_DAY);
+        record.recurrence_max_retries = Some(5);
+        record.recurrence_retries = 2;
+        store.upsert(record).unwrap();
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        let row = &reloaded.all()[0];
+        assert_eq!(row.recurrence, Some(Recurrence::Weekly));
+        assert_eq!(row.recurrence_weekday, Some(weekday_of_days(anchor / MS_PER_DAY)));
+        assert_eq!(row.recurrence_end_ms, Some(anchor + 21 * MS_PER_DAY));
+        assert_eq!(row.recurrence_max_retries, Some(5));
+        assert_eq!(row.recurrence_retries, 2);
+        assert_eq!(row.scheduled_at_ms, Some(anchor));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_requeues_recurring_downloading_rows() {
+        let dir = test_dir("startup-recur");
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut recurring = recurring_record("daily-crash", Recurrence::Daily, anchor);
+        recurring.state = JobState::Downloading;
+        recurring.scheduled_at_ms = Some(next);
+        store.upsert(recurring).unwrap();
+        let mut one_shot = sample_record("once-crash");
+        one_shot.state = JobState::Downloading;
+        store.upsert(one_shot).unwrap();
+        assert_eq!(store.mark_interrupted_on_startup().unwrap(), 2);
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert_eq!(
+            reloaded.get("daily-crash").unwrap().state,
+            JobState::Queued,
+            "a recurring row goes back to the queue for its armed next run, not Interrupted"
+        );
+        assert_eq!(reloaded.get("daily-crash").unwrap().scheduled_at_ms, Some(next));
+        assert_eq!(
+            reloaded.get("once-crash").unwrap().state,
+            JobState::Interrupted,
+            "a one-shot row still becomes Interrupted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_clears_a_recurring_series() {
+        let dir = test_dir("cancel-recur");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        store.upsert(recurring_record("daily-cancel", Recurrence::Daily, anchor)).unwrap();
+        assert!(store.update_state("daily-cancel", JobState::Cancelled, Some("Cancelled"), None).unwrap());
+        let row = store.get("daily-cancel").unwrap();
+        assert!(row.recurrence.is_none(), "a cancelled series must not keep re-arming");
+        assert!(row.scheduled_at_ms.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_finished_recurring_heals_completed_rows_at_startup() {
+        let dir = test_dir("startup-heal");
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut alive = recurring_record("daily-heal", Recurrence::Daily, anchor);
+        alive.state = JobState::Completed;
+        alive.scheduled_at_ms = Some(next);
+        store.upsert(alive).unwrap();
+        let mut ended = recurring_record("daily-heal-end", Recurrence::Daily, anchor);
+        ended.state = JobState::Failed;
+        ended.scheduled_at_ms = Some(next);
+        ended.recurrence_end_ms = Some(next);
+        store.upsert(ended).unwrap();
+        assert_eq!(store.requeue_finished_recurring().unwrap(), 1);
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert_eq!(reloaded.get("daily-heal").unwrap().state, JobState::Queued);
+        assert_eq!(reloaded.get("daily-heal").unwrap().scheduled_at_ms, Some(next));
+        let ended_row = reloaded.get("daily-heal-end").unwrap();
+        assert!(ended_row.recurrence.is_none(), "an ended series loses its schedule at startup");
+        assert_eq!(ended_row.state, JobState::Failed);
         let _ = fs::remove_dir_all(&dir);
     }
 }

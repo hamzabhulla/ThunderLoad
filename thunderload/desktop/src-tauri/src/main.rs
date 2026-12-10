@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool};
+use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool};
 use tokio::{process::Command as TokioCommand, sync::{mpsc, watch}};
 use uuid::Uuid;
 
@@ -744,6 +744,62 @@ async fn cancel_app_wake(job_id: String, app: tauri::AppHandle) -> Result<(), St
         let _ = app;
         Err("OS-level scheduled launch is not supported on this platform.".into())
     }
+}
+
+/// Re-arms a recurring schedule after one occurrence fired (M-11).
+/// Returns the next fire time (ms since epoch), or None when there
+/// is no next run — the job is one-shot, unknown, or its series
+/// ended. Called by the frontend dispatcher before the occurrence
+/// starts, so the next run is armed in the durable row first.
+#[tauri::command]
+async fn advance_schedule(job_id: String, fired_at_ms: u64) -> Result<Option<u64>, String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let Some(store) = JOB_STORE.get() else {
+        return Ok(None);
+    };
+    let mut store = store.lock().map_err(|error| error.to_string())?;
+    store
+        .advance_schedule(&job_id, fired_at_ms)
+        .map_err(|error| error.to_string())
+}
+
+/// Records a failed scheduled start for a recurring series (M-11).
+/// Returns the next fire time while the series continues, or None
+/// when the retry cap stopped it (or the job is not a recurring
+/// series). Called by the frontend dispatcher when the start
+/// command for a scheduled occurrence throws.
+#[tauri::command]
+async fn note_schedule_failure(job_id: String) -> Result<Option<u64>, String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let Some(store) = JOB_STORE.get() else {
+        return Ok(None);
+    };
+    let mut store = store.lock().map_err(|error| error.to_string())?;
+    store
+        .note_schedule_failure(&job_id)
+        .map_err(|error| error.to_string())
+}
+
+/// Re-queues a recurring job whose occurrence finished (M-11).
+/// Returns the next fire time, or None when the row is not a
+/// finished recurring series or the series has ended. Called by
+/// the frontend when a recurring occurrence completes or fails.
+#[tauri::command]
+async fn requeue_recurring_job(job_id: String) -> Result<Option<u64>, String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let Some(store) = JOB_STORE.get() else {
+        return Ok(None);
+    };
+    let mut store = store.lock().map_err(|error| error.to_string())?;
+    store
+        .requeue_recurring(&job_id)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3226,6 +3282,18 @@ struct SyncJob {
     /// playlists. Absent for rows sent by older frontends.
     #[serde(default)]
     live: bool,
+    /// Recurring schedule (M-11), carried like `live` so a
+    /// re-seeded row keeps its series. Unknown words are ignored
+    /// (one-shot); a weekday outside 0-6 is dropped by the mapper
+    /// below, and the engine falls back to the anchor's weekday.
+    #[serde(default)]
+    recurrence: Option<String>,
+    #[serde(default)]
+    recurrence_weekday: Option<u8>,
+    #[serde(default)]
+    recurrence_end_ms: Option<u64>,
+    #[serde(default)]
+    recurrence_max_retries: Option<u32>,
 }
 
 fn sync_job_to_record(job: SyncJob) -> JobRecord {
@@ -3252,6 +3320,28 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         _ => JobState::Queued,
     };
     let now = thunderload_engine::now_ms();
+    // Recurring schedule (M-11): only a known word becomes a series,
+    // and the end / cap ride along only with one.
+    let recurrence = match job.recurrence.as_deref() {
+        Some("daily") => Some(Recurrence::Daily),
+        Some("weekly") => Some(Recurrence::Weekly),
+        _ => None,
+    };
+    let recurrence_weekday = if recurrence == Some(Recurrence::Weekly) {
+        job.recurrence_weekday.filter(|day| *day <= 6)
+    } else {
+        None
+    };
+    let recurrence_end_ms = if recurrence.is_some() {
+        job.recurrence_end_ms
+    } else {
+        None
+    };
+    let recurrence_max_retries = if recurrence.is_some() {
+        job.recurrence_max_retries
+    } else {
+        None
+    };
     JobRecord {
         id: job.id,
         name: job.name,
@@ -3272,6 +3362,11 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         representation_id: job.representation_id,
         audio_representation_id: job.audio_representation_id,
         scheduled_at_ms: job.scheduled_at,
+        recurrence,
+        recurrence_weekday,
+        recurrence_end_ms,
+        recurrence_max_retries,
+        recurrence_retries: 0,
         session: None,
         detail: job.detail,
         error: job.error,
@@ -3615,6 +3710,17 @@ fn main() {
                     Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
                     Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
                 }
+                // M-11: recurring series whose occurrence finished
+                // while the app was closed go back to the queue for
+                // their next run (and series that ended meanwhile
+                // lose their schedule). Heals the gap where the app
+                // closed between an occurrence finishing and the
+                // frontend re-queueing it.
+                match store.requeue_finished_recurring() {
+                    Ok(0) => {}
+                    Ok(count) => eprintln!("ThunderLoad job store: {count} recurring download(s) re-queued for their next run"),
+                    Err(error) => eprintln!("ThunderLoad job store: could not re-queue recurring jobs: {error}"),
+                }
                 match store.import_orphans(&default_download_dir()) {
                     Ok(imported) if !imported.is_empty() => {
                         eprintln!("ThunderLoad job store: imported {} orphaned checkpoint(s)", imported.len())
@@ -3626,7 +3732,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, sync_jobs, remove_job, cancel_queued_job])
         .run(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
 }

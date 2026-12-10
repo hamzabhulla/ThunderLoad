@@ -358,15 +358,232 @@ fn blank_non_markup(lower: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// One real attribute with a value: byte offsets into the blanked,
+/// lowercased HTML of the attribute name and of the first byte after
+/// the `=`. Offsets line up with the original HTML because blanking
+/// only replaces bytes with spaces, never shifting anything.
+struct AttrValue {
+    name_at: usize,
+    name_len: usize,
+    value_at: usize,
+}
+
+/// Walks real tags and yields their attributes with values, in
+/// document order.
+///
+/// The old scan searched the whole document for the substrings `src`
+/// / `href`, so it matched inside other attributes' quoted values
+/// and in bare body text (M-19). This walk only ever looks inside
+/// `<...>` tags: it finds the next `<`, takes the tag up to its `>`
+/// outside quotes, then walks the attributes left to right, skipping
+/// each value whole — quoted or unquoted — so a `src=` string inside
+/// another attribute's value is never mistaken for an attribute.
+/// Text outside tags is never entered. `<textarea>`, `<title>` and
+/// `<xmp>` hold raw text, not markup, so opening one skips ahead to its end
+/// tag instead of parsing the text inside as tags. Script/style
+/// bodies and comments never reach this walk: `blank_non_markup`
+/// already replaced them with spaces.
+struct TagAttrs<'a> {
+    bytes: &'a [u8],
+    /// Where to resume: inside the current tag, or at its end (which
+    /// means "find the next tag").
+    pos: usize,
+    /// Offset of the current tag's closing `>` (or the document end
+    /// for an unterminated tag); 0 when no tag is open.
+    tag_end: usize,
+}
+
+impl<'a> TagAttrs<'a> {
+    fn new(lower: &'a str) -> Self {
+        TagAttrs {
+            bytes: lower.as_bytes(),
+            pos: 0,
+            tag_end: 0,
+        }
+    }
+
+    /// End of the tag starting at `lt`: the first `>` outside quotes,
+    /// or the document end when the tag never closes.
+    fn find_tag_end(&self, lt: usize) -> usize {
+        let mut i = lt + 1;
+        let mut quote = 0u8;
+        while i < self.bytes.len() {
+            let b = self.bytes[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                return i;
+            }
+            i += 1;
+        }
+        self.bytes.len()
+    }
+
+    /// Skip whitespace and `/` inside the current tag.
+    fn skip_separators(&mut self) {
+        while self.pos < self.tag_end
+            && (self.bytes[self.pos].is_ascii_whitespace() || self.bytes[self.pos] == b'/')
+        {
+            self.pos += 1;
+        }
+    }
+
+    /// Skip one attribute value starting at `self.pos` (just past the
+    /// `=`): a quoted value up to its closing quote, an unquoted value
+    /// up to whitespace or the tag end.
+    fn skip_value(&mut self) {
+        while self.pos < self.tag_end && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+        if self.pos >= self.tag_end {
+            return;
+        }
+        let quote = self.bytes[self.pos];
+        if quote == b'"' || quote == b'\'' {
+            self.pos += 1;
+            while self.pos < self.tag_end && self.bytes[self.pos] != quote {
+                self.pos += 1;
+            }
+            if self.pos < self.tag_end {
+                self.pos += 1; // closing quote
+            }
+        } else {
+            while self.pos < self.tag_end
+                && !self.bytes[self.pos].is_ascii_whitespace()
+                && self.bytes[self.pos] != b'>'
+            {
+                self.pos += 1;
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for TagAttrs<'a> {
+    type Item = AttrValue;
+
+    fn next(&mut self) -> Option<AttrValue> {
+        loop {
+            // No open tag, or the current one is exhausted: find the
+            // next `<`.
+            if self.pos >= self.tag_end {
+                let Some(lt) = find_bytes(self.bytes, b"<", self.pos) else {
+                    return None;
+                };
+                self.tag_end = self.find_tag_end(lt);
+                self.pos = lt + 1;
+                // Skip the tag name (`</name`, `<!doctype`, `<?xml`):
+                // a name is the run up to whitespace, `=`, `/` or
+                // `>`. Skipping it keeps a tag named e.g. `src` from
+                // being read as an attribute, and closing tags and
+                // declarations have no attributes worth yielding.
+                while self.pos < self.tag_end
+                    && !self.bytes[self.pos].is_ascii_whitespace()
+                    && self.bytes[self.pos] != b'='
+                    && self.bytes[self.pos] != b'/'
+                    && self.bytes[self.pos] != b'>'
+                {
+                    self.pos += 1;
+                }
+                // Raw-text elements: skip to the matching end tag so
+                // markup-looking text inside is never parsed as tags.
+                // `lower` is already lowercased, so the names compare
+                // directly. A leading `/` is a closing tag, which has
+                // no body to skip.
+                let name = &self.bytes[lt + 1..self.pos];
+                let name = if name.first() == Some(&b'/') {
+                    &name[1..]
+                } else {
+                    name
+                };
+                if name == b"textarea" || name == b"title" || name == b"xmp" {
+                    let end_marker: &[u8] = if name == b"textarea" {
+                        b"</textarea"
+                    } else if name == b"title" {
+                        b"</title"
+                    } else {
+                        b"</xmp"
+                    };
+                    match find_bytes(self.bytes, end_marker, self.tag_end) {
+                        Some(end) => {
+                            // Resume just past the end tag's `>`.
+                            self.pos = self.find_tag_end(end) + 1;
+                            self.tag_end = self.pos;
+                        }
+                        None => {
+                            // Unterminated raw-text element: nothing
+                            // after it is markup.
+                            self.pos = self.bytes.len();
+                            self.tag_end = self.pos;
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Inside a tag: walk attributes left to right.
+            self.skip_separators();
+            if self.pos >= self.tag_end {
+                continue; // tag exhausted; the loop top finds the next
+            }
+            let name_at = self.pos;
+            while self.pos < self.tag_end
+                && !self.bytes[self.pos].is_ascii_whitespace()
+                && self.bytes[self.pos] != b'='
+                && self.bytes[self.pos] != b'/'
+                && self.bytes[self.pos] != b'>'
+            {
+                self.pos += 1;
+            }
+            if self.pos == name_at {
+                // Stray `=` or similar: move past it so the walk
+                // always advances.
+                self.pos += 1;
+                continue;
+            }
+            let name_len = self.pos - name_at;
+            // Skip whitespace; a value follows only after `=`.
+            while self.pos < self.tag_end && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos >= self.tag_end || self.bytes[self.pos] != b'=' {
+                // Valueless attribute (`controls`, `disabled`): the
+                // next attribute starts where this name ended.
+                continue;
+            }
+            let value_at = self.pos + 1;
+            // `skip_value` starts just past the `=`, so advance past
+            // it first: without this the quote check inside
+            // `skip_value` reads the `=` itself, the quoted branch is
+            // dead code, and a quoted value is skipped only up to its
+            // first whitespace or `>` — re-entering mid-value and
+            // mistaking an inner `src=`/`href=` for an attribute.
+            self.pos += 1;
+            self.skip_value();
+            return Some(AttrValue {
+                name_at,
+                name_len,
+                value_at,
+            });
+        }
+    }
+}
+
 /// Collect media URLs from raw page HTML.
 ///
 /// Scans `src`/`href` attribute values (any element — `<video>`,
 /// `<audio>`, `<source>`, `<a>`, `<img>`, `<link>` — the media
 /// extension filter decides what counts), resolves relative URLs
 /// against `base_url`, deduplicates, and caps the list at `MAX_ITEMS`.
-/// Attribute names must stand alone (`data-src` and `srcset` do not
-/// match), and values are read quoted or unquoted. `src`/`href` text
-/// inside `<script>`, `<style>` and HTML comments is ignored.
+/// Only real attributes inside real tags count: a `src=`/`href=`
+/// string inside another attribute's value, in bare body text, or
+/// inside `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>` or an HTML
+/// comment is ignored. Attribute names must stand alone (`data-src`
+/// and `srcset` do not match), and values are read quoted or
+/// unquoted.
 pub fn extract_page_media(html: &str, base_url: &str) -> PageMediaList {
     extract_page_media_filtered(html, base_url, &CrawlOptions::default(), MAX_ITEMS)
 }
@@ -393,50 +610,17 @@ fn extract_page_media_filtered(
         }
     };
     let lower = blank_non_markup(&html.to_ascii_lowercase());
-    let bytes = lower.as_bytes();
     let mut items: Vec<PageMedia> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut truncated = false;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        // Find the next `src` or `href` attribute name.
-        let rest = &lower[pos..];
-        let src_at = rest.find("src");
-        let href_at = rest.find("href");
-        let (at, len) = match (src_at, href_at) {
-            (Some(s), Some(h)) => {
-                if s < h {
-                    (s, 3)
-                } else {
-                    (h, 4)
-                }
-            }
-            (Some(s), None) => (s, 3),
-            (None, Some(h)) => (h, 4),
-            (None, None) => break,
-        };
-        let abs = pos + at;
-        // The name must stand alone: the previous char must not be a
-        // name character (so `data-src` and `srcset` do not match), and
-        // the next non-space char must be `=`.
-        let prev_ok = abs == 0
-            || !(bytes[abs - 1].is_ascii_alphanumeric()
-                || bytes[abs - 1] == b'_'
-                || bytes[abs - 1] == b'-');
-        let mut eq = abs + len;
-        while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-            eq += 1;
-        }
-        let next_ok = eq < bytes.len() && bytes[eq] == b'=';
-        if !prev_ok || !next_ok {
-            pos = abs + len;
+    for attr in TagAttrs::new(&lower) {
+        let name = &lower[attr.name_at..attr.name_at + attr.name_len];
+        if name != "src" && name != "href" {
             continue;
         }
-        let Some((raw, after)) = read_attr_value(html, eq + 1) else {
-            pos = abs + len;
+        let Some((raw, _after)) = read_attr_value(html, attr.value_at) else {
             continue;
         };
-        pos = after;
         let value = decode_entities(raw.trim());
         if value.is_empty() || is_skippable_scheme(&value) {
             continue;
@@ -480,40 +664,23 @@ fn extract_page_media_filtered(
 /// the fragment stripped (two links to the same page with different
 /// anchors are one page to crawl). Media links are included here — the
 /// crawl, not this function, decides a media file is not a page to
-/// fetch. `src` values are not links, and values inside `<script>`,
-/// `<style>` and HTML comments are ignored, as in `extract_page_media`.
+/// fetch. `src` values are not links, and only real `href` attributes
+/// inside real tags count, as in `extract_page_media`.
 pub fn extract_page_links(html: &str, base_url: &str) -> Vec<String> {
     let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
     let lower = blank_non_markup(&html.to_ascii_lowercase());
-    let bytes = lower.as_bytes();
     let mut links: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let Some(at) = lower[pos..].find("href") else {
-            break;
-        };
-        let abs = pos + at;
-        let prev_ok = abs == 0
-            || !(bytes[abs - 1].is_ascii_alphanumeric()
-                || bytes[abs - 1] == b'_'
-                || bytes[abs - 1] == b'-');
-        let mut eq = abs + 4;
-        while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-            eq += 1;
-        }
-        let next_ok = eq < bytes.len() && bytes[eq] == b'=';
-        if !prev_ok || !next_ok {
-            pos = abs + 4;
+    for attr in TagAttrs::new(&lower) {
+        let name = &lower[attr.name_at..attr.name_at + attr.name_len];
+        if name != "href" {
             continue;
         }
-        let Some((raw, after)) = read_attr_value(html, eq + 1) else {
-            pos = abs + 4;
+        let Some((raw, _after)) = read_attr_value(html, attr.value_at) else {
             continue;
         };
-        pos = after;
         let value = decode_entities(raw.trim());
         if value.is_empty() || is_skippable_scheme(&value) {
             continue;
@@ -985,6 +1152,172 @@ mod tests {
         );
         assert_eq!(list.items.len(), 1);
         assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_inside_another_attributes_quoted_value() {
+        // M-19: a `src=` string inside another attribute's quoted
+        // value is not a real attribute — the audit's example. The
+        // real link in the same document is still extracted.
+        let list = extract_page_media(
+            &html(
+                r#"<div data-x="src=https://example.com/a.mp4"></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_inside_another_attributes_unquoted_value() {
+        // Same shape, unquoted: the whole `src=...` is the value of
+        // `data-x`, not an attribute of its own.
+        let list = extract_page_media(
+            &html(
+                r#"<div data-x=src=https://example.com/a.mp4></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_and_href_in_bare_body_text() {
+        // M-19: `src=`/`href=` in bare text is not an attribute.
+        let list = extract_page_media(
+            &html(
+                r#"the clip is at src=https://example.com/phantom.mp4 and
+                the doc at href=https://example.com/ghost.mp4
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_and_href_inside_textarea_and_title() {
+        // M-19: `<textarea>` and `<title>` hold raw text, not markup,
+        // so markup-looking text inside them is not a real attribute.
+        let list = extract_page_media(
+            &html(
+                r#"<textarea><a href="https://example.com/t.mp4">x</a> src="https://example.com/t2.mp4"</textarea>
+                <title>href="https://example.com/title.mp4"</title>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_and_href_inside_xmp() {
+        // M-19 follow-up: `<xmp>` holds raw text like `<textarea>`
+        // and `<title>`, so markup-looking text inside it is not a
+        // real attribute.
+        let list = extract_page_media(
+            &html(
+                r#"<xmp><a href="https://example.com/x.mp4">x</a> src="https://example.com/x2.mp4"</xmp>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn extract_page_links_ignores_href_in_text_and_attribute_values() {
+        // The same M-19 shapes must not yield crawl links either.
+        let links = extract_page_links(
+            &html(
+                r#"see href=https://example.com/ghost.html for details
+                <div data-x="href=https://example.com/phantom.html"></div>
+                <a href="/real.html">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(links, ["https://example.com/real.html"]);
+    }
+
+    #[test]
+    fn ignores_src_inside_quoted_value_with_space_before_it() {
+        // M-19 audit FAIL: with a space inside the quoted value
+        // before the inner `src=`, the value skip used to stop at
+        // that space and re-enter mid-value, yielding a phantom
+        // entry for the inner URL. The real link must still be
+        // extracted.
+        let list = extract_page_media(
+            &html(
+                r#"<div title="see src=https://example.com/phantom.mp4 here"></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_inside_single_quoted_value_with_space_before_it() {
+        // Same shape with single quotes.
+        let list = extract_page_media(
+            &html(
+                r#"<div title='see src=https://example.com/phantom.mp4 here'></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_inside_data_x_value_with_space_before_it() {
+        // Same shape on a `data-x` attribute.
+        let list = extract_page_media(
+            &html(
+                r#"<div data-x="a src=https://example.com/p.mp4"></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn ignores_src_inside_quoted_value_with_gt_before_it() {
+        // A `>` inside the quoted value must not end the value skip
+        // either: the inner `src=` after it is not an attribute.
+        let list = extract_page_media(
+            &html(
+                r#"<div title="a > b src=https://example.com/phantom.mp4"></div>
+                <a href="https://example.com/real.mp4">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].url, "https://example.com/real.mp4");
+    }
+
+    #[test]
+    fn extract_page_links_ignores_href_inside_quoted_value_with_space_before_it() {
+        // The same M-19 shape must not yield a crawl link either.
+        let links = extract_page_links(
+            &html(
+                r#"<div title="see href=https://example.com/phantom.html here"></div>
+                <a href="/real.html">real</a>"#,
+            ),
+            "https://example.com/",
+        );
+        assert_eq!(links, ["https://example.com/real.html"]);
     }
 
     // --- Site crawl (B-4) -------------------------------------------------
