@@ -533,6 +533,12 @@ function renderOtherMedia(others) {
   return details;
 }
 function render() {
+  // A bulk run owns the Rescan button: a mid-run render (a download
+  // event, a settled ping) rebuilds the list but must not re-enable
+  // it — only downloadAll() re-enables it, when the run ends. This
+  // only ever disables; scanActiveTab still owns re-enabling after
+  // a scan, so a render during a scan leaves that alone.
+  if (bulkRunning) rescanBtn.disabled = true;
   sourceList.replaceChildren();
   appendNativePermissionNote();
   appendHostPermissionNote();
@@ -558,6 +564,7 @@ function render() {
   // the sniffed manifest stays as the fallback when they do not).
   if (isYtDlpCard) {
     renderYtDlpCard();
+    appendDownloadAllButton();
     const others = sources.filter((source) => source !== primarySource);
     const otherSection = renderOtherMedia(others);
     if (otherSection) sourceList.append(otherSection);
@@ -587,6 +594,7 @@ function render() {
   // means no inspect has returned yet, so the placeholder stays
   // until autoInspectPrimary fills it in.
   if (primaryVariants) updatePrimaryCard();
+  appendDownloadAllButton();
   const otherSection = renderOtherMedia(others);
   if (otherSection) sourceList.append(otherSection);
   appendInterceptNote();
@@ -814,35 +822,228 @@ async function downloadOne(source) {
   // other-media rows. Returns a result instead of touching the UI,
   // so the caller can summarize.
   //
-  // Fix 3: no silent browser fallback for Direct media. Previously a
-  // missing nativeMessaging permission, or any native failure, fell
-  // through to BROWSER_DOWNLOAD, and a googlevideo segment downloaded
-  // that way is a single audio/video chunk (the audio-only bug), with
-  // no error shown. Now every kind goes through the ThunderLoad
-  // engine, and a missing permission or a disconnected/erroring host
-  // returns the clear "app not connected" error pointing at the
-  // desktop app's Settings → Browser connection step. There is no explicit
-  // "Download in browser" action in the popup, so no browser-download
-  // path remains in this function. There is no permission prompt on
-  // click: nativeMessaging is a required permission.
+  // M-28: every kind is inspected with video.inspect BEFORE anything
+  // is downloaded. Previously only HLS/DASH rows were inspected and
+  // a Direct-media row went straight to download.start, which
+  // downloads the URL as-is (the host checks only http(s) and
+  // reserves a path) — so a googlevideo segment row downloaded a
+  // single audio/video chunk as "the video", the Fix 3 audio-only
+  // bug. The inspect picks the best downloadable variant and this
+  // function routes by its kind, exactly like the sniffed-manifest
+  // branch always did: HLS to video.download, DASH to
+  // dash.download, and download.start only for a variant the
+  // inspect confirmed as a single file.
+  //
+  // The inspect alone does not prove a single file: a lone segment
+  // answers the inspect's HEAD probe with video/mp4, so the engine
+  // blesses it as a "direct" variant. A URL shaped like a segment
+  // is therefore refused outright (isMediaSegmentUrl, mirroring the
+  // background's googlevideo/fragment checks) instead of being
+  // handed to download.start.
+  //
+  // Fail safe: an inspect failure, no downloadable variant, or a
+  // segment-shaped URL returns a clear error and downloads nothing.
+  // There is no browser-download path in this function and no
+  // permission prompt on click: nativeMessaging is a required
+  // permission, and a missing permission or a disconnected/erroring
+  // host returns the clear "app not connected" error pointing at
+  // the desktop app's Settings → Browser connection step.
   try {
-    if (source.kind === "HLS playlist" || source.kind === "DASH manifest") {
-      const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl });
-      if (!inspected?.ok) throw new Error(nativeErrorMessage(inspected?.error || "Could not inspect this media source."));
-      const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
-      variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
-      const selected = variants[0];
-      if (!selected) throw new Error(inspected.data?.variants?.[0]?.note || "No downloadable quality is exposed.");
-      const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
-      return await startVariant(selected, source, action);
+    const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl });
+    if (!inspected?.ok) throw new Error(nativeErrorMessage(inspected?.error || "Could not inspect this media source."));
+    const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
+    variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
+    const selected = variants[0];
+    if (!selected) throw new Error(inspected.data?.variants?.[0]?.note || "No downloadable quality is exposed.");
+    const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
+    if (action === "download.start" && isMediaSegmentUrl(selected.url)) {
+      throw new Error("This looks like a single chunk of a streamed video, not the whole file, so it was not downloaded.");
     }
-    const filename = filenameFromUrl(source.url, "download.bin");
-    const result = await requestNative("download.start", { url: source.url, filename, referer: pageUrl });
-    if (result?.ok) return { ok: true, message: "Download started in ThunderLoad." };
-    throw new Error(nativeErrorMessage(result?.error || "Could not start this download."));
+    return await startVariant(selected, source, action);
   } catch (error) {
     return { ok: false, error: nativeErrorMessage(error) };
   }
+}
+// M-28: a URL shaped like one fragment of a streamed video, not a
+// file of its own. Mirrors the background's checks: a googlevideo
+// segment carries its media type in query params (mime=audio/mp4 vs
+// mime=video/mp4, itag=140 for audio-only AAC), and other CDNs
+// serve fragments as seg-3/chunk_12 paths or seq=/seg=/range=
+// query params. The engine's inspect cannot make this call — the
+// HEAD probe sees video/mp4 on a chunk too — so the popup makes it
+// here, at the one place a lone segment could reach download.start.
+function isMediaSegmentUrl(candidate) {
+  try {
+    const parsed = new URL(candidate);
+    if (/\.googlevideo\.com$/i.test(parsed.hostname)) {
+      const mime = parsed.searchParams.get("mime") || "";
+      const itag = parsed.searchParams.get("itag") || "";
+      if (mime || itag) {
+        const mediaType = /^audio\//i.test(mime) ? "audio" : /^video\//i.test(mime) ? "video" : null;
+        if (mediaType || /^\d+$/.test(itag)) return true;
+      }
+    }
+    if (/(seg|segment|chunk|part)[-_ ]?\d+/i.test(parsed.pathname)) return true;
+    if (/(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i.test(parsed.search)) return true;
+    return false;
+  } catch (_) { return false; }
+}
+// M-10: one-click Download All. The items are exactly what the
+// popup lists: the primary video's best variant plus every
+// other-media row. Each item runs through its own existing per-row
+// download function — downloadOne for a sniffed source (which
+// inspects the source and picks its best variant, exactly like
+// the primary button does when no variants are known yet) and
+// startYtDlpVariant for the yt-dlp best format — so every gate
+// that applies to a single click applies here too, per item. The
+// scan-time gates (segment/manifest exclusion, single-file
+// handling) apply by construction: only listed items are ever
+// queued. Subtitles are not media items and are left out.
+//
+// The yt-dlp card and the sniffed rows can describe the same video:
+// render() returns early in the yt-dlp branch without ever setting
+// primarySource, so the old `item !== primarySource` filter
+// excluded nothing and a sniffed row for the same video queued a
+// second download of it. The background only suppresses googlevideo
+// rows and YouTube DASH manifests when yt-dlp formats exist, and
+// deliberately never suppresses rows for a generic-fallback result
+// — so the dedupe has to happen here, in downloadAllItems.
+let bulkRunning = false;
+let bulkTotal = 0;
+let bulkDone = 0;
+let bulkFailed = 0;
+function downloadAllItems() {
+  const items = [];
+  // A sniffed row for the same video is dropped on the only
+  // identity both sides carry: the media URL. A yt-dlp variant's
+  // `url` is the format's own URL (the manifest URL for an HLS/DASH
+  // format, the direct file URL for a generic format) and a sniffed
+  // row's `url` is the URL sniffing caught — equal URLs are the same
+  // stream. A row whose URL is the page URL itself (a tab opened
+  // straight on a media file) is the same video too. Neither side
+  // carries any other shared identity (no page/master link on a
+  // variant, no video id on a sniffed row), so a sniffed master
+  // manifest whose URL yt-dlp never reports as a format URL — an
+  // HLS master next to its rendition playlists — is not caught by
+  // the URL dedupe; the kind check in the loop below covers it.
+  let ytdlpUrls = null;
+  if (ytdlpVariants?.length) {
+    // Snapshot the best variant: the closure must not re-read the
+    // module variable at run time, or a mid-run rescan replacing
+    // ytdlpVariants would make it download a different format — or
+    // throw on an undefined variant when the new list is empty.
+    const bestYtDlp = ytdlpVariants[0];
+    items.push({ label: ytdlpTitle || "This video", download: () => startYtDlpVariant(bestYtDlp) });
+    ytdlpUrls = new Set(ytdlpVariants.map((variant) => variant.url).filter(Boolean));
+  } else if (primarySource) {
+    items.push({ label: otherLabel(primarySource), download: () => downloadOne(primarySource) });
+  }
+  for (const source of sources.filter((item) => item !== primarySource)) {
+    if (ytdlpUrls && (ytdlpUrls.has(source.url) || source.url === pageUrl)) continue;
+    // A manifest/playlist row is the same video the yt-dlp card
+    // already represents: yt-dlp's format URLs are the rendition
+    // playlist URLs, never the master manifest URL, so the exact-URL
+    // dedupe above cannot catch the master row and Download All
+    // would queue the video twice — once via the yt-dlp card, once
+    // via downloadOne re-inspecting the master. Skip it here, in the
+    // yt-dlp branch only: with no yt-dlp card the manifest row is
+    // the only way to download that video, so it stays in the bulk
+    // list. The row itself stays listed with its per-row button
+    // working — only the bulk list skips it.
+    //
+    // Known limitation: on a page with a second, different video
+    // whose manifest row is listed, Download All will not bulk-queue
+    // that second video either — it stays available via its per-row
+    // button. That is the accepted cost of this extension-only fix:
+    // true manifest identity would need an engine field (the
+    // manifest URL on the yt-dlp format) outside this fix's file
+    // boundary. No directory-prefix or substring match is used here
+    // for the same reason: a genuinely different video sharing a
+    // CDN directory must never be silently skipped.
+    if (ytdlpUrls && (source.kind === "HLS playlist" || source.kind === "DASH manifest")) continue;
+    items.push({ label: otherLabel(source), download: () => downloadOne(source) });
+  }
+  return items;
+}
+// The Download All button: hidden when there is less than a list
+// to download (one item already has its own button; zero items
+// means nothing to download), disabled with a running count while
+// a bulk download is in progress. render() rebuilds it from the
+// bulk state, so a re-render mid-run (a download event, a settled
+// ping) keeps the same label and disabled state.
+function appendDownloadAllButton() {
+  const items = downloadAllItems();
+  if (items.length < 2) return;
+  const button = el("button", "primary primary-btn",
+    bulkRunning ? "Downloading all… " + bulkDone + "/" + bulkTotal : "Download all (" + items.length + ")");
+  button.id = "downloadAllBtn";
+  button.disabled = bulkRunning;
+  button.addEventListener("click", () => { void downloadAll(); });
+  sourceList.append(button);
+}
+function updateBulkButton() {
+  const button = document.getElementById("downloadAllBtn");
+  if (!button) return;
+  button.disabled = true;
+  button.textContent = "Downloading all… " + bulkDone + "/" + bulkTotal;
+}
+// Closing the popup mid-run abandons the rest of the run: this
+// loop lives in the popup's own JS context, so items that have not
+// started yet never start once the popup is gone, while downloads
+// already started keep running in the desktop engine — the popup
+// only starts them, it does not carry them. This cannot be fixed
+// from the popup; a run that must survive the popup closing would
+// have to live in the background worker instead.
+async function downloadAll() {
+  if (bulkRunning) return;
+  const items = downloadAllItems();
+  if (items.length < 2) return;
+  bulkRunning = true;
+  bulkTotal = items.length;
+  bulkDone = 0;
+  bulkFailed = 0;
+  const failures = [];
+  // A rescan mid-run replaces sources/ytdlpVariants while the loop
+  // is still working through the list built at click time, so the
+  // not-yet-started items would act on the new state. Rescan stays
+  // disabled until the run ends; render() re-asserts this on every
+  // mid-run rebuild, and the finally below re-enables it.
+  rescanBtn.disabled = true;
+  updateBulkButton();
+  // One item at a time, in list order: the native host handles one
+  // inspect + start per call, and a failure must not abort the
+  // items after it.
+  try {
+    for (const item of items) {
+      try {
+        const result = await item.download();
+        if (result?.ok === false) throw new Error(result?.error || "Could not start this download.");
+      } catch (error) {
+        bulkFailed++;
+        failures.push(item.label + ": " + nativeErrorMessage(error));
+      } finally {
+        bulkDone++;
+        updateBulkButton();
+      }
+    }
+  } finally {
+    bulkRunning = false;
+    rescanBtn.disabled = false;
+  }
+  // A failure stays visible like a single download failure
+  // (appendDownloadErrorNote) instead of vanishing with the toast;
+  // a clean run clears any earlier failure note.
+  if (failures.length) {
+    lastDownloadError = "Download all: " + (bulkTotal - bulkFailed) + " of " + bulkTotal + " started.";
+    lastDownloadDetail = failures.join(" · ");
+  } else {
+    lastDownloadError = null;
+    lastDownloadDetail = null;
+  }
+  showToast(failures.length
+    ? "Download all: " + (bulkTotal - bulkFailed) + " of " + bulkTotal + " started, " + bulkFailed + " failed."
+    : "Download all: " + bulkTotal + " downloads started.");
+  render();
 }
 async function startVariant(variant, source, action) {
   const filename = filenameFromUrl(source.url, "video");
@@ -989,7 +1190,12 @@ async function scanActiveTab() {
     sources = []; sourcesTruncated = false; render();
     showToast(error.message || String(error));
   } finally {
-    if (run === scanRun) rescanBtn.disabled = false;
+    // A bulk run owns the Rescan button too: if one started while
+    // this scan was in flight (a stale list re-rendered mid-scan
+    // can show the Download All button), the scan ending must not
+    // re-enable Rescan under it — downloadAll() re-enables it when
+    // the run ends.
+    if (run === scanRun) rescanBtn.disabled = bulkRunning;
   }
 }
 // Slice 6: the GenericIE fallback inspect for the popup. Runs only
