@@ -67,16 +67,19 @@ pub fn store_file_name() -> &'static str {
 /// unparseable, or carries no usable status.
 ///
 /// Only `Interrupted` may be handed over. That is the one status that
-/// proves the companion no longer owns the job: the host writes it when
-/// it exits mid-transfer, and the desktop poll rewrites a stale
-/// `Downloading`/`Paused`/`Failed` file to it only after 45 s without a
-/// heartbeat. Every other status is refused:
+/// proves the companion no longer owns the job: the host itself writes
+/// it when it exits mid-transfer (its disconnect path). The desktop
+/// poll never writes it (M-24): a heartbeat stale for over 45 s is
+/// only evidence of silence, so a merely-silent job stays live and is
+/// refused here — taking one over needs the desktop's explicit silent
+/// takeover, where the user decides the companion is gone. Every other
+/// status is refused:
 /// - `Downloading`, `Paused`, `Queued`, `Failed`, and any unknown status
 ///   mean the companion may still own the job. `Failed` in particular
 ///   is companion-retryable (the companion resumes it through its own
 ///   control channel and the frontend routes a `Failed` native row to
 ///   that resume, never to a handover); a `Failed` job whose companion
-///   has died becomes `Interrupted` via the stale-heartbeat flip, so
+///   has died is recovered through the explicit silent takeover, so
 ///   refusing it here loses nothing.
 /// - `Completed` has nothing to hand over, and `Cancelled` has had its
 ///   checkpoint deleted by the companion.
@@ -151,6 +154,13 @@ pub struct JobRecord {
     /// re-records over it. False for every other kind, and for rows
     /// written before this flag existed.
     pub live: bool,
+    /// Parallel connections this job started with, for a direct
+    /// download. Recorded at (re)start so a resume after an app
+    /// restart keeps the original count instead of the live setting.
+    /// None for rows written before this was recorded, and for kinds
+    /// whose resumes intentionally use the current setting (HLS/DASH).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connections: Option<usize>,
     pub origin: JobOrigin,
     pub state: JobState,
     /// Bytes downloaded so far (0 when unknown).
@@ -204,6 +214,7 @@ impl Default for JobRecord {
             url: String::new(),
             kind: JobKind::Direct,
             live: false,
+            connections: None,
             origin: JobOrigin::Desktop,
             state: JobState::Queued,
             downloaded: 0,
@@ -881,6 +892,7 @@ impl JobStore {
                 url,
                 kind,
                 live: false,
+                connections: None,
                 origin: JobOrigin::Desktop,
                 state: JobState::Interrupted,
                 downloaded: 0,
@@ -910,6 +922,7 @@ impl JobStore {
                 url,
                 kind: JobKind::Direct,
                 live: false,
+                connections: None,
                 origin: JobOrigin::Desktop,
                 state: JobState::Interrupted,
                 downloaded,
@@ -988,6 +1001,7 @@ mod tests {
             url: "https://example.com/archive.zip".to_string(),
             kind: JobKind::Direct,
             live: false,
+            connections: Some(16),
             origin: JobOrigin::Desktop,
             state: JobState::Downloading,
             downloaded: 1234,
@@ -1046,6 +1060,33 @@ mod tests {
         let old_row = store.get("old-1").expect("old row must load");
         let old_json = serde_json::to_value(old_row).unwrap();
         assert_ne!(old_json.get("live"), Some(&serde_json::Value::Bool(true)), "a row written without live must not come back live");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connections_round_trips_and_old_rows_default_to_unset() {
+        // The recorded start-time connection count must survive a
+        // save/load round-trip, and a row written by an older build
+        // (no `connections` field) must parse as unset rather than
+        // failing the load. Written through JSON so the test itself
+        // compiles before the field exists: without the field the
+        // `connections` key is dropped on parse and the round-trip
+        // assertion fails.
+        let dir = test_dir("connections");
+        let path = dir.join("jobs.json");
+        let text = r#"{"version":1,"jobs":[{"id":"new-1","name":"archive.zip","url":"https://example.com/archive.zip","kind":"direct","origin":"desktop","state":"Paused","downloaded":5,"detail":"Paused","createdAtMs":1700000000000,"updatedAtMs":1700000000000,"connections":16},{"id":"old-1","name":"old.zip","url":"https://example.com/old.zip","kind":"direct","origin":"desktop","state":"Paused","downloaded":5,"detail":"Paused","createdAtMs":1700000000000,"updatedAtMs":1700000000000}]}"#;
+        fs::write(&path, text).unwrap();
+        let (mut store, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none(), "rows with and without connections must both parse: {note:?}");
+        assert_eq!(store.get("new-1").expect("new row must load").connections, Some(16), "a row written with a count must keep it through load");
+        assert_eq!(store.get("old-1").expect("old row must load").connections, None, "a row written without a count must come back unset");
+        // ...and a recorded count survives a save/load round-trip.
+        let mut record = sample_record("rt-1");
+        record.connections = Some(4);
+        assert!(store.upsert(record).unwrap());
+        let (reloaded, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none());
+        assert_eq!(reloaded.get("rt-1").expect("round-tripped row must load").connections, Some(4), "a recorded count must survive save/load");
         let _ = fs::remove_dir_all(&dir);
     }
 
