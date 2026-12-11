@@ -6746,7 +6746,7 @@ mod tests {
     async fn dash_parallel_fetch_with_two_connections_uses_two_segments() {
         let segment_count = 12;
         let routes: Arc<RwLock<HashMap<String, Vec<u8>>>> = Arc::new(RwLock::new(HashMap::new()));
-        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
+        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()), expected_segments: 2, is_segment: |path: &str| path.contains("/seg-") && path.ends_with(".m4s") });
         let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = DashServerOptions {
             in_flight: Some(tracker.clone()),
@@ -7655,11 +7655,40 @@ mod hls_download_tests {
     /// the peak was recorded, so a surprising peak can be diagnosed
     /// instead of guessed at. Shared with the DASH fixture in
     /// `super::tests`, hence `pub(super)`.
+    ///
+    /// `peak_paths` is FROZEN, not max-tracked: it is written once, the
+    /// first time the number of segment paths in the in-flight set
+    /// reaches `expected_segments`, and never overwritten afterwards.
+    /// The old max-based snapshot was racy in two ways, and both bit
+    /// real CI runs (7 vs 8 on the v0.3.14 release, 6 vs 8 on macOS
+    /// for PR #100): (a) `current` is claimed by `fetch_add` BEFORE
+    /// the `paths` lock is acquired, so the thread holding the highest
+    /// pre-claimed count can win the lock first and snapshot while
+    /// other threads that already claimed a slot have not inserted
+    /// their paths yet; (b) the max is a TOTAL count, so it can be
+    /// recorded as 8 with {playlist + 7 segments} — the playlist guard
+    /// is still held in its trailing sleep — and when the 8th segment
+    /// then re-enters at total 8, not greater than the max, no
+    /// re-snapshot happens and the peak stays 7 segments. Freezing on
+    /// the segment count inside the `paths` lock cannot under-count
+    /// either way: the barrier holds all wave-1 segments in flight
+    /// simultaneously, so the 8th segment's `enter` necessarily finds
+    /// all 8 paths in the set. It also cannot over-count from a later
+    /// wave: a wave-2 segment can enter while wave-1 guards are still
+    /// held in their trailing sleep, so the set can transiently hold
+    /// 9 segment paths — but the snapshot is already frozen by then.
+    /// If the engine opens fewer connections than expected, the count
+    /// never reaches `expected_segments`, no snapshot is ever frozen,
+    /// and `peak_paths` stays empty, so the test still fails.
+    /// `is_segment` tells segment paths apart from the playlist /
+    /// manifest / init fetches, which share the tracker on HLS.
     pub(super) struct InFlightTracker {
         pub(super) current: AtomicUsize,
         pub(super) max: AtomicUsize,
         pub(super) paths: Mutex<std::collections::HashSet<String>>,
         pub(super) peak_paths: Mutex<Vec<String>>,
+        pub(super) expected_segments: usize,
+        pub(super) is_segment: fn(&str) -> bool,
     }
 
     impl InFlightTracker {
@@ -7670,7 +7699,27 @@ mod hls_download_tests {
                 paths.insert(path.to_string());
                 if current > self.max.load(Ordering::Relaxed) {
                     self.max.store(current, Ordering::Relaxed);
-                    *self.peak_paths.lock().unwrap() = paths.iter().cloned().collect();
+                }
+                // Freeze the peak snapshot the first time the segment
+                // count in the set reaches the expected concurrency,
+                // and never overwrite it (see the struct docs for why
+                // a max-based snapshot under-counts here). The count
+                // is computed from the set under its own lock, so no
+                // thread can sit between claiming a slot and inserting
+                // its path. An expected count of 0 keeps the old
+                // max-based snapshot; no construction site uses it.
+                if self.expected_segments == 0 {
+                    if current == self.max.load(Ordering::Relaxed) {
+                        *self.peak_paths.lock().unwrap() = paths.iter().cloned().collect();
+                    }
+                } else {
+                    let mut peak = self.peak_paths.lock().unwrap();
+                    if peak.is_empty() {
+                        let segments = paths.iter().filter(|p| (self.is_segment)(p.as_str())).count();
+                        if segments >= self.expected_segments {
+                            *peak = paths.iter().cloned().collect();
+                        }
+                    }
                 }
             }
             InFlightGuard { tracker: self, path: path.to_string() }
@@ -9100,7 +9149,7 @@ mod hls_download_tests {
         let segment_count = 24;
         let (mut routes, bodies) = segment_routes(segment_count, 128 * 1024);
         routes.insert("/media.m3u8".into(), media_playlist(segment_count).into_bytes());
-        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
+        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()), expected_segments: 8, is_segment: |path: &str| path.starts_with("/seg") && path.ends_with(".ts") });
         let barrier = Arc::new(ConcurrencyBarrier { target: 8, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = HlsServerOptions {
             in_flight: Some(tracker.clone()),
@@ -9127,6 +9176,10 @@ mod hls_download_tests {
         // That overlap is a fixture artifact, not a ninth connection —
         // the engine opens exactly 8 segment fetches, which the barrier
         // proves by holding all 8 in flight at once.
+        // The peak snapshot is frozen the first time 8 segment paths
+        // are in flight at once (see InFlightTracker), so a playlist
+        // guard still held, or a later wave overlapping the first,
+        // can neither shrink nor grow it afterwards.
         // The barrier assertion comes first: if any waiter timed out,
         // the first batch never held all 8 at once, and the peak below
         // would measure a desynchronized download, not the engine.
@@ -9155,7 +9208,7 @@ mod hls_download_tests {
         let segment_count = 24;
         let (mut routes, bodies) = segment_routes(segment_count, 128 * 1024);
         routes.insert("/media.m3u8".into(), media_playlist(segment_count).into_bytes());
-        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()) });
+        let tracker = Arc::new(InFlightTracker { current: AtomicUsize::new(0), max: AtomicUsize::new(0), paths: Mutex::new(std::collections::HashSet::new()), peak_paths: Mutex::new(Vec::new()), expected_segments: 2, is_segment: |path: &str| path.starts_with("/seg") && path.ends_with(".ts") });
         let barrier = Arc::new(ConcurrencyBarrier { target: 2, arrived: AtomicUsize::new(0), timed_out: AtomicBool::new(false) });
         let options = HlsServerOptions {
             in_flight: Some(tracker.clone()),
