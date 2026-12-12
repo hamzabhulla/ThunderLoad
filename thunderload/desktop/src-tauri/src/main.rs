@@ -3350,6 +3350,14 @@ fn native_value_to_record(job: &Value) -> Option<JobRecord> {
             .map(str::to_string),
         audio_representation_id: job.get("audioRepresentationId").and_then(Value::as_str).map(str::to_string),
         scheduled_at_ms: None,
+        // Browser-started jobs never carry a recurring schedule;
+        // recurrence is a desktop scheduler feature (M-11), so the
+        // mirror row is one-shot like its scheduled_at_ms above.
+        recurrence: None,
+        recurrence_weekday: None,
+        recurrence_end_ms: None,
+        recurrence_max_retries: None,
+        recurrence_retries: 0,
         session,
         detail: job.get("detail").and_then(Value::as_str).unwrap_or("Started from browser extension").to_string(),
         error: job.get("error").and_then(Value::as_str).map(str::to_string),
@@ -5603,6 +5611,10 @@ mod live_job_tests {
             error: None,
             live: true,
             connections: None,
+            recurrence: None,
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
         };
         let record = sync_job_to_record(live);
         assert!(
@@ -5627,6 +5639,10 @@ mod live_job_tests {
             error: None,
             live: false,
             connections: None,
+            recurrence: None,
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
         };
         assert!(
             !sync_job_to_record(vod).live,
