@@ -470,38 +470,42 @@ function withExtension(name, extension) {
   return trimmed + "." + extension;
 }
 
+// PR 2: standalone browser-download fallback. When the desktop
+// app is not connected, a direct single-file download may still
+// go through the browser: the file itself is the download, so
+// there is no segment or manifest to get wrong. HLS/DASH
+// manifests and yt-dlp formats stay engine-only: a browser fetch
+// of those is a fragment or a playlist, not the video. The gate
+// is the URL itself, a real media file extension on the path,
+// never a googlevideo segment (no file extension, mime/itag
+// params) and never a playlist. The connected check is the one
+// the caller already makes (permission, then a native request
+// failing as a connection error); nothing new is probed.
+// M-29: hoisted to top level from quickDownloadMedia so the
+// context-menu handler reuses this same gate instead of a second
+// copy of the rule.
+const SINGLE_FILE_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+// A DASH/HLS fragment is often served as .mp4 from a non-googlevideo
+// CDN, so the extension alone cannot prove a single file. A
+// segment shaped path (seg-3, chunk_12) or a segment or sequence
+// query param (?seq=, &seg=, range=) is a fragment, not the video.
+const SEGMENT_PATH = /(seg|segment|chunk|part)[-_ ]?\d+/i;
+const SEGMENT_QUERY = /(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i;
+function isSingleFileUrl(candidate) {
+  try {
+    const parsed = new URL(candidate);
+    if (!/^https?:$/i.test(parsed.protocol)) return false;
+    if (parseGoogleVideoSegment(candidate)) return false;
+    if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(parsed.pathname)) return false;
+    if (SEGMENT_PATH.test(parsed.pathname)) return false;
+    if (SEGMENT_QUERY.test(parsed.search)) return false;
+    return SINGLE_FILE_EXT.test(parsed.pathname);
+  } catch (_) { return false; }
+}
+
 async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false }) {
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
-  // PR 2: standalone browser-download fallback. When the desktop
-  // app is not connected, a direct single-file download may still
-  // go through the browser: the file itself is the download, so
-  // there is no segment or manifest to get wrong. HLS/DASH
-  // manifests and yt-dlp formats stay engine-only: a browser fetch
-  // of those is a fragment or a playlist, not the video. The gate
-  // is the URL itself, a real media file extension on the path,
-  // never a googlevideo segment (no file extension, mime/itag
-  // params) and never a playlist. The connected check is the one
-  // this function already makes (permission, then a native request
-  // failing as a connection error); nothing new is probed.
-  const SINGLE_FILE_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
-  // A DASH/HLS fragment is often served as .mp4 from a non-googlevideo
-  // CDN, so the extension alone cannot prove a single file. A
-  // segment shaped path (seg-3, chunk_12) or a segment or sequence
-  // query param (?seq=, &seg=, range=) is a fragment, not the video.
-  const SEGMENT_PATH = /(seg|segment|chunk|part)[-_ ]?\d+/i;
-  const SEGMENT_QUERY = /(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i;
-  function isSingleFileUrl(candidate) {
-    try {
-      const parsed = new URL(candidate);
-      if (!/^https?:$/i.test(parsed.protocol)) return false;
-      if (parseGoogleVideoSegment(candidate)) return false;
-      if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(parsed.pathname)) return false;
-      if (SEGMENT_PATH.test(parsed.pathname)) return false;
-      if (SEGMENT_QUERY.test(parsed.search)) return false;
-      return SINGLE_FILE_EXT.test(parsed.pathname);
-    } catch (_) { return false; }
-  }
   async function browserFallbackDownload(candidate, fallbackName) {
     // The intercept guard reads byExtensionId, but Chrome leaves
     // that empty on the onCreated snapshot (verified live: a probe
@@ -1616,6 +1620,22 @@ api.contextMenus?.onClicked.addListener(async (info, tab) => {
       jobUrlById.set(jobId, info.linkUrl);
       clearDownloadNotice();
     }
+    return;
+  }
+  // M-29: the browser fallback here had no single-file gate at all:
+  // right-clicking a .m3u8/.mpd link (or a segment URL) with the app
+  // down downloaded the raw playlist/fragment in the browser. The
+  // fallback goes through the same isSingleFileUrl gate the panel
+  // path uses (mayBrowserFallback): a manifest or segment is
+  // refused, never browser-downloaded, and no "Downloaded in the
+  // browser" notice is recorded for it. The refusal error is the
+  // same one the panel path returns for the same case
+  // (nativeErrorMessage: the not-connected message when the host is
+  // down), so the user is told the desktop app is needed.
+  if (!isSingleFileUrl(info.linkUrl)) {
+    const error = nativeErrorMessage(native?.error) || NATIVE_NOT_CONNECTED_ERROR;
+    recordDownloadNotice({ kind: "context-fallback", url: info.linkUrl, filename, ok: false, error });
+    api.runtime.sendMessage({ type: "CONTEXT_DOWNLOAD_RESULT", result: { ok: false, error } }).catch(() => {});
     return;
   }
   try {

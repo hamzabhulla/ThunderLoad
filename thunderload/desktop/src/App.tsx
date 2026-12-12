@@ -17,8 +17,16 @@ type GrabResult = { items: GrabItem[]; truncated: boolean; pagesVisited?: number
 // download-paused events this handler already uses, so nothing
 // reads it. (It was declared and never read.)
 type Progress = { downloaded: number; total?: number; percent?: number; segments_done?: number; segments_total?: number };
-type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; source?: "native"; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number };
-type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number };
+// M-11: a recurring scheduled download. `kind` is the repeat, `weekday`
+// (0 = Sunday .. 6 = Saturday) is the weekly repeat day, derived from
+// the first start time — weekly always repeats on the first start's
+// weekday. `endMs` is the series end: no occurrence at or after it
+// fires. `maxRetries` is the cap on consecutive failed scheduled
+// starts; absent means the backend default (3).
+type RecurrenceKind = "daily" | "weekly";
+type ScheduleRecurrence = { kind: RecurrenceKind; weekday?: number; endMs?: number; maxRetries?: number };
+type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; source?: "native"; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
+type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type SyncJobsResult = { added: number; failed: string[] };
 
 const HISTORY_KEY = "thunderload.history.v2";
@@ -280,7 +288,15 @@ function storedJobToItem(row: StoredJob): Item {
     // Restore the recorded start-time connection count, or a resume
     // after an app restart silently takes the live setting instead
     // of the count the job started with.
-    connections: row.connections
+    connections: row.connections,
+    // M-11: restore the recurring schedule, or a re-seeded row loses
+    // its series. Only the two known words count; a bad weekday is
+    // dropped and the backend falls back to the anchor's weekday.
+    recurrence: row.recurrence === "daily" || row.recurrence === "weekly" ? row.recurrence : undefined,
+    recurrenceWeekday: typeof row.recurrenceWeekday === "number" && row.recurrenceWeekday >= 0 && row.recurrenceWeekday <= 6 ? row.recurrenceWeekday : undefined,
+    recurrenceEndMs: typeof row.recurrenceEndMs === "number" && Number.isFinite(row.recurrenceEndMs) ? row.recurrenceEndMs : undefined,
+    recurrenceMaxRetries: typeof row.recurrenceMaxRetries === "number" && row.recurrenceMaxRetries >= 1 ? row.recurrenceMaxRetries : undefined,
+    recurrenceRetries: typeof row.recurrenceRetries === "number" && row.recurrenceRetries >= 0 ? row.recurrenceRetries : undefined
   };
 }
 function itemToSyncJob(item: Item) {
@@ -297,7 +313,14 @@ function itemToSyncJob(item: Item) {
     // Carry the recorded start-time count when syncing to the
     // durable store, or a row synced before its first backend start
     // comes back without one.
-    connections: item.connections ?? null
+    connections: item.connections ?? null,
+    // M-11: carry the recurring schedule, or a queued series loses
+    // it on the first sync (sync_jobs only inserts rows the store
+    // does not know yet, so this is the row's only write).
+    recurrence: item.recurrence ?? null,
+    recurrenceWeekday: item.recurrenceWeekday ?? null,
+    recurrenceEndMs: item.recurrenceEndMs ?? null,
+    recurrenceMaxRetries: item.recurrenceMaxRetries ?? null
   };
 }
 function pageInfo(page: Page) {
@@ -351,8 +374,36 @@ function fileTypeOf(item: Item): FileType {
 // this fix — must not bring it back onto the Scheduler page.
 function forgetStaleSchedule(item: Item): Item {
   if (item.scheduledAt === undefined) return item;
+  // M-11: a recurring series keeps its next run while it is still
+  // waiting (Queued) or paused — the schedule belongs to the series,
+  // not to the occurrence that already fired. A paused series only
+  // fires again once the user resumes it; a Queued one with a
+  // checkpoint resumes that partial at the next run.
+  if (item.recurrence && (item.status === "Queued" || item.status === "Paused")) return item;
   if (item.status === "Queued" && !item.targetPath) return item;
   return { ...item, scheduledAt: undefined };
+}
+
+// "YYYY-MM-DDTHH:mm" in local time, for schedule_app_wake (the same
+// shape the datetime-local inputs produce).
+function toLocalDateTimeInput(ms: number): string {
+  const date = new Date(ms - new Date(ms).getTimezoneOffset() * 60000);
+  return date.toISOString().slice(0, 16);
+}
+
+// "Daily" / "Weekly · Mondays", for the Scheduler page and inspector.
+function repeatLabel(item: Item): string {
+  if (item.recurrence === "daily") return "Daily";
+  if (item.recurrence === "weekly") {
+    const weekday = item.recurrenceWeekday !== undefined
+      ? item.recurrenceWeekday
+      : item.scheduledAt !== undefined ? new Date(item.scheduledAt).getDay() : undefined;
+    const name = weekday !== undefined
+      ? ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"][weekday]
+      : undefined;
+    return name ? "Weekly · " + name : "Weekly";
+  }
+  return "";
 }
 
 // True when keyboard focus sits in an editable field: global shortcuts
@@ -368,6 +419,11 @@ export default function App() {
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [scheduleAt, setScheduleAt] = useState("");
+  // M-11: repeat for the Add dialog's "Start later". Shown only when
+  // a start time is set — a repeat needs a first start. Weekly
+  // repeats on the first start's weekday; the end is optional.
+  const [scheduleRepeat, setScheduleRepeat] = useState<"off" | "daily" | "weekly">("off");
+  const [scheduleEnd, setScheduleEnd] = useState("");
   const [videoUrl, setVideoUrl] = useState("");
   // The URL the variants were actually inspected from. The input above
   // stays editable, so the Download button must not read the live input
@@ -463,6 +519,9 @@ export default function App() {
   const [grabberVariantBusy, setGrabberVariantBusy] = useState<string | null>(null);
   const [grabNotice, setGrabNotice] = useState("");
   const [grabScheduleAt, setGrabScheduleAt] = useState("");
+  // M-11: same repeat controls for the site grabber's "Start later".
+  const [grabScheduleRepeat, setGrabScheduleRepeat] = useState<"off" | "daily" | "weekly">("off");
+  const [grabScheduleEnd, setGrabScheduleEnd] = useState("");
   // Site crawl: off by default, so the grab behaves exactly as before
   // until the user turns it on. Depth 2 and 20 pages match the engine
   // defaults; the crawl stays on the start page's site.
@@ -1150,9 +1209,46 @@ export default function App() {
           // busy sets so a later cancel routes by status again.
           startingIds.current.delete(payload.jobId);
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
-          setItems((current) => current.map((item) => item.id === payload.jobId
-            ? { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined }
-            : item));
+          setItems((current) => current.map((item) => {
+            if (item.id !== payload.jobId) return item;
+            if (item.recurrence && item.scheduledAt) {
+              // M-11: the series continues — back to the queue for
+              // the armed next run, as a fresh download (the finished
+              // file stays on disk, the row no longer points at it,
+              // so a later Cancel cannot delete it). The backend
+              // confirms the re-queue; if the series ended while
+              // this run was going, it comes back Completed instead.
+              // If the backend cannot be reached the optimistic
+              // queueing stands and the startup recovery heals the
+              // row — the series stalls rather than dying.
+              void invoke<number | null>("requeue_recurring_job", { jobId: payload.jobId }).then((next) => {
+                if (!next) {
+                  setItems((current) => current.map((entry) => entry.id === payload.jobId
+                    ? { ...entry, status: "Completed", percent: 100, targetPath: payload.path || entry.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+                    : entry));
+                  return;
+                }
+                // M-11 audit: the backend recomputes the next run
+                // when the armed time is stale (a run longer than the
+                // interval, or a failed advance), so apply the
+                // returned time — the armed time this row was queued
+                // with can be in the past, and the dispatcher would
+                // fire the series a full interval early. The OS wake
+                // registered for the armed time moves with it
+                // (schedule_app_wake replaces the same job's wake).
+                // Only while the row is still waiting: a row the user
+                // cancelled meanwhile must not come back to the queue.
+                if (next !== item.scheduledAt) {
+                  void invoke<string>("schedule_app_wake", { jobId: payload.jobId, localDateTime: toLocalDateTimeInput(next) }).catch(() => {});
+                }
+                setItems((current) => current.map((entry) => entry.id === payload.jobId && entry.status === "Queued"
+                  ? { ...entry, scheduledAt: next, detail: "Next run " + new Date(next).toLocaleString() }
+                  : entry));
+              }).catch(() => {});
+              return { ...item, status: "Queued", percent: 0, downloaded: 0, targetPath: undefined, detail: "Next run " + new Date(item.scheduledAt).toLocaleString(), error: undefined };
+            }
+            return { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined };
+          }));
           setNotice("Download completed.");
         }),
         listen<{ jobId: string; targetPath: string }>("download-paused", ({ payload }) => {
@@ -1179,17 +1275,50 @@ export default function App() {
             // race only, but the row must stay honest if it ever fires:
             // the recording stays on disk, with its size.
             ? item.live
-              ? { ...item, status: "Cancelled", detail: "Recording stopped · partial file kept", scheduledAt: undefined }
-              : { ...item, status: "Cancelled", detail: "Cancelled · partial file removed", targetPath: undefined, downloaded: 0, percent: 0, scheduledAt: undefined }
+              ? { ...item, status: "Cancelled", detail: "Recording stopped · partial file kept", scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+              : { ...item, status: "Cancelled", detail: "Cancelled · partial file removed", targetPath: undefined, downloaded: 0, percent: 0, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
             : item));
         }),
 listen<{ jobId: string; error: string; targetPath?: string }>("download-error", ({ payload }) => {
           speedSamples.current.delete(payload.jobId);
           startingIds.current.delete(payload.jobId);
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
-          setItems((current) => current.map((item) => item.id === payload.jobId
-            ? { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined }
-            : item));
+          setItems((current) => current.map((item) => {
+            if (item.id !== payload.jobId) return item;
+            if (item.recurrence && item.scheduledAt) {
+              // M-11: a failed transfer still counts as an occurrence
+              // — the series re-queues for its next run (it does not
+              // consume a retry; the cap is for starts that never
+              // launched). Same confirm-and-correct as the complete
+              // handler above.
+              void invoke<number | null>("requeue_recurring_job", { jobId: payload.jobId }).then((next) => {
+                if (!next) {
+                  setItems((current) => current.map((entry) => entry.id === payload.jobId
+                    ? { ...entry, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || entry.targetPath, error: payload.error, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+                    : entry));
+                  return;
+                }
+                // M-11 audit: same as the complete handler above —
+                // apply the returned next run, not the armed time,
+                // and move the OS wake with it when it differs.
+                // Only while the row is still waiting: a row the user
+                // cancelled meanwhile must not come back to the queue.
+                if (next !== item.scheduledAt) {
+                  void invoke<string>("schedule_app_wake", { jobId: payload.jobId, localDateTime: toLocalDateTimeInput(next) }).catch(() => {});
+                }
+                setItems((current) => current.map((entry) => entry.id === payload.jobId && entry.status === "Queued"
+                  ? { ...entry, scheduledAt: next, detail: "Transfer failed · next run " + new Date(next).toLocaleString() }
+                  : entry));
+              }).catch(() => {});
+              // The failed occurrence keeps its target: the backend
+              // preserves the checkpoint on re-queue, so the next run
+              // resumes the partial instead of starting over — and
+              // the row still owns the checkpoint, so no ghost
+              // Interrupted row is imported at the next startup.
+              return { ...item, status: "Queued", percent: 0, downloaded: 0, targetPath: payload.targetPath || item.targetPath, detail: "Transfer failed · next run " + new Date(item.scheduledAt).toLocaleString(), error: payload.error };
+            }
+            return { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined };
+          }));
           setNotice(payload.error);
         })
       ]);
@@ -1219,9 +1348,35 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     next.forEach((item) => startingIds.current.add(item.id));
     setItems((current) => current.map((item) => ids.has(item.id) ? { ...item, status: "Downloading", detail: "Starting transfer…" } : item));
     next.forEach(async (item) => {
-      try {
-        if (item.scheduledAt) {
-          void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+      // M-11: a recurring series re-arms BEFORE this occurrence
+      // starts — the next run is armed in the durable row first, so
+      // a crash mid-download cannot lose the series, and the advance
+      // is idempotent: a second dispatcher pass for the same
+      // occurrence gets the armed time back instead of advancing
+      // twice, so a series never fires twice for one occurrence.
+      let seriesEnded = false;
+      if (item.scheduledAt) {
+        void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+        if (item.recurrence) {
+          try {
+            const armed = await invoke<number | null>("advance_schedule", { jobId: item.id, firedAtMs: item.scheduledAt });
+            if (armed) {
+              // The OS wake for the next run replaces the one that
+              // just fired.
+              void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(armed) }).catch(() => {});
+              setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: armed, detail: "Starting · next run " + new Date(armed).toLocaleString() } : entry));
+            } else {
+              // The series reached its end: this is the last run.
+              seriesEnded = true;
+              setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
+            }
+          } catch {
+            // The advance failed (backend unavailable): start this
+            // occurrence anyway. The row keeps its old schedule,
+            // and the startup recovery re-arms it — the series
+            // stalls rather than dying.
+          }
+        } else {
           // The schedule has fired: forget it so the job leaves the
           // Scheduler page and badge now, and pass no schedule to the
           // start call below — the backend records the value it is
@@ -1229,6 +1384,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // job back onto the Scheduler page after a restart.
           setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined } : entry));
         }
+      }
+      try {
         if (item.kind === "ytdlp") {
           // The format selector is representationId (+ "+" +
           // audioRepresentationId for a merged pick) — the backend
@@ -1298,6 +1455,36 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // Cancelled and emitted download-cancelled, so the row must
         // not flip to Failed here.
         if (String(error) === "Download cancelled before it started.") return;
+        // M-11: a failed scheduled start counts against the series
+        // retry cap — the series stays armed for its next run until
+        // the cap is hit.
+        if (item.scheduledAt && item.recurrence && !seriesEnded) {
+          let kept: number | null | undefined;
+          try { kept = await invoke<number | null>("note_schedule_failure", { jobId: item.id }); }
+          catch { kept = undefined; }
+          if (kept) {
+            // M-11 audit: the backend recomputes the next run when
+            // the armed time is stale, so the OS wake registered for
+            // the armed time moves with it (schedule_app_wake
+            // replaces the same job's wake).
+            if (kept !== item.scheduledAt) {
+              void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(kept) }).catch(() => {});
+            }
+            setItems((current) => current.map((entry) => entry.id === item.id
+              ? { ...entry, status: "Queued", scheduledAt: kept, detail: "Start failed · next run " + new Date(kept).toLocaleString(), error: String(error) }
+              : entry));
+            return;
+          }
+          if (kept === null) {
+            setItems((current) => current.map((entry) => entry.id === item.id
+              ? { ...entry, status: "Failed", detail: "Start failed · series stopped after repeated failures", error: String(error), scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+              : entry));
+            return;
+          }
+          // The backend could not be reached: keep the schedule on
+          // the row — the series stalls, and the startup recovery
+          // re-arms it, rather than dying silently.
+        }
         setItems((current) => current.map((entry) => entry.id === item.id
           ? { ...entry, status: "Failed", detail: "Could not start", error: String(error) }
           : entry));
@@ -1320,7 +1507,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   // nothing was queued or opened (invalid URL, past schedule,
   // webpage verdict, live DASH) — downloadGrabbed and the
   // LinkGrabber count on this.
-  async function add(value: string, saveAs?: string, requestedKind?: Kind, representationId?: string, audioRepresentationId?: string, live?: boolean, scheduledFor?: string, clearForm = false): Promise<boolean> {
+  async function add(value: string, saveAs?: string, requestedKind?: Kind, representationId?: string, audioRepresentationId?: string, live?: boolean, scheduledFor?: string, clearForm = false, scheduleRecurrence?: ScheduleRecurrence): Promise<boolean> {
     const clean = value.trim();
     if (!/^https?:\/\//i.test(clean)) { setNotice("Enter a valid HTTP or HTTPS URL."); return false; }
     let kind: Kind = requestedKind || "direct";
@@ -1335,6 +1522,29 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (scheduledAt !== undefined && (!Number.isFinite(scheduledAt) || scheduledAt <= Date.now())) {
       setNotice("Choose a future start time, or clear the schedule field.");
       return false;
+    }
+    // M-11: a repeat needs a first start, and the series end must be
+    // after it. The weekly repeat day is the first start's weekday.
+    let recurrence: ScheduleRecurrence | undefined;
+    if (scheduleRecurrence) {
+      if (scheduledAt === undefined) {
+        setNotice("Choose a start time to repeat a download.");
+        return false;
+      }
+      if (scheduleRecurrence.kind !== "daily" && scheduleRecurrence.kind !== "weekly") {
+        setNotice("Choose Daily or Weekly to repeat a download.");
+        return false;
+      }
+      if (scheduleRecurrence.endMs !== undefined && (!Number.isFinite(scheduleRecurrence.endMs) || scheduleRecurrence.endMs <= scheduledAt)) {
+        setNotice("The repeat end must be after the first start time.");
+        return false;
+      }
+      recurrence = {
+        kind: scheduleRecurrence.kind,
+        weekday: scheduleRecurrence.kind === "weekly" ? new Date(scheduledAt).getDay() : undefined,
+        endMs: scheduleRecurrence.endMs,
+        maxRetries: scheduleRecurrence.maxRetries
+      };
     }
     let resolvedRepId = representationId;
     let resolvedAudioRepId = audioRepresentationId;
@@ -1440,9 +1650,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       // never take this path (yt-dlp handles its own, DASH live is
       // refused by the engine).
       live: resolvedLive === true && kind === "hls" ? true : undefined,
-      detail: scheduledAt ? "Scheduled for " + new Date(scheduledAt).toLocaleString() : "Waiting in queue",
+      detail: scheduledAt ? "Scheduled for " + new Date(scheduledAt).toLocaleString() + (recurrence ? " · Repeats " + recurrence.kind : "") : "Waiting in queue",
       createdAt: Date.now(),
-      scheduledAt
+      scheduledAt,
+      recurrence: recurrence?.kind,
+      recurrenceWeekday: recurrence?.weekday,
+      recurrenceEndMs: recurrence?.endMs,
+      recurrenceMaxRetries: recurrence?.maxRetries
     };
     // Append, not prepend. The table sorts newest-first for display
     // (`ordered`), but the dispatcher takes queued jobs in list order —
@@ -1473,7 +1687,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // The Add-dialog inputs are cleared only when this add came from the
     // dialog's own submit (clearForm). Retry, grabber, subtitle and
     // LinkGrabber adds must not wipe what the user typed in the dialog.
-    if (clearForm) { setUrl(""); setFilename(""); setScheduleAt(""); }
+    if (clearForm) { setUrl(""); setFilename(""); setScheduleAt(""); setScheduleRepeat("off"); setScheduleEnd(""); }
     return true;
   }
   async function pause(item: Item) {
@@ -1588,7 +1802,9 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       await invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
       // A cancelled schedule is no longer waiting: forget it so the job
       // leaves the Scheduler page instead of lingering there as Cancelled.
-      setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined } : entry));
+      // M-11: cancelling a series ends it — the backend clears the
+      // recurrence with the Cancelled state, so clear it locally too.
+      setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
     }
     if (item.source === "native") {
       // The row flips to "Cancelling" BEFORE the invoke — the old code
@@ -1998,6 +2214,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (downloadingGrabbed) return;
     const chosen = grabbed.filter((item) => grabChecked[item.url]);
     if (!chosen.length) return;
+    // M-11: the grabber's repeat applies to every item it queues.
+    const grabRecurrence = grabScheduleRepeat === "off" || !grabScheduleAt ? undefined : { kind: grabScheduleRepeat, endMs: grabScheduleEnd ? new Date(grabScheduleEnd).getTime() : undefined };
     setDownloadingGrabbed(true);
     setGrabNotice("Queueing " + chosen.length + " item(s)…");
     let queued = 0;
@@ -2020,7 +2238,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // Await the add and count what actually queued — the old
           // fire-and-forget call counted every item while only the last
           // survived the stale closure.
-          if (await add(item.url, item.name, "dash", best.representationId, best.audioRepresentationId, undefined, grabScheduleAt || undefined)) queued += 1; else failed += 1;
+          if (await add(item.url, item.name, "dash", best.representationId, best.audioRepresentationId, undefined, grabScheduleAt || undefined, undefined, grabRecurrence)) queued += 1; else failed += 1;
         } else if (item.kind === "hls") {
           // Inspect first, like DASH: a live playlist must queue
           // through the live recorder, not the VOD path (which
@@ -2035,13 +2253,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             // VOD passes the chosen variant's media URL + audio rendition
             // like the live branch does — without them the download falls
             // back to the first variant.
-            if (best?.isLive) ok = await add(item.url, item.name, "hls", best.url, best.audioRepresentationId, true, grabScheduleAt || undefined);
-            else if (best) ok = await add(item.url, item.name, "hls", best.url, best.audioRepresentationId, undefined, grabScheduleAt || undefined);
-            else ok = await add(item.url, item.name, "hls", undefined, undefined, undefined, grabScheduleAt || undefined);
-          } catch { ok = await add(item.url, item.name, "hls", undefined, undefined, undefined, grabScheduleAt || undefined); }
+            if (best?.isLive) ok = await add(item.url, item.name, "hls", best.url, best.audioRepresentationId, true, grabScheduleAt || undefined, undefined, grabRecurrence);
+            else if (best) ok = await add(item.url, item.name, "hls", best.url, best.audioRepresentationId, undefined, grabScheduleAt || undefined, undefined, grabRecurrence);
+            else ok = await add(item.url, item.name, "hls", undefined, undefined, undefined, grabScheduleAt || undefined, undefined, grabRecurrence);
+          } catch { ok = await add(item.url, item.name, "hls", undefined, undefined, undefined, grabScheduleAt || undefined, undefined, grabRecurrence); }
           if (ok) queued += 1; else failed += 1;
         } else {
-          if (await add(item.url, item.name, "direct", undefined, undefined, undefined, grabScheduleAt || undefined)) queued += 1; else failed += 1;
+          if (await add(item.url, item.name, "direct", undefined, undefined, undefined, grabScheduleAt || undefined, undefined, grabRecurrence)) queued += 1; else failed += 1;
         }
       } catch { failed += 1; }
     }
@@ -2332,6 +2550,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         <ul className="activity-list">
           <li><strong>Created</strong><span>{new Date(item.createdAt).toLocaleString()}</span></li>
           {item.scheduledAt && <li><strong>Scheduled for</strong><span>{new Date(item.scheduledAt).toLocaleString()}</span></li>}
+          {item.recurrence && <li><strong>Repeats</strong><span>{repeatLabel(item)}{item.recurrenceEndMs ? " · ends " + new Date(item.recurrenceEndMs).toLocaleString() : " · no end date"}</span></li>}
           <li><strong>Current status</strong><span>{item.status} — {item.detail}</span></li>
           {item.error && <li><strong>Error</strong><span className="error-text">{item.error}</span></li>}
         </ul>
@@ -2343,15 +2562,17 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   // primary "+ Add" button (Motrix "+" pattern). Behaviour unchanged.
   function addDialog() {
     if (!addOpen) return null;
-    const closeAdd = () => { setAddOpen(false); setScheduleAt(""); };
+    const closeAdd = () => { setAddOpen(false); setScheduleAt(""); setScheduleRepeat("off"); setScheduleEnd(""); };
     return <div className="dialog-overlay" role="dialog" aria-label="Add a download" onClick={closeAdd}>
       <div className="dialog" onClick={(event) => event.stopPropagation()}>
         <div className="dialog-head"><div><h2>Add a download</h2><p>Direct file links and supported HLS playlists.</p></div><button className="remove-button" title="Close" aria-label="Close" onClick={closeAdd}>×</button></div>
-        <form onSubmit={(event) => { event.preventDefault(); if (addingUrl) return; setAddingUrl(true); void add(url, filename, undefined, undefined, undefined, undefined, scheduleAt || undefined, true).finally(() => setAddingUrl(false)); }}>
+        <form onSubmit={(event) => { event.preventDefault(); if (addingUrl) return; setAddingUrl(true); const recurrence = scheduleRepeat === "off" || !scheduleAt ? undefined : { kind: scheduleRepeat, endMs: scheduleEnd ? new Date(scheduleEnd).getTime() : undefined }; void add(url, filename, undefined, undefined, undefined, undefined, scheduleAt || undefined, true, recurrence).finally(() => setAddingUrl(false)); }}>
           <label htmlFor="download-url">Download URL</label>
           <input id="download-url" className="field" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com/archive.zip" autoFocus />
           <div className="add-actions"><div className="filename-field"><label htmlFor="download-name">Save as <small>OPTIONAL</small></label><input id="download-name" className="field" value={filename} onChange={(event) => setFilename(event.target.value)} placeholder="Use original filename" /></div><button type="submit" className="primary-button" disabled={addingUrl}>{addingUrl ? "Adding…" : "Add to queue ↗"}</button></div>
           <div className="schedule-row"><label htmlFor="schedule-at">Start later <small>OPTIONAL</small></label><input id="schedule-at" type="datetime-local" className="field schedule-field" min={scheduleMin} value={scheduleAt} onChange={(event) => setScheduleAt(event.target.value)} /></div>
+          {scheduleAt && <div className="schedule-row"><label htmlFor="schedule-repeat">Repeat <small>OPTIONAL</small></label><select id="schedule-repeat" className="field schedule-field" value={scheduleRepeat} onChange={(event) => setScheduleRepeat(event.target.value as "off" | "daily" | "weekly")}><option value="off">Just once</option><option value="daily">Every day</option><option value="weekly">Every week, same weekday</option></select></div>}
+          {scheduleAt && scheduleRepeat !== "off" && <div className="schedule-row"><label htmlFor="schedule-end">Stop repeating <small>OPTIONAL</small></label><input id="schedule-end" type="datetime-local" className="field schedule-field" min={scheduleMin} value={scheduleEnd} onChange={(event) => setScheduleEnd(event.target.value)} /></div>}
         </form>
         <div className="notice">{notice}</div>
         {url.trim() && <button className="text-link" onClick={() => { const clean = url.trim(); setVariants([]); setVideoNotice(""); setInspectedUrl(""); setVideoUrl(clean); closeAdd(); setGrabberOpen(true); void inspect(clean); }}>Inspect media qualities instead →</button>}
@@ -2452,6 +2673,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <button className="primary-button" onClick={() => void downloadGrabbed()} disabled={downloadingGrabbed || !grabbed.some((item) => grabChecked[item.url])}>{downloadingGrabbed ? "Queueing…" : "Download selected (" + grabbed.filter((item) => grabChecked[item.url]).length + ")"}</button>
             </div>
             <div className="schedule-row"><label htmlFor="grab-schedule-at">Start later <small>OPTIONAL</small></label><input id="grab-schedule-at" type="datetime-local" className="field schedule-field" min={scheduleMin} value={grabScheduleAt} onChange={(event) => setGrabScheduleAt(event.target.value)} /></div>
+            {grabScheduleAt && <div className="schedule-row"><label htmlFor="grab-schedule-repeat">Repeat <small>OPTIONAL</small></label><select id="grab-schedule-repeat" className="field schedule-field" value={grabScheduleRepeat} onChange={(event) => setGrabScheduleRepeat(event.target.value as "off" | "daily" | "weekly")}><option value="off">Just once</option><option value="daily">Every day</option><option value="weekly">Every week, same weekday</option></select></div>}
+            {grabScheduleAt && grabScheduleRepeat !== "off" && <div className="schedule-row"><label htmlFor="grab-schedule-end">Stop repeating <small>OPTIONAL</small></label><input id="grab-schedule-end" type="datetime-local" className="field schedule-field" min={scheduleMin} value={grabScheduleEnd} onChange={(event) => setGrabScheduleEnd(event.target.value)} /></div>}
             {grabTruncated && <div className="notice">{grabCrawl ? "Showing the first 100 items — the crawl stopped at its page, depth or item limit. Raise the limits above, or narrow the site." : "Showing the first 100 items — download in batches, or narrow the page."}</div>}
             {grabbed.map((item) => <div className="variant" key={item.url}>
               <label className="grab-item"><input type="checkbox" checked={!!grabChecked[item.url]} onChange={(event) => setGrabChecked((current) => ({ ...current, [item.url]: event.target.checked }))} /><span><strong>{item.name}</strong><small>{item.kind.toUpperCase()} · {hostOf(item.url)}</small></span></label>
@@ -2532,7 +2755,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         {page === "scheduler" && <>
           {scheduledItems.length ? <div className="sched-list">{scheduledItems.map((item) => <div className="sched-row" key={item.id}>
             <div><strong title={item.name}>{item.name}</strong><small title={item.url}>{hostOf(item.url) || item.kind} · </small><Status value={item.status} /></div>
-            <div className="sched-time">{item.scheduledAt ? new Date(item.scheduledAt).toLocaleString() : "—"}</div>
+            <div className="sched-time">{item.scheduledAt ? new Date(item.scheduledAt).toLocaleString() : "—"}{item.recurrence && <><br /><small>Repeats {repeatLabel(item)}{item.recurrenceEndMs ? " · ends " + new Date(item.recurrenceEndMs).toLocaleString() : " · no end date"}</small></>}</div>
             {canCancel(item) && <button className="quiet-button transfer-control" onClick={() => void cancel(item)}>Cancel</button>}
           </div>)}</div> : <div className="empty-state"><span className="empty-icon">◷</span><strong>No scheduled downloads</strong><p>Add a download and choose a start time.</p><button className="secondary-button" onClick={() => setAddOpen(true)}>＋ Add download</button></div>}
           <p className="footnote">Scheduled downloads start automatically at their time — a wake task is registered when you schedule one. Cancelling a scheduled download also removes its wake task.</p>
