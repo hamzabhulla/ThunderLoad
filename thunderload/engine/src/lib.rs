@@ -17,7 +17,7 @@ pub use grabber::{
     PageMediaList, DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_PAGES, MAX_CRAWL_DEPTH,
     MAX_CRAWL_ITEMS, MAX_CRAWL_PAGES, MAX_ITEMS as GRAB_MAX_ITEMS,
 };
-pub use jobstore::{native_handover_decision, now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore};
+pub use jobstore::{native_handover_decision, now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore, Recurrence};
 pub use session::{
     auth_failure_label, error_detail, error_text, map_auth_error, SessionHeaders,
     AUTH_REQUIRED_MESSAGE,
