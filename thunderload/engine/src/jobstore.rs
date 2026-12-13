@@ -2696,7 +2696,11 @@ mod tests {
         // the next future grid point, never arms a past time.
         let stale = store.advance_schedule("daily-1", anchor - 30 * MS_PER_DAY).unwrap().unwrap();
         assert!(stale > now_ms(), "a stale advance must land in the future");
-        assert_eq!((stale - anchor) % MS_PER_DAY, 0, "the jump stays on the daily grid");
+        assert_eq!(
+            stale % MS_PER_DAY,
+            anchor % MS_PER_DAY,
+            "the jump stays on the daily grid"
+        );
         // The armed time itself genuinely past (not just a stale
         // fired time against a future armed time): the jump still
         // lands on the next future grid point.
@@ -2705,7 +2709,19 @@ mod tests {
         store.upsert(row).unwrap();
         let jumped = store.advance_schedule("daily-1", anchor - 30 * MS_PER_DAY).unwrap().unwrap();
         assert!(jumped > now_ms(), "a past armed time must jump to the future");
-        assert_eq!((jumped - anchor) % MS_PER_DAY, 0, "the jump stays on the daily grid");
+        // Grid membership is a time-of-day check, not a distance
+        // from the anchor: before 09:00 UTC the first future grid
+        // point is today 09:00, one day BEFORE the anchor (which is
+        // tomorrow 09:00), so `jumped - anchor` would underflow.
+        assert_eq!(
+            jumped % MS_PER_DAY,
+            anchor % MS_PER_DAY,
+            "the jump stays on the daily grid"
+        );
+        assert!(
+            jumped <= now_ms() + MS_PER_DAY,
+            "the jump lands on the first future grid point, not a later one"
+        );
         // One-shot and unknown jobs have no next run.
         assert_eq!(store.advance_schedule("missing", anchor).unwrap(), None);
         let mut one_shot = sample_record("once");
@@ -2785,7 +2801,18 @@ mod tests {
         store.upsert(record).unwrap();
         let next = store.note_schedule_failure("daily-stale").unwrap().unwrap();
         assert!(next > now_ms(), "a stale armed time must recompute to a future grid point");
-        assert_eq!((next - anchor) % MS_PER_DAY, 0, "the recomputed time stays on the daily grid");
+        // Same time-of-day grid check as the advance test: before
+        // 09:00 UTC the recomputed point is today 09:00, one day
+        // before the anchor, so `next - anchor` would underflow.
+        assert_eq!(
+            next % MS_PER_DAY,
+            anchor % MS_PER_DAY,
+            "the recomputed time stays on the daily grid"
+        );
+        assert!(
+            next <= now_ms() + MS_PER_DAY,
+            "the recomputed time is the first future grid point, not a later one"
+        );
         let row = store.get("daily-stale").unwrap();
         assert_eq!(row.scheduled_at_ms, Some(next), "the recomputed time is stored, not just returned");
         assert_eq!(row.state, JobState::Queued);
