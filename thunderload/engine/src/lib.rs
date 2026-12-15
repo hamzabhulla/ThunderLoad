@@ -1,6 +1,7 @@
 mod download;
 mod grabber;
 mod jobstore;
+mod link;
 mod session;
 mod video;
 mod ytdlp;
@@ -34,4 +35,10 @@ pub use ytdlp::{
     tools_dir, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpFailure, YtDlpInspect,
     YtDlpTool, DENO_VERSION, DENO_ZIP_SHA256, PLAYER_CLIENT_CHAIN, YTDLP_DETAIL_MAX_CHARS,
     YTDLP_EXE_SHA256, YTDLP_VERSION,
+};
+
+pub use link::{
+    start_link_server, DownloadRequest, InspectRequest, JobAction, LinkFuture, LinkHandle,
+    LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, LINK_PORT,
+    LINK_PROTOCOL_VERSION,
 };

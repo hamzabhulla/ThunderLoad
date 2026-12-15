@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool};
-use tokio::{process::Command as TokioCommand, sync::{mpsc, watch}};
+use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool, inspect_page_with, start_link_server, DownloadRequest, InspectRequest, JobAction, LinkFuture, LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, LINK_PORT, DEFAULT_RESUMABLE_CONNECTIONS};
+use tokio::{process::Command as TokioCommand, sync::{mpsc, oneshot, watch}};
 use uuid::Uuid;
 
 /// Build a child-process command that never shows a console window on
@@ -437,7 +437,7 @@ async fn finish_desktop_download(
                     None,
                 ));
             });
-            let _ = app.emit("download-complete", json!({ "jobId": job_id, "path": final_path }));
+            emit_job_event(&app, "download-complete", json!({ "jobId": job_id, "path": final_path }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
@@ -450,7 +450,7 @@ async fn finish_desktop_download(
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Ok(DownloadOutcome::Paused) => {
@@ -458,13 +458,13 @@ async fn finish_desktop_download(
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some("Paused · partial file saved"), None));
                 let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
-            let _ = app.emit("download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
+            emit_job_event(&app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
         }
         Ok(DownloadOutcome::Cancelled) => {
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Err(_error) if cancelled_while_finishing => {
@@ -475,7 +475,7 @@ async fn finish_desktop_download(
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Err(error) => {
@@ -489,7 +489,7 @@ async fn finish_desktop_download(
                 ));
                 let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
-            let _ = app.emit("download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
+            emit_job_event(&app, "download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
     }
@@ -1074,7 +1074,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
         // already Paused, so its task ended), so emit it here — otherwise
         // the UI would stay on "Cancelling" forever. When the task is
         // alive it emits the event itself, so this never double-emits.
-        let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+        emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
     }
     Ok(())
 }
@@ -1159,7 +1159,7 @@ async fn start_download(
                 with_job_store(|store| {
                     let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
-                let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
+                emit_job_event(&progress_app, "download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
         });
         let result = download_url_resumable_with_connections(&url, &task_target, session.as_ref(), connections, control_rx, limit, progress_tx).await;
@@ -1266,7 +1266,7 @@ async fn start_hls_download(
         with_job_store(|store| {
             let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
         });
-        let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+        emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
         return Err("Download cancelled before it started.".into());
     }
     // Correct the pre-probe record with the reserved target and the
@@ -1310,7 +1310,7 @@ async fn start_hls_download(
                 with_job_store(|store| {
                     let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
-                let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
+                emit_job_event(&progress_app, "download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
         });
         let result = download_hls_resumable(&url, &selection, &task_target, session.as_ref(), control_rx, progress_tx, rate_limiter(), connections).await;
@@ -1395,7 +1395,7 @@ async fn start_hls_live_download(
                 with_job_store(|store| {
                     let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
-                let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
+                emit_job_event(&progress_app, "download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
         });
         let result = download_hls_live(&url, &selection, &task_target, session.as_ref(), control_rx, progress_tx, rate_limiter()).await;
@@ -1411,27 +1411,27 @@ async fn start_hls_live_download(
                 with_job_store(|store| {
                     let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Completed, Some(&format!("Saved · {}", task_target.to_string_lossy())), None));
                 });
-                let _ = app_for_task.emit("download-complete", json!({ "jobId": job_for_task, "path": task_target.to_string_lossy() }));
+                emit_job_event(&app_for_task, "download-complete", json!({ "jobId": job_for_task, "path": task_target.to_string_lossy() }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
             Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
                 with_job_store(|store| {
                     let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
                 });
-                let _ = app_for_task.emit("download-cancelled", json!({ "jobId": job_for_task }));
+                emit_job_event(&app_for_task, "download-cancelled", json!({ "jobId": job_for_task }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
             Ok(DownloadOutcome::Paused) => {
                 with_job_store(|store| {
                     let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Paused, Some("Paused · partial recording kept"), None));
                 });
-                let _ = app_for_task.emit("download-paused", json!({ "jobId": job_for_task, "targetPath": task_target.to_string_lossy() }));
+                emit_job_event(&app_for_task, "download-paused", json!({ "jobId": job_for_task, "targetPath": task_target.to_string_lossy() }));
             }
             Ok(DownloadOutcome::Cancelled) => {
                 with_job_store(|store| {
                     let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
                 });
-                let _ = app_for_task.emit("download-cancelled", json!({ "jobId": job_for_task }));
+                emit_job_event(&app_for_task, "download-cancelled", json!({ "jobId": job_for_task }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
             Err(error) => {
@@ -1439,7 +1439,7 @@ async fn start_hls_live_download(
                 with_job_store(|store| {
                     let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Failed, Some("Transfer interrupted · partial data kept"), Some(&error_text)));
                 });
-                let _ = app_for_task.emit("download-error", json!({ "jobId": job_for_task, "error": error, "targetPath": task_target.to_string_lossy() }));
+                emit_job_event(&app_for_task, "download-error", json!({ "jobId": job_for_task, "error": error, "targetPath": task_target.to_string_lossy() }));
                 if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
             }
         }
@@ -2813,7 +2813,7 @@ async fn start_dash_download(
         with_job_store(|store| {
             let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
         });
-        let _ = app.emit("download-cancelled", json!({ "jobId": job_id }));
+        emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
         return Err("Download cancelled before it started.".into());
     }
     // Correct the pre-probe record with the reserved target (and, for
@@ -2855,7 +2855,7 @@ async fn start_dash_download(
                 with_job_store(|store| {
                     let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
-                let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
+                emit_job_event(&progress_app, "download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
         });
         let result = download_dash_resumable(
@@ -2993,7 +2993,7 @@ async fn start_ytdlp_download(
                 with_job_store(|store| {
                     let _ = note_job_store("note_progress", store.note_progress(&progress_id, downloaded, total, percent, segments_done, segments_total));
                 });
-                let _ = progress_app.emit("download-progress", json!({ "jobId": progress_id, "progress": progress }));
+                emit_job_event(&progress_app, "download-progress", json!({ "jobId": progress_id, "progress": progress }));
             }
         });
         let result = download_page(&url, &format_selector, &task_target, session.as_ref(), control_rx, progress_tx).await;
@@ -4300,6 +4300,555 @@ async fn open_download_folder() -> Result<(), String> {
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
+// ThunderLink desktop side: the LinkHost implementation the local
+// server (engine link.rs) calls after pairing-token authentication.
+// Downloads run through the same start commands the UI uses, so a
+// browser-started job is a normal desktop job: same durable row,
+// same progress events, same pause/cancel. The old native host path
+// is untouched and keeps working in parallel.
+
+static LINK_HANDLE: OnceLock<LinkHandle> = OnceLock::new();
+static LINK_ERROR: OnceLock<String> = OnceLock::new();
+static PENDING_PAIRINGS: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+    OnceLock::new();
+
+fn pending_pairings() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
+    PENDING_PAIRINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Emit one job event to the frontend and, when the link server is
+/// running, to every paired extension subscribed to /v1/events. The
+/// extension payload is the frontend payload plus a "type" field.
+fn emit_job_event(
+    app: impl std::borrow::Borrow<tauri::AppHandle>,
+    name: &str,
+    payload: Value,
+) {
+    let app = app.borrow();
+    if let Some(handle) = LINK_HANDLE.get() {
+        let mut event = payload.clone();
+        if let Some(object) = event.as_object_mut() {
+            object.insert("type".to_string(), json!(name));
+        }
+        handle.publish_event(event);
+    }
+    let _ = app.emit(name, payload);
+}
+
+/// Builds the browser session for one link request, mirroring the
+/// native host: the top-level referer wins, the bundle is validated
+/// against the target URL, and an invalid or empty bundle is
+/// dropped so the download proceeds without it and fails visibly
+/// instead of fetching with the wrong cookies. Never logged.
+fn link_session(
+    session: Option<Value>,
+    url: &str,
+    referer: Option<String>,
+) -> Option<SessionHeaders> {
+    let mut session: SessionHeaders = session
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    if let Some(referer) = referer {
+        if let Some(with) = SessionHeaders::with_referer(Some(referer.as_str())) {
+            session.referer = with.referer;
+        }
+    }
+    if session.validate(url).is_err() || session.is_empty() {
+        return None;
+    }
+    Some(session)
+}
+
+/// The yt-dlp format selector for a link download, with the same
+/// M-34 collapse the native host applies: a given formatSelector
+/// passes through untouched (the fallback chain depends on it), an
+/// empty representation with an audio id collapses to the bare
+/// audio id instead of building "+140".
+fn link_format_selector(
+    format_selector: Option<String>,
+    representation_id: Option<String>,
+    audio_representation_id: Option<String>,
+) -> String {
+    if let Some(selector) = format_selector {
+        if !selector.trim().is_empty() {
+            return selector;
+        }
+    }
+    let representation = representation_id.unwrap_or_default();
+    let representation = representation.trim();
+    let audio = audio_representation_id.unwrap_or_default();
+    let audio = audio.trim();
+    match (representation.is_empty(), audio.is_empty()) {
+        (false, false) => format!("{representation}+{audio}"),
+        (false, true) => representation.to_string(),
+        (true, false) => audio.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Cleans up one pairing prompt however it ends: user decision,
+/// server timeout (the future is dropped), or app shutdown. The
+/// frontend closes its dialog on the dismissed event when it is
+/// still showing that prompt.
+struct PairingPromptGuard {
+    id: String,
+    app: tauri::AppHandle,
+}
+
+impl Drop for PairingPromptGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = pending_pairings().lock() {
+            pending.remove(&self.id);
+        }
+        let _ = self.app.emit("link-pairing-dismissed", json!({ "id": self.id }));
+    }
+}
+
+struct DesktopLinkHost {
+    app: tauri::AppHandle,
+}
+
+impl LinkHost for DesktopLinkHost {
+    fn approve_pairing(&self, request: PairingRequest) -> LinkFuture<'_, bool> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            let id = Uuid::new_v4().to_string();
+            let (sender, receiver) = oneshot::channel::<bool>();
+            match pending_pairings().lock() {
+                Ok(mut pending) => {
+                    pending.insert(id.clone(), sender);
+                }
+                Err(_) => return false,
+            }
+            let _guard = PairingPromptGuard { id: id.clone(), app: app.clone() };
+            let _ = app.emit(
+                "link-pairing-request",
+                json!({
+                    "id": id,
+                    "browser": request.browser,
+                    "extensionVersion": request.extension_version,
+                }),
+            );
+            // Bring the window forward: a pairing prompt nobody
+            // sees would just time out in the extension.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            receiver.await.unwrap_or(false)
+        })
+    }
+
+    fn inspect(&self, request: InspectRequest) -> LinkFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let InspectRequest { kind, url, referer, generic, session } = request;
+            let session = link_session(session, &url, referer);
+            if kind == "video" {
+                let variants = inspect_video(&url, session.as_ref())
+                    .await
+                    .map_err(|error| error_text(&error))?;
+                Ok(json!({ "variants": variants }))
+            } else {
+                match inspect_page_with(&url, session.as_ref(), generic).await {
+                    Ok(inspected) => Ok(json!({
+                        "title": inspected.title,
+                        "variants": inspected.variants,
+                        "generic": inspected.generic,
+                    })),
+                    Err(error) => {
+                        if let Some(missing) = error.downcast_ref::<ToolsMissing>() {
+                            let tools: Vec<&str> =
+                                missing.tools.iter().map(|tool| tool.id()).collect();
+                            Ok(json!({
+                                "title": null,
+                                "variants": [],
+                                "generic": generic,
+                                "toolsMissing": tools,
+                            }))
+                        } else {
+                            Err(error_text(&error))
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn start_download(
+        &self,
+        request: DownloadRequest,
+    ) -> LinkFuture<'_, Result<String, String>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            let kind = request.kind.clone();
+            let url = request.target_url().to_string();
+            let session = link_session(request.session.clone(), &url, request.referer.clone());
+            let job_id = Uuid::new_v4().to_string();
+            let connections = request
+                .connections
+                .unwrap_or(DEFAULT_RESUMABLE_CONNECTIONS)
+                .clamp(1, 16);
+            let default_name = if kind == "direct" { "download.bin" } else { "video.mp4" };
+            let filename = request
+                .filename
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| default_name.to_string());
+            // Store the browser session on the row before starting:
+            // start_job preserves an existing row's session and the
+            // start commands load it back through job_session, the
+            // same handoff a desktop resume of a browser job uses.
+            let stored_session_row = session.is_some();
+            if let Some(session) = session {
+                let job_kind = match kind.as_str() {
+                    "hls" => JobKind::Hls,
+                    "dash" => JobKind::Dash,
+                    "ytdlp" => JobKind::YtDlp,
+                    _ => JobKind::Direct,
+                };
+                let mut record = JobRecord::new_desktop(
+                    &job_id,
+                    &safe_filename(&filename, default_name),
+                    &url,
+                    job_kind,
+                    None,
+                );
+                record.session = Some(session);
+                with_job_store(|store| {
+                    let _ = note_job_store("upsert", store.upsert(record));
+                });
+            }
+            // Computed before the start so the frontend row can
+            // carry it as its representationId: a UI resume re-runs
+            // the identical selector chain.
+            let selector = link_format_selector(
+                request.format_selector.clone(),
+                request.representation_id.clone(),
+                request.audio_representation_id.clone(),
+            );
+            let started = match kind.as_str() {
+                "hls" => {
+                    start_hls_download(
+                        job_id.clone(),
+                        url.clone(),
+                        request.representation_id.clone(),
+                        request.audio_representation_id.clone(),
+                        filename.clone(),
+                        None,
+                        connections,
+                        None,
+                        app.clone(),
+                    )
+                    .await
+                }
+                "dash" => {
+                    start_dash_download(
+                        job_id.clone(),
+                        url.clone(),
+                        request.representation_id.clone().unwrap_or_default(),
+                        request.audio_representation_id.clone(),
+                        filename.clone(),
+                        None,
+                        connections,
+                        None,
+                        app.clone(),
+                    )
+                    .await
+                }
+                "ytdlp" => {
+                    start_ytdlp_download(
+                        job_id.clone(),
+                        url.clone(),
+                        selector.clone(),
+                        filename.clone(),
+                        None,
+                        None,
+                        app.clone(),
+                    )
+                    .await
+                }
+                _ => {
+                    start_download(
+                        job_id.clone(),
+                        url.clone(),
+                        filename.clone(),
+                        None,
+                        connections,
+                        None,
+                        app.clone(),
+                    )
+                    .await
+                }
+            };
+            let target_path = match started {
+                Ok(target_path) => target_path,
+                Err(error) => {
+                    // The pre-stored session row must not linger as
+                    // a stuck Downloading job holding cookies: mark
+                    // it Failed, which also clears the session.
+                    if stored_session_row {
+                        with_job_store(|store| {
+                            let _ = note_job_store(
+                                "update_state",
+                                store.update_state(
+                                    &job_id,
+                                    JobState::Failed,
+                                    Some("Could not start"),
+                                    Some(&error),
+                                ),
+                            );
+                        });
+                    }
+                    return Err(error);
+                }
+            };
+            // The frontend owns the queue table; tell it a job it
+            // did not start itself now exists so progress events
+            // have a row to land on. The row carries the target and
+            // representation ids so a later UI pause/resume/cancel
+            // behaves exactly like a desktop-started job.
+            let representation_id = if kind == "ytdlp" {
+                Some(selector)
+            } else {
+                request.representation_id.clone()
+            };
+            let _ = app.emit(
+                "link-job-started",
+                json!({
+                    "jobId": job_id,
+                    "name": safe_filename(&filename, default_name),
+                    "url": url,
+                    "kind": kind,
+                    "targetPath": target_path,
+                    "representationId": representation_id,
+                    "audioRepresentationId": request.audio_representation_id.clone(),
+                    "connections": connections,
+                }),
+            );
+            Ok(job_id)
+        })
+    }
+
+    fn list_jobs(&self) -> LinkFuture<'_, Value> {
+        Box::pin(async move {
+            // Same rows get_jobs returns, session stripped: cookies
+            // never leave the Rust side, not even to a paired
+            // extension.
+            let rows = match JOB_STORE.get() {
+                Some(store) => store
+                    .lock()
+                    .map(|store| {
+                        store
+                            .all()
+                            .iter()
+                            .map(|row| {
+                                let mut row = row.clone();
+                                row.session = None;
+                                row
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            serde_json::to_value(rows).unwrap_or_else(|_| json!([]))
+        })
+    }
+
+    fn control_job(
+        &self,
+        job_id: String,
+        action: JobAction,
+    ) -> LinkFuture<'_, Result<(), String>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            match action {
+                JobAction::Pause => pause_download(job_id).await,
+                JobAction::Cancel => {
+                    let target = job_target_path(&job_id)
+                        .map(|path| path.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    cancel_download(job_id, target, app).await
+                }
+                JobAction::Resume => resume_link_job(&job_id, app).await,
+            }
+        })
+    }
+}
+
+/// Resume one job from its durable row, the way the frontend
+/// dispatcher restarts it: same target so checkpoints are found,
+/// same representation or format selector, recorded connection
+/// count for direct downloads.
+async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), String> {
+    let record = {
+        let store = JOB_STORE
+            .get()
+            .ok_or_else(|| "Job history is unavailable".to_string())?;
+        let store = store
+            .lock()
+            .map_err(|_| "Job history is unavailable".to_string())?;
+        store
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| "This download is no longer in the queue".to_string())?
+    };
+    if matches!(record.state, JobState::Completed | JobState::Cancelled) {
+        return Err("This download has already finished".to_string());
+    }
+    if record.live {
+        return Err("A live recording cannot be resumed".to_string());
+    }
+    let connections = record
+        .connections
+        .unwrap_or(DEFAULT_RESUMABLE_CONNECTIONS)
+        .clamp(1, 16);
+    let target_path = record.target_path.clone();
+    match record.kind {
+        JobKind::Direct => {
+            start_download(
+                job_id.to_string(),
+                record.url.clone(),
+                record.name.clone(),
+                target_path,
+                connections,
+                None,
+                app.clone(),
+            )
+            .await?;
+        }
+        JobKind::Hls => {
+            start_hls_download(
+                job_id.to_string(),
+                record.url.clone(),
+                record.representation_id.clone(),
+                record.audio_representation_id.clone(),
+                record.name.clone(),
+                target_path,
+                connections,
+                None,
+                app.clone(),
+            )
+            .await?;
+        }
+        JobKind::Dash => {
+            let representation = record
+                .representation_id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| "This DASH download has no saved quality".to_string())?;
+            start_dash_download(
+                job_id.to_string(),
+                record.url.clone(),
+                representation,
+                record.audio_representation_id.clone(),
+                record.name.clone(),
+                target_path,
+                connections,
+                None,
+                app.clone(),
+            )
+            .await?;
+        }
+        JobKind::YtDlp => {
+            let selector = record
+                .representation_id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| "This download has no saved format".to_string())?;
+            start_ytdlp_download(
+                job_id.to_string(),
+                record.url.clone(),
+                selector,
+                record.name.clone(),
+                target_path,
+                None,
+                app.clone(),
+            )
+            .await?;
+        }
+    }
+    // Tell the frontend the job is running again: without this the
+    // row keeps saying Paused while the backend downloads, and a UI
+    // resume would queue a second start the backend refuses.
+    let kind = match record.kind {
+        JobKind::Direct => "direct",
+        JobKind::Hls => "hls",
+        JobKind::Dash => "dash",
+        JobKind::YtDlp => "ytdlp",
+    };
+    let _ = app.emit(
+        "link-job-started",
+        json!({
+            "jobId": job_id,
+            "name": record.name,
+            "url": record.url,
+            "kind": kind,
+            "targetPath": record.target_path,
+            "representationId": record.representation_id,
+            "audioRepresentationId": record.audio_representation_id,
+            "connections": record.connections,
+        }),
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkStatusView {
+    listening: bool,
+    port: u16,
+    error: Option<String>,
+    paired_browsers: Vec<PairedBrowserView>,
+}
+
+/// Link server status for Settings: listening port or the startup
+/// error, plus every paired browser.
+#[tauri::command]
+async fn get_link_status() -> LinkStatusView {
+    match LINK_HANDLE.get() {
+        Some(handle) => LinkStatusView {
+            listening: true,
+            port: handle.port(),
+            error: None,
+            paired_browsers: handle.paired_browsers(),
+        },
+        None => LinkStatusView {
+            listening: false,
+            port: LINK_PORT,
+            error: LINK_ERROR.get().cloned(),
+            paired_browsers: Vec::new(),
+        },
+    }
+}
+
+/// Revoke one paired browser. Its token stops working at once;
+/// pairing again needs a fresh Allow in the app.
+#[tauri::command]
+async fn revoke_link_browser(id: String) -> Result<bool, String> {
+    match LINK_HANDLE.get() {
+        Some(handle) => handle
+            .revoke_browser(&id)
+            .map_err(|error| format!("Could not save the removal: {error}")),
+        None => Err("The browser link is not running".to_string()),
+    }
+}
+
+/// The user's answer to one pairing prompt.
+#[tauri::command]
+async fn link_pairing_decision(id: String, allow: bool) -> Result<(), String> {
+    let sender = pending_pairings()
+        .lock()
+        .map_err(|_| "Pairing is unavailable".to_string())?
+        .remove(&id);
+    match sender {
+        Some(sender) => sender
+            .send(allow)
+            .map_err(|_| "That pairing request already ended".to_string()),
+        None => Err("That pairing request already ended".to_string()),
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -4371,9 +4920,49 @@ fn main() {
                     "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
                 ),
             }
+            // ThunderLink: the local server the browser extension
+            // connects to directly (127.0.0.1 only, pairing token).
+            // A bind failure (port already taken) is recorded for
+            // Settings instead of crashing the app; the old native
+            // host path keeps working either way.
+            match app.path().app_data_dir() {
+                Ok(data_dir) => {
+                    let config = LinkServerConfig::new(
+                        data_dir.join("link-tokens.json"),
+                        env!("CARGO_PKG_VERSION").to_string(),
+                    );
+                    let host = Arc::new(DesktopLinkHost { app: app.handle().clone() });
+                    let started = tauri::async_runtime::block_on(async move {
+                        start_link_server(config, host)
+                    });
+                    match started {
+                        Ok(handle) => {
+                            eprintln!(
+                                "ThunderLoad link server: listening on 127.0.0.1:{}",
+                                handle.port()
+                            );
+                            let _ = LINK_HANDLE.set(handle);
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "The browser link could not start on port {LINK_PORT}: {error}. Another program may be using that port."
+                            );
+                            eprintln!("ThunderLoad link server: {message}");
+                            let _ = LINK_ERROR.set(message);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = format!(
+                        "The browser link could not start: app data directory unavailable: {error}"
+                    );
+                    eprintln!("ThunderLoad link server: {message}");
+                    let _ = LINK_ERROR.set(message);
+                }
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, handover_silent_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, handover_silent_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, get_link_status, revoke_link_browser, link_pairing_decision])
         .run(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
 }
