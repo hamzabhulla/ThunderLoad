@@ -437,7 +437,7 @@ async fn finish_desktop_download(
                     None,
                 ));
             });
-            emit_job_event(&app, "download-complete", json!({ "jobId": job_id, "path": final_path }));
+            emit_job_event(app, "download-complete", json!({ "jobId": job_id, "path": final_path }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
@@ -450,7 +450,7 @@ async fn finish_desktop_download(
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Ok(DownloadOutcome::Paused) => {
@@ -458,13 +458,13 @@ async fn finish_desktop_download(
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some("Paused · partial file saved"), None));
                 let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
-            emit_job_event(&app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
+            emit_job_event(app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
         }
         Ok(DownloadOutcome::Cancelled) => {
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Err(_error) if cancelled_while_finishing => {
@@ -475,7 +475,7 @@ async fn finish_desktop_download(
             with_job_store(|store| {
                 let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
             });
-            emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
+            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
         Err(error) => {
@@ -489,7 +489,7 @@ async fn finish_desktop_download(
                 ));
                 let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
             });
-            emit_job_event(&app, "download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
+            emit_job_event(app, "download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
             if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
         }
     }
@@ -4319,12 +4319,7 @@ fn pending_pairings() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> 
 /// Emit one job event to the frontend and, when the link server is
 /// running, to every paired extension subscribed to /v1/events. The
 /// extension payload is the frontend payload plus a "type" field.
-fn emit_job_event(
-    app: impl std::borrow::Borrow<tauri::AppHandle>,
-    name: &str,
-    payload: Value,
-) {
-    let app = app.borrow();
+fn emit_job_event(app: &tauri::AppHandle, name: &str, payload: Value) {
     if let Some(handle) = LINK_HANDLE.get() {
         let mut event = payload.clone();
         if let Some(object) = event.as_object_mut() {
