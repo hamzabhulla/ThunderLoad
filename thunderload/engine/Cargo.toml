@@ -19,3 +19,11 @@ tokio = { version = "1", features = ["fs", "io-util", "io-std", "macros", "net",
 url = "2"
 quick-xml = "0.38.4"
 uuid = { version = "1", features = ["v4"] }
+# ThunderLink local server WebSocket framing (link.rs). No TLS features:
+# the server binds 127.0.0.1 only and speaks plain HTTP/WebSocket to the
+# browser extension on the same machine.
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+# Test-only WebSocket client for link.rs tests. Never shipped.
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }

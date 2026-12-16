@@ -28,6 +28,9 @@ type ScheduleRecurrence = { kind: RecurrenceKind; weekday?: number; endMs?: numb
 type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; source?: "native"; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type SyncJobsResult = { added: number; failed: string[] };
+// ThunderLink: the local server the extension connects to directly.
+type PairedBrowser = { id: string; browser: string; extensionVersion: string; pairedAtMs: number; lastSeenMs: number };
+type LinkStatus = { listening: boolean; port: number; error?: string | null; pairedBrowsers: PairedBrowser[] };
 
 const HISTORY_KEY = "thunderload.history.v2";
 // The v2 history key was never a user choice: the v1 control was
@@ -592,6 +595,9 @@ export default function App() {
   const [ytdlpDownloading, setYtdlpDownloading] = useState<string | null>(null);
   const [ytdlpUpdateStatus, setYtdlpUpdateStatus] = useState("");
   const [ytdlpCheckingUpdate, setYtdlpCheckingUpdate] = useState(false);
+  const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
+  const [linkPairing, setLinkPairing] = useState<{ id: string; browser: string; extensionVersion: string } | null>(null);
+  const [revokingLinkBrowser, setRevokingLinkBrowser] = useState<string | null>(null);
   // Direction A ("The Task List") layout state: the status tab + search
   // filter the Downloads table; a row click opens the right inspector;
   // the Add form and the video grabber live in dialogs, not pages.
@@ -842,6 +848,9 @@ export default function App() {
   // Delete removes and P pauses/resumes the selected row.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // The pairing prompt owns the keyboard while it is up: no
+      // dialog opens under it and no row action fires behind it.
+      if (linkPairing) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
         if (isTypingTarget(event.target)) return;
         event.preventDefault();
@@ -874,7 +883,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [addOpen, grabberOpen, linkGrabberOpen, selectedId, items, contextMenu, busyIds]);
+  }, [addOpen, grabberOpen, linkGrabberOpen, selectedId, items, contextMenu, busyIds, linkPairing]);
 
   // Seed the queue from the durable job database on startup, then send
   // the merged desktop list back so jobs the store does not know yet
@@ -1154,7 +1163,7 @@ export default function App() {
     return () => { alive = false; };
   }, []);
 
-  useEffect(() => { if (page === "settings") void loadYtDlpTools(); }, [page]);
+  useEffect(() => { if (page === "settings") { void loadYtDlpTools(); void loadLinkStatus(); } }, [page]);
 
   useEffect(() => {
     let alive = true;
@@ -1320,6 +1329,44 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             return { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined };
           }));
           setNotice(payload.error);
+        }),
+        listen<{ id: string; browser: string; extensionVersion: string }>("link-pairing-request", ({ payload }) => {
+          setLinkPairing(payload);
+        }),
+        listen<{ id: string }>("link-pairing-dismissed", ({ payload }) => {
+          setLinkPairing((current) => (current && current.id === payload.id ? null : current));
+        }),
+        listen<{ jobId: string; name: string; url: string; kind: string; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null }>("link-job-started", ({ payload }) => {
+          // A paired extension started (or resumed) this job in the
+          // backend. Add its row so progress events have somewhere
+          // to land, or flip the existing row back to Downloading
+          // on a resume; the durable row already exists either way.
+          setItems((current) => current.some((item) => item.id === payload.jobId)
+            ? current.map((item) => item.id === payload.jobId ? {
+                ...item,
+                status: "Downloading",
+                detail: "Downloading from browser",
+                error: undefined,
+                targetPath: payload.targetPath || item.targetPath,
+                representationId: payload.representationId || item.representationId,
+                audioRepresentationId: payload.audioRepresentationId || item.audioRepresentationId,
+                connections: payload.connections || item.connections
+              } : item)
+            : [...current, {
+            id: payload.jobId,
+            name: payload.name,
+            url: payload.url,
+            kind: (["direct", "hls", "dash", "ytdlp"].includes(payload.kind) ? payload.kind : "direct") as Kind,
+            status: "Downloading",
+            percent: 0,
+            downloaded: 0,
+            detail: "Downloading from browser",
+            targetPath: payload.targetPath || undefined,
+            representationId: payload.representationId || undefined,
+            audioRepresentationId: payload.audioRepresentationId || undefined,
+            connections: payload.connections || undefined,
+            createdAt: Date.now()
+          }]);
         })
       ]);
       if (!alive) listeners.forEach((fn) => fn());
@@ -2052,6 +2099,32 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     } catch (error) { if (seq === inspectSeqRef.current) setVideoNotice(String(error)); }
     finally { if (seq === inspectSeqRef.current) setInspecting(false); }
   }
+  async function loadLinkStatus() {
+    try {
+      const status = await invoke<LinkStatus>("get_link_status");
+      setLinkStatus(status);
+    } catch { /* Settings shows the checking state again on next visit. */ }
+  }
+  async function revokeLinkBrowser(id: string) {
+    setRevokingLinkBrowser(id);
+    try {
+      await invoke<boolean>("revoke_link_browser", { id });
+      await loadLinkStatus();
+    } catch (error) {
+      setNotice("Could not remove that browser: " + String(error));
+    } finally {
+      setRevokingLinkBrowser(null);
+    }
+  }
+  async function decideLinkPairing(allow: boolean) {
+    if (!linkPairing) return;
+    const id = linkPairing.id;
+    setLinkPairing(null);
+    try {
+      await invoke("link_pairing_decision", { id, allow });
+      if (allow) void loadLinkStatus();
+    } catch { /* The request already ended on the backend side. */ }
+  }
   async function loadYtDlpTools() {
     try {
       const status = await invoke<{ ytdlp: { present: boolean; verified?: boolean; version?: string }; deno: { present: boolean; verified?: boolean; version?: string }; toolsDir: string }>("get_ytdlp_tools_status");
@@ -2560,6 +2633,22 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   }
   // Add dialog: the old Downloads-page form, moved behind the one
   // primary "+ Add" button (Motrix "+" pattern). Behaviour unchanged.
+  // ThunderLink pairing prompt. One Allow click pairs the browser
+  // for good; Deny (or ignoring it until it times out) leaves the
+  // extension unpaired and it must ask again.
+  function linkPairingDialog() {
+    if (!linkPairing) return null;
+    return <div className="dialog-overlay" role="dialog" aria-label="Allow browser connection">
+      <div className="dialog" onClick={(event) => event.stopPropagation()}>
+        <div className="dialog-head"><div><h2>Allow this browser?</h2><p>The ThunderLoad extension in {linkPairing.browser} wants to connect to this app{linkPairing.extensionVersion ? " (extension " + linkPairing.extensionVersion + ")" : ""}.</p></div></div>
+        <div className="notice">Allowing lets that browser send downloads to ThunderLoad and see their progress. You can remove it any time in Settings, under Browser link. Only allow browsers you installed the extension in yourself.</div>
+        <div className="dialog-foot">
+          <button className="quiet-button" onClick={() => void decideLinkPairing(false)}>Deny</button>
+          <button className="primary-button" onClick={() => void decideLinkPairing(true)}>Allow</button>
+        </div>
+      </div>
+    </div>;
+  }
   function addDialog() {
     if (!addOpen) return null;
     const closeAdd = () => { setAddOpen(false); setScheduleAt(""); setScheduleRepeat("off"); setScheduleEnd(""); };
@@ -2837,6 +2926,22 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           </div>
           <div className="rule" />
           <div className="settings-section">
+            <div><h2>Browser link</h2><p>The extension connects straight to this app on your own machine. No extension ID to copy: the first time a browser connects, ThunderLoad asks you to allow it here, once. After that it reconnects on its own.</p></div>
+            <div className="setting-row">
+              <div><strong>{linkStatus ? (linkStatus.listening ? "Listening on 127.0.0.1:" + linkStatus.port : "Not running") : "Checking…"}</strong><small>{linkStatus && !linkStatus.listening && linkStatus.error ? linkStatus.error : "Only programs on this computer can reach it, and only browsers you allow can send downloads."}</small></div>
+            </div>
+            {linkStatus?.pairedBrowsers.map((item) => (
+              <div className="setting-row" key={item.id}>
+                <div><strong>{item.browser}</strong><small>Paired {new Date(item.pairedAtMs).toLocaleDateString()}{item.extensionVersion ? " · extension " + item.extensionVersion : ""}</small></div>
+                <button className="quiet-button" disabled={revokingLinkBrowser !== null} onClick={() => void revokeLinkBrowser(item.id)}>{revokingLinkBrowser === item.id ? "Removing…" : "Remove"}</button>
+              </div>
+            ))}
+            {linkStatus && linkStatus.pairedBrowsers.length === 0 && (
+              <div className="setting-row"><div><strong>No browser paired yet</strong><small>When the extension connects for the first time, an Allow prompt appears here in the app.</small></div></div>
+            )}
+          </div>
+          <div className="rule" />
+          <div className="settings-section">
             <div><h2>Browser extension files</h2><p>Download the extension package for your browser and load it in developer mode.</p></div>
             <div className="setting-row">
               <div><strong>Chrome · Edge · Brave · Opera · Vivaldi — ThunderLoad-Chromium.zip</strong><small>Extract the ZIP, then open chrome://extensions (Edge: edge://extensions, Brave: brave://extensions, Opera: opera://extensions, Vivaldi: vivaldi://extensions), turn Developer mode on, click “Load unpacked” and select the extracted folder.</small></div>
@@ -2887,6 +2992,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       <footer className="statusbar"><span className="statusbar-speed">↓ {aggregateLabel}</span><span>{active} active · {queued} queued · {done} completed · {attention} failed</span><span className="statusbar-right"><i className="engine-dot" />Local engine · Downloads stay on this device.</span></footer>
     </main>
     {addDialog()}
+    {linkPairingDialog()}
     {grabberDialog()}
     {linkGrabberDialog()}
     {contextMenuPanel()}
