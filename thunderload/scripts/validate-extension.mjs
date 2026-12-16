@@ -3,7 +3,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ext = resolve(root, "extension");
-for (const file of ["background.js","content.js","hook.js","popup.html","popup.css","popup.js","icons/16.png","icons/32.png","icons/48.png","icons/128.png"]) await access(resolve(ext,file));
+for (const file of ["background.js","content.js","hook.js","link.js","popup.html","popup.css","popup.js","icons/16.png","icons/32.png","icons/48.png","icons/128.png"]) await access(resolve(ext,file));
 const chromium = JSON.parse(await readFile(resolve(ext,"manifest.json"),"utf8"));
 const firefox = JSON.parse(await readFile(resolve(ext,"manifest.firefox.json"),"utf8"));
 // Why the extension requests broad host access: IDM-style automatic video
@@ -145,4 +145,25 @@ for (const [name, text] of [["content.js", content], ["popup.js", popup]]) {
 if (!content.includes("GET_INTERCEPT_STATUS")) throw new Error("content.js must show the waiting-intercept note");
 if (!popup.includes("pendingIntercepts")) throw new Error("popup.js must show the waiting-intercept note");
 if (!content.includes("YTDLP_INSPECT_GENERIC") || !popup.includes("YTDLP_INSPECT_GENERIC")) throw new Error("content.js and popup.js must trigger the GenericIE fallback when nothing was found");
+// ThunderLink: the direct connection to the desktop app. Both
+// manifests must carry the loopback host permission (explicit,
+// even though <all_urls> covers it, so the intent survives a
+// future narrowing of host access), Firefox must load link.js
+// before background.js, and the routing contract (action mapping,
+// pairing, status) must live in link.js with the background
+// driving it. The Gecko ID is deliberately not pinned here: it
+// stays whatever the manifest carries until the owner names the
+// real one.
+for (const [name, manifest] of [["Chromium", chromium], ["Firefox", firefox]]) {
+  if (!manifest.host_permissions?.includes("http://127.0.0.1:47823/*")) throw new Error(name + " manifest must carry the ThunderLink loopback host permission");
+}
+if (JSON.stringify(firefox.background?.scripts) !== JSON.stringify(["link.js", "background.js"])) throw new Error("Firefox background scripts must load link.js before background.js");
+const link = await readFile(resolve(ext, "link.js"), "utf8");
+for (const needle of ["127.0.0.1:47823", "/v1/health", "/v1/pair", "/v1/inspect", "/v1/download", "/v1/jobs", "/v1/events", "choosePath", "detectBrowserLabel"]) {
+  if (!link.includes(needle)) throw new Error("link.js must carry the ThunderLink contract piece " + needle);
+}
+for (const type of ["LINK_STATUS", "LINK_PAIR", "LINK_JOB_CONTROL"]) {
+  if (!background.includes('"' + type + '"')) throw new Error("background.js must handle " + type);
+}
+if (!background.includes("requestEngine")) throw new Error("background.js must route engine actions through requestEngine");
 console.log("Extension manifests and required assets are valid.");

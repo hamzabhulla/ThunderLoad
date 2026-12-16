@@ -1,0 +1,233 @@
+// Unit tests for the ThunderLink pure logic in link.js: browser
+// label detection, the transport choice rules, the status state
+// machine, native-action mapping, reply/event normalization and
+// the speed/ETA formatting. No test framework: node link.test.mjs
+// runs everything and exits non-zero on the first failure count.
+// This file is not in the packaging allowlist and never ships.
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const ThunderLink = require("./link.js");
+
+let passed = 0;
+let failed = 0;
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a === e) {
+    passed += 1;
+  } else {
+    failed += 1;
+    console.error("FAIL " + name + ": got " + a + ", want " + e);
+  }
+}
+
+// Browser labels: every browser gets its own pairing identity.
+const CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+check("chrome label", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA }), "Chrome");
+check("edge label", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA + " Edg/131.0.0.0" }), "Edge");
+check("opera label", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA + " OPR/114.0.0.0" }), "Opera");
+check("brave label", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA, isBrave: true }), "Brave");
+check("brave brand", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA, brands: ["Chromium", "Brave"] }), "Brave");
+check("edge brand", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA, brands: ["Chromium", "Microsoft Edge"] }), "Edge");
+check("firefox label", ThunderLink.detectBrowserLabel({
+  userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+  isFirefox: true
+}), "Firefox");
+check("vivaldi label", ThunderLink.detectBrowserLabel({ userAgent: CHROME_UA + " Vivaldi/7.0.0.0" }), "Vivaldi");
+check("chromium label", ThunderLink.detectBrowserLabel({
+  userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chromium/131.0.0.0 Safari/537.36"
+}), "Chromium");
+check("headless chrome label", ThunderLink.detectBrowserLabel({
+  userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36"
+}), "Chrome");
+check("fallback label", ThunderLink.detectBrowserLabel({ userAgent: "SomethingElse/1.0" }), "Browser");
+check("empty label input", ThunderLink.detectBrowserLabel({}), "Browser");
+
+// Transport choice: link preferred when the app answers, pairing
+// only from a user action, native otherwise.
+check("paired link", ThunderLink.choosePath({ healthOk: true, hasToken: true, userInitiated: false, linkSupported: true }), "link");
+check("user pairs", ThunderLink.choosePath({ healthOk: true, hasToken: false, userInitiated: true, linkSupported: true }), "pair-then-link");
+check("automatic stays native unpaired", ThunderLink.choosePath({ healthOk: true, hasToken: false, userInitiated: false, linkSupported: true }), "native");
+check("app silent stays native", ThunderLink.choosePath({ healthOk: false, hasToken: true, userInitiated: true, linkSupported: true }), "native");
+check("unsupported stays native", ThunderLink.choosePath({ healthOk: true, hasToken: true, userInitiated: true, linkSupported: false }), "native");
+
+// Status state machine.
+check("status connected", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: true, pairing: false, nativeOk: false }).state, "connected");
+check("status pairing needed", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: false, pairing: false, nativeOk: true }).state, "pairing-needed");
+check("status pairing", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: false, pairing: true, nativeOk: false }).state, "pairing");
+check("status native fallback", ThunderLink.linkStatusFrom({ healthOk: false, hasToken: true, pairing: false, nativeOk: true }).state, "native-fallback");
+check("status app not running", ThunderLink.linkStatusFrom({ healthOk: false, hasToken: false, pairing: false, nativeOk: false }).state, "app-not-running");
+for (const state of ["connected", "pairing", "pairing-needed", "app-not-running", "native-fallback"]) {
+  check("status text " + state, typeof ThunderLink.LINK_STATUS_TEXT[state] === "string" && ThunderLink.LINK_STATUS_TEXT[state].length > 0, true);
+}
+
+// Action mapping.
+check("video inspect map", ThunderLink.mapNativeActionToLink("video.inspect", { url: "https://x.test/v.m3u8", referer: "https://x.test/" }),
+  { method: "POST", path: "/v1/inspect", body: { kind: "video", url: "https://x.test/v.m3u8", referer: "https://x.test/" } });
+check("ytdlp inspect generic map", ThunderLink.mapNativeActionToLink("ytdlp.inspect", { url: "https://x.test/watch", generic: true }).body.generic, true);
+check("direct map", ThunderLink.mapNativeActionToLink("download.start", { url: "https://x.test/f.mp4", filename: "f.mp4" }).body.kind, "direct");
+const hls = ThunderLink.mapNativeActionToLink("video.download", {
+  url: "https://cdn.test/media.m3u8",
+  masterUrl: "https://cdn.test/master.m3u8",
+  filename: "video.mp4",
+  audioRepresentationId: "audio-group"
+});
+check("hls url is master", hls.body.url, "https://cdn.test/master.m3u8");
+check("hls representation is media playlist", hls.body.representationId, "https://cdn.test/media.m3u8");
+check("hls audio group", hls.body.audioRepresentationId, "audio-group");
+const hlsBare = ThunderLink.mapNativeActionToLink("video.download", { url: "https://cdn.test/media.m3u8", masterUrl: "https://cdn.test/media.m3u8" });
+check("hls bare has no representation", hlsBare.body.representationId, undefined);
+check("live hls stays native", ThunderLink.mapNativeActionToLink("video.download", { url: "https://cdn.test/live.m3u8", live: true }), null);
+const dash = ThunderLink.mapNativeActionToLink("dash.download", {
+  url: "https://cdn.test/manifest.mpd",
+  masterUrl: "https://cdn.test/manifest.mpd",
+  representationId: "v1",
+  audioRepresentationId: "a1"
+});
+check("dash map", [dash.body.kind, dash.body.url, dash.body.representationId, dash.body.audioRepresentationId],
+  ["dash", "https://cdn.test/manifest.mpd", "v1", "a1"]);
+const ytdlp = ThunderLink.mapNativeActionToLink("ytdlp.download", {
+  url: "https://youtube.test/watch?v=1",
+  formatSelector: "137+140/136+140/best",
+  filename: "video.mp4"
+});
+check("ytdlp selector chain preserved", ytdlp.body.formatSelector, "137+140/136+140/best");
+check("ytdlp page url", ytdlp.body.pageUrl, "https://youtube.test/watch?v=1");
+check("subtitles stay native", ThunderLink.mapNativeActionToLink("hls.subtitles.download", { url: "https://x.test/s.m3u8" }), null);
+check("tools stay native", ThunderLink.mapNativeActionToLink("ytdlp.ensure_tool", { tool: "ytdlp" }), null);
+check("ping stays native", ThunderLink.mapNativeActionToLink("ping", {}), null);
+const session = { cookies: "a=b", userAgent: "UA", origin: "https://x.test" };
+check("session forwarded", ThunderLink.mapNativeActionToLink("download.start", { url: "https://x.test/f.mp4", session }).body.session, session);
+
+// Reply normalization.
+check("download reply", ThunderLink.normalizeLinkReply("download.start", 200, { ok: true, jobId: "job-1" }),
+  { ok: true, data: { accepted: true, jobId: "job-1" } });
+check("inspect reply", ThunderLink.normalizeLinkReply("video.inspect", 200, { ok: true, data: { variants: [] } }),
+  { ok: true, data: { variants: [] } });
+check("tools missing reply", ThunderLink.normalizeLinkReply("ytdlp.inspect", 200, { ok: true, data: { variants: [], toolsMissing: ["ytdlp"] } }).toolsMissing,
+  ["ytdlp"]);
+check("tools missing not ok", ThunderLink.normalizeLinkReply("ytdlp.inspect", 200, { ok: true, data: { variants: [], toolsMissing: ["ytdlp"] } }).ok, false);
+check("unauthorized reply", ThunderLink.normalizeLinkReply("download.start", 401, { ok: false, code: "unauthorized", error: "nope" }).cause, "unauthorized");
+check("error reply message", ThunderLink.normalizeLinkReply("video.inspect", 500, { ok: false, code: "inspect_failed", error: "boom" }).error, "boom");
+
+// Event normalization.
+check("progress event", ThunderLink.normalizeLinkEvent({
+  type: "download-progress", jobId: "j1",
+  progress: { downloaded: 50, total: 100, percent: 50, phase: "Downloading", segments_done: 2, segments_total: 4 }
+}), {
+  event: "download.progress", jobId: "j1",
+  progress: { downloaded: 50, total: 100, percent: 50, phase: "Downloading", segmentsDone: 2, segmentsTotal: 4 }
+});
+check("complete event", ThunderLink.normalizeLinkEvent({ type: "download-complete", jobId: "j1", path: "C:\\v.mp4" }).event, "download.complete");
+check("paused event", ThunderLink.normalizeLinkEvent({ type: "download-paused", jobId: "j1" }).event, "download.paused");
+check("auth frame ignored", ThunderLink.normalizeLinkEvent({ type: "auth-ok" }), null);
+check("resync frame ignored", ThunderLink.normalizeLinkEvent({ type: "resync" }), null);
+
+// Job folding.
+const job = { id: "j1", name: "v.mp4", state: "Downloading", downloaded: 10, total: 100, percent: 10 };
+const progressed = ThunderLink.applyEventToJob(job, { event: "download.progress", jobId: "j1", progress: { downloaded: 40, total: 100, percent: 40 } });
+check("job progress fold", [progressed.downloaded, progressed.percent, progressed.state], [40, 40, "Downloading"]);
+check("job fold does not mutate", job.downloaded, 10);
+check("job paused fold", ThunderLink.applyEventToJob(job, { event: "download.paused", jobId: "j1" }).state, "Paused");
+check("job complete fold", ThunderLink.applyEventToJob(job, { event: "download.complete", jobId: "j1" }).percent, 100);
+check("job other id untouched", ThunderLink.applyEventToJob(job, { event: "download.paused", jobId: "other" }).state, "Downloading");
+check("active job", ThunderLink.isActiveJob({ state: "Paused" }), true);
+check("completed not active", ThunderLink.isActiveJob({ state: "Completed" }), false);
+
+// Speed, ETA and progress text.
+check("speed from samples", ThunderLink.speedFromSamples({ downloaded: 0, at: 0 }, { downloaded: 1024 * 1024, at: 1000 }), 1024 * 1024);
+check("speed needs time", ThunderLink.speedFromSamples({ downloaded: 0, at: 0 }, { downloaded: 100, at: 100 }), null);
+check("speed backwards counter", ThunderLink.speedFromSamples({ downloaded: 100, at: 0 }, { downloaded: 50, at: 1000 }), null);
+check("format speed", ThunderLink.formatSpeed(2.5 * 1024 * 1024), "2.5 MB/s");
+check("format eta seconds", ThunderLink.formatEta(30 * 1024 * 1024, 1024 * 1024), "30s left");
+check("format eta minutes", ThunderLink.formatEta(90 * 1024 * 1024, 1024 * 1024), "1m 30s left");
+check("format eta unknown speed", ThunderLink.formatEta(100, 0), "");
+check("job text full", ThunderLink.jobProgressText(
+  { state: "Downloading", downloaded: 50 * 1024 * 1024, total: 100 * 1024 * 1024, percent: 50 },
+  5 * 1024 * 1024
+), "50% · 50.0 MB of 100.0 MB · 5.0 MB/s · 10s left");
+check("job text paused", ThunderLink.jobProgressText({ state: "Paused" }, null), "Paused");
+check("job text failed", ThunderLink.jobProgressText({ state: "Failed", error: "HTTP 404" }, null), "HTTP 404");
+
+// Pairing error lines name the next step.
+check("pair denied line", /declined/.test(ThunderLink.pairErrorMessage("pairing_denied")), true);
+check("pair timeout line", /Allow/.test(ThunderLink.pairErrorMessage("pairing_timeout")), true);
+check("pair cooldown line is neutral", ThunderLink.pairErrorMessage("pairing_cooldown"),
+  "Pairing was just attempted. Wait a few seconds, then tap Connect again.");
+
+// Pairing refusal falls back to native for that one action.
+for (const cause of ["pairing_denied", "pairing_timeout", "pairing_cooldown", "pairing_pending"]) {
+  check("pairing refusal " + cause, ThunderLink.isPairingRefusal(cause), true);
+}
+check("app gone is not a pairing refusal", ThunderLink.isPairingRefusal("app-not-running"), false);
+check("generic pairing failure is not a refusal", ThunderLink.isPairingRefusal("pairing-failed"), false);
+const denied = { ok: false, cause: "pairing_denied", error: ThunderLink.pairErrorMessage("pairing_denied") };
+check("refusal then native success", ThunderLink.pairingFallbackReply(denied, { ok: true, data: { jobId: "j9" } }),
+  { ok: true, data: { jobId: "j9" }, path: "native", pairingCause: "pairing_denied" });
+const bothFailed = ThunderLink.pairingFallbackReply(denied,
+  { ok: false, cause: "native-unavailable", error: "The old native connection is not answering." });
+check("refusal then native failure path", bothFailed.path, "native");
+check("refusal then native failure cause", bothFailed.cause, "native-unavailable");
+check("refusal then native failure keeps pairing cause", bothFailed.pairingCause, "pairing_denied");
+check("both causes named", /declined/.test(bothFailed.error) && /old native connection also failed/.test(bothFailed.error)
+  && /not answering/.test(bothFailed.error), true);
+
+// Popup job list: active always, failed only while recent, capped.
+const NOW = 1700000000000;
+const HOUR = 60 * 60 * 1000;
+const jobRows = [
+  { id: "old-failed", state: "Failed", updatedAtMs: NOW - 25 * HOUR },
+  { id: "recent-failed", state: "Failed", updatedAtMs: NOW - 2 * HOUR },
+  { id: "done", state: "Completed", updatedAtMs: NOW },
+  { id: "gone", state: "Cancelled", updatedAtMs: NOW },
+  { id: "active-old", state: "Paused", updatedAtMs: NOW - 72 * HOUR },
+  { id: "active-new", state: "Downloading", updatedAtMs: NOW - HOUR },
+  { id: "failed-no-stamp", state: "Failed" },
+  { id: "failed-created-only", state: "Failed", createdAtMs: NOW - HOUR }
+];
+check("visible jobs filter and order",
+  ThunderLink.visibleLinkJobs(jobRows, NOW).map((job) => job.id),
+  ["active-new", "active-old", "failed-created-only", "recent-failed"]);
+const manyActive = Array.from({ length: 12 }, (_, i) => ({ id: "a" + i, state: "Downloading", updatedAtMs: NOW - i * 1000 }));
+manyActive.push({ id: "recent-failed", state: "Failed", updatedAtMs: NOW });
+check("visible jobs capped active first",
+  ThunderLink.visibleLinkJobs(manyActive, NOW).map((job) => job.id),
+  ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]);
+check("visible jobs empty input", ThunderLink.visibleLinkJobs(null, NOW), []);
+
+// Client level: health protocol gate and start timeout outcome.
+const memStore = new Map();
+const memStorage = {
+  get: async (key) => ({ [key]: memStore.get(key) }),
+  set: async (object) => { for (const [k, v] of Object.entries(object)) memStore.set(k, v); },
+  remove: async (key) => { memStore.delete(key); }
+};
+function stubClient(fetchFn) {
+  return ThunderLink.createLinkClient({
+    fetchFn, WebSocketCtor: null, storage: memStorage,
+    browserLabel: async () => "Chrome", extensionVersion: () => "0.0.0"
+  });
+}
+const healthReply = (protocol) => async () => ({
+  status: 200,
+  json: async () => ({ app: "ThunderLoad", version: "1", protocol, pairedBrowsers: 0, pairingRequired: true })
+});
+check("health protocol 1 ok", (await stubClient(healthReply(1)).health()).ok, true);
+check("health protocol 2 not the link", (await stubClient(healthReply(2)).health()).ok, false);
+const hangingFetch = (url, options) => new Promise((resolve, reject) => {
+  options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+});
+const startTimeout = await stubClient(hangingFetch).requestMapped("download.start",
+  ThunderLink.mapNativeActionToLink("download.start", { url: "https://x.test/f.mp4" }), 30);
+check("start timeout outcome unknown", startTimeout.cause, "outcome-unknown");
+check("start timeout says check the app", /may have already started/.test(startTimeout.error), true);
+const inspectTimeout = await stubClient(hangingFetch).requestMapped("video.inspect",
+  ThunderLink.mapNativeActionToLink("video.inspect", { url: "https://x.test/v.m3u8" }), 30);
+check("inspect timeout stays app-not-running", inspectTimeout.cause, "app-not-running");
+const refusedStart = await stubClient(async () => { throw new TypeError("Failed to fetch"); })
+  .requestMapped("download.start", ThunderLink.mapNativeActionToLink("download.start", { url: "https://x.test/f.mp4" }), 1000);
+check("refused start stays app-not-running", refusedStart.cause, "app-not-running");
+
+console.log(passed + " passed, " + failed + " failed");
+if (failed) process.exit(1);

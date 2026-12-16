@@ -231,6 +231,8 @@
       '.p-progress-bar{height:6px;margin-top:8px;border-radius:3px;background:#1e293b;overflow:hidden}',
       '.p-progress-fill{height:100%;background:#30d158}',
       '.p-progress-text{margin-top:6px;color:#aebdce;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
+      '.p-progress-actions{display:flex;gap:6px;margin-top:8px}',
+      '.p-link-status{flex:none;margin-bottom:10px;color:#aebdce;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
       '.p-empty{padding:8px;color:#8b9eb2;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
       '.p-other{margin-top:10px;border-top:1px solid #1e293b;padding-top:8px}',
       '.p-other summary{list-style:none;color:#aebdce;font:600 11px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer}',
@@ -333,6 +335,70 @@
   // one instead of guessing from the panel state.
   let panelKind = null;
 
+  // ThunderLink status as the background last reported it
+  // ({ state, path, text }), or null before the first answer.
+  // The status line under the panel header renders it; the
+  // Connect button pairs when the state is pairing-needed.
+  let panelLinkStatus = null;
+  let panelLinkStatusAt = 0;
+  async function fetchPanelLinkStatus(force = false) {
+    if (!force && panelLinkStatus && Date.now() - panelLinkStatusAt < 5000) return panelLinkStatus;
+    try {
+      const result = await sendMessageTimeout({ type: "LINK_STATUS" }, 10000);
+      if (result?.status) {
+        panelLinkStatus = result.status;
+        panelLinkStatusAt = Date.now();
+      }
+    } catch (_) { /* The inspect error path still reports. */ }
+    updatePanelLinkStatus();
+    // The Connect button's presence is decided at render time,
+    // and this answer may land after that render: re-render the
+    // open panel once so pairing-needed gains its button (and
+    // connected loses it) without reopening.
+    if (isPanelOpen() && panelLinkStatus) {
+      if (panelKind === "direct") renderPanel();
+      else if (panelKind === "ytdlp") renderYtDlpPanel();
+      else if (panelKind === "empty") renderEmptyPanel();
+    }
+    return panelLinkStatus;
+  }
+  // The line itself: one plain sentence naming the connection
+  // state. When the app does not answer but a native inspect
+  // already proved the old host works, the line says so instead
+  // of claiming nothing is connected.
+  function panelLinkStatusText() {
+    if (!panelLinkStatus) return "";
+    let state = panelLinkStatus.state;
+    if (state === "app-not-running" && nativeEverConnected && !nativeDisconnected) state = "native-fallback";
+    const lines = {
+      connected: "Connected to the ThunderLoad app.",
+      pairing: "Check the ThunderLoad app and tap Allow.",
+      "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
+      "app-not-running": "ThunderLoad app is not running. Open the app, then try again.",
+      "native-fallback": "Using the old native connection. Open the ThunderLoad app for the direct connection.",
+      checking: "Checking the ThunderLoad app…"
+    };
+    return lines[state] || panelLinkStatus.text || "";
+  }
+  function updatePanelLinkStatus() {
+    const panel = panelEl();
+    if (!panel) return;
+    let line = panel.querySelector(".p-link-status");
+    const text = panelLinkStatusText();
+    if (!text) { if (line) line.remove(); return; }
+    if (!line) {
+      line = document.createElement("div");
+      line.className = "p-link-status";
+      const head = panel.querySelector(".p-head");
+      const progress = panel.querySelector(".p-progress");
+      const anchor = progress || head;
+      if (anchor && anchor.nextSibling) panel.insertBefore(line, anchor.nextSibling);
+      else if (anchor) panel.append(line);
+      else panel.prepend(line);
+    }
+    line.textContent = text;
+  }
+
   // M3: the connect button is only for a disconnected panel. The
   // host's death sets the flag; anything else goes by the last
   // inspect failure, which must itself be a connection failure. A
@@ -340,7 +406,9 @@
   // failure (login-gated manifest, no qualities) cannot be fixed by
   // connecting, so neither shows the button.
   function panelNeedsConnect(error) {
-    return nativeDisconnected || (!!error && isNativeConnectionError(error));
+    return nativeDisconnected
+      || panelLinkStatus?.state === "pairing-needed"
+      || (!!error && isNativeConnectionError(error));
   }
 
   // Mirror of background.js isNativeConnectionError: a permission /
@@ -357,7 +425,7 @@
   // timeout must still read as a connection failure, not a media
   // failure.
   function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer/i.test(String(message || ""));
+    return /permission has not been granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer|app is not running|connect this browser|pairing was declined|nobody answered in the ThunderLoad app/i.test(String(message || ""));
   }
 
   // X3: same cause split as background.js/popup.js. One generic
@@ -389,6 +457,10 @@
   }
   function nativeConnectionMessage(message) {
     const text = String(message || "");
+    // Link status lines already name the exact state (app not
+    // running, pairing declined); the cause split below would
+    // only blur them into a native-host message.
+    if (/app is not running|connect this browser|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow/i.test(text)) return text;
     const cause = nativeConnectionCause(text);
     if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
     return text;
@@ -680,7 +752,27 @@
   // events with the same jobId, forwarded as NATIVE_EVENTs. The
   // panel only ever tracks its own download.
   let panelDownloadJobId = null;
+  let panelDownloadPath = null; // "link" | "native" | null: which transport started it
   let panelDownloadState = null; // { label, percent, downloaded, total, phase, text } | null
+  async function controlPanelDownload(action, buttonEl) {
+    if (!panelDownloadJobId) return;
+    if (buttonEl) buttonEl.disabled = true;
+    try {
+      const result = await sendMessageTimeout({ type: "LINK_JOB_CONTROL", jobId: panelDownloadJobId, action }, 20000);
+      if (!result?.ok) showStatus(result?.error || "The ThunderLoad app could not do that.");
+      else if (action === "pause" && panelDownloadState) {
+        panelDownloadState = { ...panelDownloadState, phase: "paused" };
+        if (isPanelOpen()) progressSection();
+      } else if (action === "resume" && panelDownloadState) {
+        panelDownloadState = { ...panelDownloadState, phase: "downloading" };
+        if (isPanelOpen()) progressSection();
+      }
+    } catch (error) {
+      showStatus(nativeConnectionMessage(error?.message || String(error)));
+    } finally {
+      if (buttonEl) buttonEl.disabled = false;
+    }
+  }
   let panelDownloadSource = null; // URL of the download the panel is tracking, or null
 
   // X6: watchdog for a panel download gone quiet. A download that
@@ -707,7 +799,7 @@
   function syncPanelDownloadWatchdog() {
     clearTimeout(panelDownloadWatchdogTimer);
     panelDownloadWatchdogTimer = null;
-    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadJobId) {
+    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadState.phase !== "paused" && panelDownloadJobId) {
       panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
     }
   }
@@ -794,14 +886,22 @@
     // standalone browser fallback) shows that text, so the panel
     // labels it a browser download instead of an engine download.
     if (state.phase === "complete") return state.text || "Download complete";
-    if (state.phase === "preparing") return "Preparing download…";
+    if (state.phase === "preparing") return state.text || "Preparing download…";
+    if (state.phase === "paused") return "Paused";
     const percent = typeof state.percent === "number" ? Math.max(0, Math.min(100, Math.round(state.percent))) : null;
     const downloaded = formatBytes(state.downloaded);
     const total = formatBytes(state.total);
-    if (percent !== null && downloaded && total) return percent + "% · " + downloaded + " of " + total + " · Downloading…";
-    if (percent !== null && downloaded) return percent + "% · " + downloaded + " · Downloading…";
-    if (percent !== null) return percent + "% · Downloading…";
-    return "Downloading…";
+    const parts = [];
+    if (percent !== null) parts.push(percent + "%");
+    if (downloaded && total) parts.push(downloaded + " of " + total);
+    else if (downloaded) parts.push(downloaded);
+    if (typeof state.speedBps === "number" && state.speedBps > 0) parts.push(formatBytes(state.speedBps) + "/s");
+    if (typeof state.etaSecs === "number" && Number.isFinite(state.etaSecs)) {
+      const seconds = Math.round(state.etaSecs);
+      parts.push(seconds < 60 ? seconds + "s left" : Math.floor(seconds / 60) + "m " + (seconds % 60) + "s left");
+    }
+    parts.push("Downloading…");
+    return parts.join(" · ");
   }
 
   // Creates (or updates, or removes) the progress section directly
@@ -843,6 +943,33 @@
       ? Math.max(0, Math.min(100, Math.round(panelDownloadState.percent))) : 0;
     section.querySelector(".p-progress-fill").style.width = percent + "%";
     section.querySelector(".p-progress-text").textContent = progressText(panelDownloadState);
+    // Pause/cancel ride on the progress section for link jobs:
+    // the app owns the job, so control is one call away. Native
+    // jobs have no control action and show no buttons.
+    let actions = section.querySelector(".p-progress-actions");
+    const controllable = panelDownloadJobId && panelDownloadPath === "link"
+      && (panelDownloadState.phase === "downloading" || panelDownloadState.phase === "paused" || panelDownloadState.phase === "preparing");
+    if (!controllable) {
+      if (actions) actions.remove();
+    } else {
+      if (!actions) {
+        actions = document.createElement("div");
+        actions.className = "p-progress-actions";
+        section.append(actions);
+      }
+      actions.replaceChildren();
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "p-dl";
+      toggle.textContent = panelDownloadState.phase === "paused" ? "Resume" : "Pause";
+      toggle.addEventListener("click", () => controlPanelDownload(panelDownloadState?.phase === "paused" ? "resume" : "pause", toggle));
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "p-dl";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", () => controlPanelDownload("cancel", cancel));
+      actions.append(toggle, cancel);
+    }
     return section;
   }
 
@@ -908,6 +1035,26 @@
       connect.disabled = true;
       note.classList.remove("show");
       try {
+        // Pairing needed is the one case retrying the inspect
+        // cannot fix: pair first (Allow prompt in the app), then
+        // re-run whatever failed. Pairing runs in the background,
+        // so it completes even if this panel closes meanwhile.
+        await fetchPanelLinkStatus(true);
+        if (panelLinkStatus?.state === "pairing-needed") {
+          panelLinkStatus = { state: "pairing", path: "link" };
+          updatePanelLinkStatus();
+          applyConnectNote("Check the ThunderLoad app and tap Allow.");
+          const paired = await sendMessageTimeout({ type: "LINK_PAIR" }, 80000);
+          if (paired?.status) { panelLinkStatus = paired.status; panelLinkStatusAt = Date.now(); }
+          updatePanelLinkStatus();
+          if (!paired?.ok) {
+            applyConnectNote(paired?.error || "Could not connect to the ThunderLoad app.");
+            return;
+          }
+          nativeDisconnected = false;
+          nativeEverConnected = true;
+          applyConnectNote("Connected to the ThunderLoad app.");
+        }
         if (typeof onRetry === "function") onRetry();
       } catch (error) {
         // The extension reloaded (for example on update); this script's runtime is invalidated until the page refreshes.
@@ -928,6 +1075,7 @@
   // panel opens instead, with the reason plus the connect button
   // when disconnected (M3).
   function openEmptyPanel(target) {
+    void fetchPanelLinkStatus();
     panelPrimary = null;
     panelTarget = target;
     panelOthers = [];
@@ -953,6 +1101,7 @@
     if (!panel) return;
     panel.replaceChildren();
     panel.append(panelHead());
+    updatePanelLinkStatus();
     const empty = document.createElement("div");
     empty.className = "p-empty";
     empty.textContent = "No downloadable media URL is exposed by this player. DRM or protected streams may not be accessible.";
@@ -1123,6 +1272,7 @@
     // thunderload/extension/panel-mockup.html.
     panel.append(panelHead(panelYtDlp?.title || undefined));
     progressSection();
+    updatePanelLinkStatus();
     if (panelYtDlp === null) {
       const loading = document.createElement("div");
       loading.className = "p-empty";
@@ -1224,6 +1374,7 @@
   }
 
   function openYtDlpPanel(target) {
+    void fetchPanelLinkStatus();
     panelPrimary = null;
     panelTarget = target;
     panelOthers = [];
@@ -1340,18 +1491,21 @@
           ? variant.representationId + "+" + variant.audioRepresentationId
           : variant.representationId);
       const filename = panelYtDlp?.title ? panelYtDlp.title + ".mp4" : "video.mp4";
-      // X7: background waits 30 s for a native call; 45 s here.
+      // X7: background waits 30 s for the start call; 120 s
+      // here because a first download may pair first (Allow
+      // prompt in the app, up to 60 s).
       const result = await sendMessageTimeout({
         type: "YTDLP_DOWNLOAD",
         pageUrl: location.href,
         formatSelector,
         filename
-      }, 45000);
+      }, 120000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       // M3: the host accepted the download, so it is back.
       nativeDisconnected = false;
       nativeEverConnected = true;
       panelDownloadJobId = result.jobId || null;
+      panelDownloadPath = result.path || "native";
       // 2b: arm the silence clock as soon as the job exists. Before
       // this, nothing re-armed the watchdog until the first progress
       // event or panel re-render, so a job that never reported
@@ -1396,6 +1550,7 @@
     // thunderload/extension/panel-mockup.html.
     panel.append(panelHead());
     progressSection();
+    updatePanelLinkStatus();
     const scroll = document.createElement("div");
     scroll.className = "p-scroll";
     if (panelPrimary.kind === "DASH manifest" || panelPrimary.kind === "HLS playlist") {
@@ -1523,6 +1678,7 @@
   }
 
   function openPanelFor(source, target, others) {
+    void fetchPanelLinkStatus();
     panelPrimary = source;
     panelTarget = target;
     panelOthers = others || [];
@@ -1599,8 +1755,9 @@
     button.disabled = true;
     setPanelRowButtonsDisabled(true);
     try {
-      // X7: quickDownloadMedia can run two 30 s native calls back
-      // to back (inspect, then start), so 75 s here.
+      // X7: quickDownloadMedia can run two 30 s calls back to
+      // back (inspect, then start), and a first download may pair
+      // before them (Allow prompt, up to 60 s), so 150 s here.
       const result = await sendMessageTimeout({
         type: "QUICK_DOWNLOAD_MEDIA",
         url: source.url,
@@ -1609,7 +1766,7 @@
         forceDirect: !!source.forceDirect,
         pageUrl: location.href,
         filename: target.getAttribute("data-filename") || ""
-      }, 75000);
+      }, 150000);
       if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
       // M3: the host accepted the download, so it is back. The
       // browser fallback does not count: it runs exactly when the
@@ -1617,6 +1774,7 @@
       if (!result.browserDownload) nativeDisconnected = false;
       if (!result.browserDownload) nativeEverConnected = true;
       panelDownloadJobId = result.jobId || null;
+      panelDownloadPath = result.path || "native";
       // 2b: arm the silence clock as soon as the job exists (same
       // reason as in startYtDlpDownload: a job that never reports
       // progress must still reach the total-silence cap).
@@ -1843,6 +2001,32 @@
     // leaving "Preparing download…" on screen. A download that
     // already settled (complete/error) is untouched, and a tracked
     // job already got its download.error event just before this.
+    if (message?.type === "LINK_STATUS_CHANGED") {
+      if (message.status) {
+        panelLinkStatus = message.status;
+        panelLinkStatusAt = Date.now();
+        if (message.status.state === "connected") {
+          nativeDisconnected = false;
+          nativeEverConnected = true;
+        }
+        // A download waiting on pairing says so in its progress
+        // section instead of a bare "Preparing download…".
+        if (message.status.state === "pairing" && panelDownloadState?.phase === "preparing") {
+          panelDownloadState = { ...panelDownloadState, text: "Check the ThunderLoad app and tap Allow." };
+          if (isPanelOpen()) progressSection();
+        }
+        if (isPanelOpen()) {
+          updatePanelLinkStatus();
+          // The Connect button's presence follows the status:
+          // re-render the open panel so pairing-needed gains it
+          // and connected loses it, without reopening.
+          if (panelKind === "direct") renderPanel();
+          else if (panelKind === "ytdlp") renderYtDlpPanel();
+          else if (panelKind === "empty") renderEmptyPanel();
+        }
+      }
+      return false;
+    }
     if (message?.type === "NATIVE_DISCONNECTED") {
       // M3: the last connect note is no longer true. Clear it, or
       // the panel shows the stale note next to a failing inspect.
@@ -1903,11 +2087,23 @@
           percent: typeof progress.percent === "number" ? progress.percent : null,
           downloaded: typeof progress.downloaded === "number" ? progress.downloaded : null,
           total: typeof progress.total === "number" ? progress.total : null,
+          speedBps: typeof progress.speedBps === "number" ? progress.speedBps : null,
+          etaSecs: typeof progress.etaSecs === "number" ? progress.etaSecs : null,
           phase: "downloading"
         };
         if (isPanelOpen()) progressSection();
         // X6: a progress event resets the silence clock even with
         // the panel closed (progressSection above only runs open).
+        syncPanelDownloadWatchdog();
+      } else if (event.event === "download.paused") {
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "paused" };
+        if (isPanelOpen()) progressSection();
+        syncPanelDownloadWatchdog();
+      } else if (event.event === "download.cancelled") {
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: "Download cancelled." };
+        if (isPanelOpen()) progressSection();
+        panelDownloadJobId = null;
+        panelDownloadPath = null;
         syncPanelDownloadWatchdog();
       } else if (event.event === "download.complete") {
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "complete", percent: 100 };

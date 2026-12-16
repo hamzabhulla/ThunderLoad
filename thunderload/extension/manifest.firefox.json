@@ -5,7 +5,7 @@
   "version": "0.3.16",
   "description": "A quiet, lightweight download companion with automatic media detection and optional desktop acceleration.",
   "permissions": ["activeTab", "scripting", "downloads", "contextMenus", "webRequest", "webRequestBlocking", "cookies", "storage", "alarms", "nativeMessaging"],
-  "host_permissions": ["<all_urls>"],
+  "host_permissions": ["<all_urls>", "http://127.0.0.1:47823/*"],
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
@@ -21,7 +21,7 @@
       "world": "MAIN"
     }
   ],
-  "background": { "scripts": ["background.js"] },
+  "background": { "scripts": ["link.js", "background.js"] },
   "action": {
     "default_title": "Scan page with ThunderLoad",
     "default_popup": "popup.html",
