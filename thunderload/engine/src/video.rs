@@ -1979,7 +1979,7 @@ fn parse_dash_representations(body: &str, manifest_url: &str) -> Vec<VideoVarian
 
 /// Build a child-process command that never shows a console window on
 /// Windows (CREATE_NO_WINDOW, 0x08000000). The engine runs inside the
-/// windowless desktop app and native host, so a console-subsystem child
+/// windowless desktop app, so a console-subsystem child
 /// (ffmpeg/ffprobe) would otherwise flash its own black window on every
 /// spawn — including every DASH/HLS mux. On other platforms this is just
 /// `TokioCommand::new`. tokio's Command exposes no creation flag, so the
@@ -8079,8 +8079,8 @@ mod hls_download_tests {
     #[tokio::test]
     async fn hls_output_extension_matches_playlist_container() {
         // Plain TS playlist (no EXT-X-MAP) -> "ts"; fMP4 playlist
-        // (EXT-X-MAP init) -> "mp4". The native host reserves the target
-        // from this, so a TS stream is not misnamed .mp4.
+        // (EXT-X-MAP init) -> "mp4". The target name comes from
+        // this, so a TS stream is not misnamed .mp4.
         let (mut routes, _bodies) = segment_routes(2, 64);
         routes.insert("/ts.m3u8".into(), media_playlist(2).into_bytes());
         routes.insert("/init.mp4".into(), b"fake-init".to_vec());

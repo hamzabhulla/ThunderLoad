@@ -23,7 +23,7 @@ ThunderLoad hands direct links to the optional ThunderLoad desktop engine for mu
 - View HLS qualities when the page exposes a readable HLS master playlist and the optional desktop companion is installed. Static DASH videos download with pause/resume/cancel through the same companion.
 - Single-file subtitle tracks download through the browser's own download manager without the desktop app. Ordinary direct links go to the desktop engine; the browser's download manager is only a last-resort fallback when the engine is unreachable.
 
-Limits: transfer speed depends on the server and network; DRM-protected or access-controlled streams are not decrypted or bypassed; adaptive HLS inspection/download and DASH downloading need the desktop native host.
+Limits: transfer speed depends on the server and network; DRM-protected or access-controlled streams are not decrypted or bypassed; adaptive HLS inspection/download and DASH downloading need the paired desktop app.
 
 ## Permission justifications
 
@@ -33,11 +33,11 @@ The extension requests broad access because automatic, IDM-style media detection
 - `activeTab` + `scripting`: the popup's Rescan action (Alt+Shift+D) and user-invoked scans on the active tab.
 - `downloads`: start direct downloads through Chrome's downloads manager (e.g. single-file subtitle tracks).
 - `contextMenus`: add the user-invoked "Download link with ThunderLoad" menu item.
-- `cookies`: read only the cookies matching the URL being inspected or downloaded, and hand them solely to the locally installed native host over the native-messaging pipe so authenticated media can be fetched. Cookies are origin-validated, never logged, and never sent to any third party.
+- `cookies`: read only the cookies matching the URL being inspected or downloaded, and hand them solely to the paired desktop app over the local ThunderLink connection (127.0.0.1, token-authenticated) so authenticated media can be fetched. Cookies are origin-validated, never logged, and never sent to any third party.
 - `storage`: persist per-tab detected media, extension preferences, and the pending-intercept retry queue locally in `chrome.storage.local` across service-worker restarts.
-- Optional `nativeMessaging`: connect to the locally installed desktop companion only when the user chooses adaptive media inspection or accelerated downloading. The content scripts themselves are `content.js` (isolated world, `document_idle`) and `hook.js` (`MAIN` world, `document_start`), both injected on `<all_urls>` in all frames.
+- Local desktop connection: the extension connects to the ThunderLoad desktop app on 127.0.0.1:47823 (ThunderLink) after the user pairs the browser with one Allow click in the app. The content scripts themselves are `content.js` (isolated world, `document_idle`) and `hook.js` (`MAIN` world, `document_start`), both injected on `<all_urls>` in all frames.
 
 No browsing history is sent to a ThunderLoad server. There is no analytics. The extension loads no remote code — all of its JavaScript ships inside the submitted package. (Separately, the desktop app can download the yt-dlp and Deno executables on demand from GitHub Releases, only when the user clicks Download for that tool in Settings; a first install is SHA256-verified against a pinned hash, but updating yt-dlp downloads the latest release unpinned via `yt-dlp -U` after confirmation, and the new binary's hash is only recorded as tamper-evidence — disclose the unpinned update in the dashboard if the listing mentions YouTube/social downloads.)
 
 ## Before submission
-Publish a public privacy-policy URL and make dashboard data disclosures match the actual code. Add real screenshots, support contact details and a public support page. Test installation, context menu, popup scan, permission prompt, native host, HLS quality inspection, error paths and uninstall. Google decides approval after review.
+Publish a public privacy-policy URL and make dashboard data disclosures match the actual code. Add real screenshots, support contact details and a public support page. Test installation, context menu, popup scan, permission prompt, pairing, HLS quality inspection, error paths and uninstall. Google decides approval after review.

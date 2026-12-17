@@ -4,8 +4,8 @@
 //! cookie-bound / signed / authenticated URLs: the cookies for the
 //! download's own origin, the page Referer, and the browser User-Agent.
 //! The extension captures these for the download URL only and hands
-//! them to the native host, which validates them and passes them to the
-//! engine. The engine applies them to every request of the job —
+//! them to the desktop app over ThunderLink, which validates them
+//! and passes them to the engine. The engine applies them to every request of the job —
 //! including resume and retry requests — and the cookies never to
 //! another origin. The Referer has one narrow exception: a manifest
 //! fetch from a referer-only session may send it cross-origin (see
@@ -15,10 +15,10 @@
 //! - The handoff is a bearer credential: anyone holding the Cookie
 //!   header can act as the user's browser session on that origin until
 //!   the cookies expire. It is therefore treated like a password: it is
-//!   never logged (no engine/host code path prints it), never sent to
+//!   never logged (no engine code path prints it), never sent to
 //!   any origin other than the one it was captured for, and stored only
-//!   in the job's own durable record (the `JobRecord` / native state
-//!   file) on the user's own machine — never in a separate file, never
+//!   in the job's own durable record (the `JobRecord` in jobs.json)
+//!   on the user's own machine, never in a separate file, never
 //!   in a shared log, and never over the network except as an HTTP
 //!   header to its own origin.
 //! - The extension is trusted to capture cookies only for the URL the
@@ -124,7 +124,7 @@ impl SessionHeaders {
         Url::parse(url).ok().map(|parsed| parsed.origin().ascii_serialization())
     }
 
-    /// Validate a handoff received from the native host for `url`.
+    /// Validate a handoff received from the extension for `url`.
     /// Fail-closed: any inconsistency is an error and the caller must
     /// drop the handoff (the download then proceeds without it, so an
     /// authenticated URL fails visibly at the server instead of sending
@@ -317,8 +317,8 @@ pub fn map_auth_error(error: reqwest::Error) -> anyhow::Error {
 /// the error chain becomes the login label, anything else keeps its
 /// own message — unless it is one of the known failure shapes below,
 /// which get a plain-language label of their own (Slice 6). The
-/// desktop and the native host both funnel their job failures through
-/// this one function, so a gated download reads the same in the app
+/// Every job failure funnels through this one function, so a
+/// gated download reads the same in the app
 /// whether it started in the browser or on the desktop.
 ///
 /// Label precedence (open question, Slice 5/6 — preserved as-is, Hamza

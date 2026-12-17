@@ -12,8 +12,8 @@
 //! dependency anywhere, the job count is small (tens of rows, not
 //! thousands) so a full-file rewrite per mutation is sub-millisecond, and
 //! the atomic tmp+rename pattern is already the established crash-safety
-//! mechanism in this codebase (checkpoint sidecars, native-host state
-//! files, `write_native_control_file`). Adding rusqlite would pull a C
+//! mechanism in this codebase (checkpoint sidecars). Adding
+//! rusqlite would pull a C
 //! SQLite build into every platform's CI for no measurable benefit at
 //! this scale. If the job count ever grows into the thousands, the
 //! `save`/`load` boundary is the only place that needs to change.
@@ -61,54 +61,6 @@ pub fn store_file_name() -> &'static str {
     "jobs.json"
 }
 
-/// Decides whether a browser-started download may be handed over to the
-/// desktop engine, from the `status` field of its companion state file
-/// (`.native-jobs/{id}.json`), or `None` when that file is missing,
-/// unparseable, or carries no usable status.
-///
-/// Only `Interrupted` may be handed over. That is the one status that
-/// proves the companion no longer owns the job: the host itself writes
-/// it when it exits mid-transfer (its disconnect path). The desktop
-/// poll never writes it (M-24): a heartbeat stale for over 45 s is
-/// only evidence of silence, so a merely-silent job stays live and is
-/// refused here — taking one over needs the desktop's explicit silent
-/// takeover, where the user decides the companion is gone. Every other
-/// status is refused:
-/// - `Downloading`, `Paused`, `Queued`, `Failed`, and any unknown status
-///   mean the companion may still own the job. `Failed` in particular
-///   is companion-retryable (the companion resumes it through its own
-///   control channel and the frontend routes a `Failed` native row to
-///   that resume, never to a handover); a `Failed` job whose companion
-///   has died is recovered through the explicit silent takeover, so
-///   refusing it here loses nothing.
-/// - `Completed` has nothing to hand over, and `Cancelled` has had its
-///   checkpoint deleted by the companion.
-/// - `None` (or an empty status) means the download cannot be identified
-///   at all — handing it over would delete the only copy of the browser
-///   session handoff while reporting success.
-///
-/// This is a pure function so the rule is unit-testable without the
-/// desktop app: the Tauri command enforces it before it touches the
-/// store or any file, and the frontend gate (`Interrupted` rows only)
-/// is only the first line of defence.
-pub fn native_handover_decision(status: Option<&str>) -> Result<(), &'static str> {
-    match status {
-        Some("Interrupted") => Ok(()),
-        Some("Completed") => Err(
-            "The browser download is already completed, so there is nothing to hand over.",
-        ),
-        Some("Cancelled") => Err(
-            "The browser download was cancelled in the browser, so there is nothing to hand over.",
-        ),
-        Some(status) if !status.is_empty() => Err(
-            "The download is still active in the browser — hand it over only after the browser companion has stopped.",
-        ),
-        _ => Err(
-            "The browser download is unknown — no browser state was found for this download.",
-        ),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum JobKind {
@@ -136,7 +88,11 @@ pub enum JobState {
 pub enum JobOrigin {
     #[default]
     Desktop,
-    Native,
+    /// Started from the browser extension over ThunderLink. Rows
+    /// written by older builds carry "native" here; the alias
+    /// keeps them loading.
+    #[serde(alias = "native")]
+    Browser,
 }
 
 /// How a scheduled download repeats (M-11). `None` on the row means
@@ -620,10 +576,10 @@ impl JobStore {
     pub fn upsert(&mut self, mut record: JobRecord) -> io::Result<bool> {
         // A terminal job must not keep its bearer session in the store.
         // `update_state` clears it on the transition; a direct upsert
-        // must not put it back. The native mirror upserts straight from
-        // the state files, so without this every poll re-persisted the
-        // cookies of every terminal browser job into jobs.json until the
-        // user dismissed it. Stripping here also purges a session an
+        // must not put it back: without this, a re-upsert of a
+        // terminal browser job would re-persist its cookies into
+        // jobs.json until the user dismissed it. Stripping here
+        // also purges a session an
         // older build already persisted: the stripped row differs from
         // the stored one, so the save rewrites it without the session.
         // Live rows are untouched: Downloading/Paused/Queued/Interrupted
@@ -1528,7 +1484,7 @@ mod tests {
         let (mut store, path) = store_in(&dir);
         let mut record = sample_record("job-hls");
         record.kind = JobKind::Hls;
-        record.origin = JobOrigin::Native;
+        record.origin = JobOrigin::Browser;
         record.state = JobState::Paused;
         record.segments_done = Some(7);
         record.segments_total = Some(12);
@@ -1542,7 +1498,7 @@ mod tests {
         let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
         let row = &reloaded.all()[0];
         assert_eq!(row.kind, JobKind::Hls);
-        assert_eq!(row.origin, JobOrigin::Native);
+        assert_eq!(row.origin, JobOrigin::Browser);
         assert_eq!(row.state, JobState::Paused);
         assert_eq!(row.segments_done, Some(7));
         assert_eq!(row.segments_total, Some(12));
@@ -1567,8 +1523,8 @@ mod tests {
     fn session_round_trips_through_save_and_load() {
         let dir = test_dir("session-round-trip");
         let (mut store, path) = store_in(&dir);
-        let mut record = sample_record("job-native");
-        record.origin = JobOrigin::Native;
+        let mut record = sample_record("job-browser");
+        record.origin = JobOrigin::Browser;
         record.session = Some(sample_session());
         store.upsert(record).unwrap();
         let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
@@ -1585,19 +1541,19 @@ mod tests {
     fn start_job_carries_session_over_on_resume() {
         let dir = test_dir("session-carry-over");
         let (mut store, _) = store_in(&dir);
-        let mut record = sample_record("job-native");
-        record.origin = JobOrigin::Native;
+        let mut record = sample_record("job-browser");
+        record.origin = JobOrigin::Browser;
         record.session = Some(sample_session());
         store.upsert(record).unwrap();
         // A fresh (re)start record never carries a session; the stored
         // one must survive so a desktop resume reuses the handoff.
-        let fresh = sample_record("job-native");
+        let fresh = sample_record("job-browser");
         assert!(fresh.session.is_none());
         store.start_job(fresh).unwrap();
-        let row = store.get("job-native").expect("row must exist");
+        let row = store.get("job-browser").expect("row must exist");
         assert_eq!(row.session.as_ref().map(|session| session.cookies.as_deref()), Some(Some("sessionid=abc123; token=xyz")));
         // A fresh record that DOES carry a session replaces the stored one.
-        let mut replacement = sample_record("job-native");
+        let mut replacement = sample_record("job-browser");
         replacement.session = Some(SessionHeaders {
             cookies: Some("sessionid=new".to_string()),
             referer: None,
@@ -1605,7 +1561,7 @@ mod tests {
             origin: Some("https://example.com".to_string()),
         });
         store.start_job(replacement).unwrap();
-        let row = store.get("job-native").expect("row must exist");
+        let row = store.get("job-browser").expect("row must exist");
         assert_eq!(row.session.as_ref().map(|session| session.cookies.as_deref()), Some(Some("sessionid=new")));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2112,9 +2068,8 @@ mod tests {
     fn upsert_never_stores_session_for_terminal_jobs() {
         let dir = test_dir("upsert-terminal-session");
         let (mut store, path) = store_in(&dir);
-        // A terminal record upserted with a session — exactly what the
-        // native mirror used to do on every poll — must not land the
-        // session in the store, for any terminal state.
+        // A terminal record upserted with a session must not land
+        // the session in the store, for any terminal state.
         for (id, state) in [
             ("t-completed", JobState::Completed),
             ("t-failed", JobState::Failed),
@@ -2371,222 +2326,6 @@ mod tests {
         store.upsert(direct).unwrap();
         assert!(!store.refresh_segments("d").unwrap());
         assert!(!store.refresh_segments("ghost").unwrap());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // B-01: the handover status guard, decided by `native_handover_decision`.
-    #[test]
-    fn native_handover_decision_allows_only_interrupted() {
-        assert!(native_handover_decision(Some("Interrupted")).is_ok());
-        // Live statuses: the companion may still own the job.
-        for status in ["Downloading", "Paused", "Queued", "Failed", "Stalled"] {
-            let error =
-                native_handover_decision(Some(status)).expect_err("live status must refuse");
-            assert!(
-                error.contains("still active in the browser"),
-                "{status}: {error}"
-            );
-        }
-        // Finished statuses: nothing to hand over.
-        for status in ["Completed", "Cancelled"] {
-            let error =
-                native_handover_decision(Some(status)).expect_err("finished status must refuse");
-            assert!(
-                !error.contains("still active in the browser"),
-                "{status}: {error}"
-            );
-        }
-        // No usable status at all: the download is unknown.
-        for status in [None, Some("")] {
-            let error = native_handover_decision(status).expect_err("unknown download must refuse");
-            assert!(error.contains("is unknown"), "{status:?}: {error}");
-        }
-    }
-
-    /// Writes a companion state file plus its control files, in the exact
-    /// shape the native host writes (`.native-jobs/{id}.json`).
-    fn write_native_fixture(directory: &Path, id: &str, status: &str) {
-        fs::create_dir_all(directory).expect("create native-jobs dir");
-        let state = serde_json::json!({
-            "id": id,
-            "status": status,
-            "name": "archive.zip",
-            "url": "https://example.com/archive.zip",
-            "targetPath": "/tmp/archive.zip",
-            "downloaded": 1234,
-            "total": 10000,
-            "session": {
-                "cookies": "sessionid=abc123; token=xyz",
-                "referer": "https://example.com/watch",
-                "userAgent": "TestAgent/1.0",
-                "origin": "https://example.com",
-            },
-        });
-        fs::write(
-            directory.join(format!("{id}.json")),
-            serde_json::to_vec(&state).unwrap(),
-        )
-        .unwrap();
-        fs::write(directory.join(format!("{id}.control")), b"").unwrap();
-        fs::write(directory.join(format!("{id}.control.tmp")), b"").unwrap();
-    }
-
-    /// Replays the `handover_native_download` command's steps — read the
-    /// state file, decide, flip the store row, delete the files, sweep a
-    /// stale `Native` mirror row — using the production decision function
-    /// and the real `JobStore`. The Tauri command itself cannot run on
-    /// this machine (no GTK), so this pins the logic the command wires
-    /// together; the wiring itself is verified by the Windows live
-    /// re-test, not here.
-    fn simulate_handover(
-        store: &mut JobStore,
-        directory: &Path,
-        job_id: &str,
-        plant_stale_mirror_row: bool,
-    ) -> Result<(), String> {
-        let bare_id = job_id.strip_prefix("native-").unwrap_or(job_id);
-        let job_path = directory.join(format!("{bare_id}.json"));
-        let status = fs::read(&job_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|job| {
-                job.get("status")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-            });
-        native_handover_decision(status.as_deref()).map_err(str::to_string)?;
-        if let Some(mut record) = store.get(job_id).or_else(|| store.get(bare_id)).cloned() {
-            let old_id = record.id.clone();
-            record.id = job_id.to_string();
-            record.origin = JobOrigin::Desktop;
-            record.state = JobState::Queued;
-            record.detail = "Recovering browser checkpoint in desktop engine".to_string();
-            record.error = None;
-            if store.upsert(record).is_ok() && old_id != job_id {
-                let _ = store.remove(&old_id);
-            }
-        }
-        if plant_stale_mirror_row {
-            // A concurrent poll that read the state file before the
-            // delete mirrors a fresh Native row under the bare id.
-            let mut stale = sample_record(bare_id);
-            stale.origin = JobOrigin::Native;
-            stale.state = JobState::Interrupted;
-            let _ = store.upsert(stale);
-        }
-        for path in [
-            job_path.clone(),
-            directory.join(format!("{bare_id}.control")),
-            directory.join(format!("{bare_id}.control.tmp")),
-        ] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        if !job_path.try_exists().unwrap_or(true) {
-            if store
-                .get(bare_id)
-                .map(|record| record.origin == JobOrigin::Native)
-                .unwrap_or(false)
-            {
-                let _ = store.remove(bare_id);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_handover_simulation_covers_live_unknown_and_interrupted() {
-        let dir = test_dir("handover-simulation");
-        let native_dir = dir.join(".native-jobs");
-        let (mut store, _) = store_in(&dir);
-
-        // (a) Live Downloading job: refused, files and row intact.
-        let live_id = "9fa8dd1a-69a1-43d2-9fa4-10b4c2b0ad32";
-        write_native_fixture(&native_dir, live_id, "Downloading");
-        let mut live = sample_record(live_id);
-        live.origin = JobOrigin::Native;
-        live.state = JobState::Downloading;
-        live.session = Some(sample_session());
-        store.upsert(live).unwrap();
-        let error = simulate_handover(&mut store, &native_dir, live_id, false)
-            .expect_err("live handover must refuse");
-        assert!(error.contains("still active in the browser"), "{error}");
-        assert!(native_dir.join(format!("{live_id}.json")).exists());
-        assert!(native_dir.join(format!("{live_id}.control")).exists());
-        assert!(native_dir.join(format!("{live_id}.control.tmp")).exists());
-        let row = store.get(live_id).expect("live row must survive");
-        assert_eq!(row.origin, JobOrigin::Native);
-        assert_eq!(row.state, JobState::Downloading);
-        assert!(
-            row.session.is_some(),
-            "refused handover must keep the session"
-        );
-
-        // (b) Unknown id: refused, nothing created or deleted.
-        let error = simulate_handover(&mut store, &native_dir, "no-such-download", false)
-            .expect_err("unknown handover must refuse");
-        assert!(error.contains("is unknown"), "{error}");
-        assert_eq!(
-            store.all().len(),
-            1,
-            "unknown handover must not touch the store"
-        );
-
-        // (c) Interrupted job, bare-id caller: succeeds exactly as before.
-        let dead_id = "7b3e1f9a-2c4d-4a8b-9e0f-1a2b3c4d5e6f";
-        write_native_fixture(&native_dir, dead_id, "Interrupted");
-        let mut dead = sample_record(dead_id);
-        dead.origin = JobOrigin::Native;
-        dead.state = JobState::Interrupted;
-        dead.session = Some(sample_session());
-        store.upsert(dead).unwrap();
-        simulate_handover(&mut store, &native_dir, dead_id, false)
-            .expect("interrupted handover must succeed");
-        assert!(!native_dir.join(format!("{dead_id}.json")).exists());
-        assert!(!native_dir.join(format!("{dead_id}.control")).exists());
-        assert!(!native_dir.join(format!("{dead_id}.control.tmp")).exists());
-        let row = store.get(dead_id).expect("handed-over row must survive");
-        assert_eq!(row.origin, JobOrigin::Desktop);
-        assert_eq!(row.state, JobState::Queued);
-        assert!(
-            row.session.is_some(),
-            "handover must preserve the browser session"
-        );
-
-        // (c2) Prefixed caller plus a concurrent poll: the stale mirror
-        // row re-inserted under the bare id is swept; the desktop row
-        // under the prefixed id is kept, session included.
-        let race_id = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
-        write_native_fixture(&native_dir, race_id, "Interrupted");
-        let mut race = sample_record(race_id);
-        race.origin = JobOrigin::Native;
-        race.state = JobState::Interrupted;
-        race.session = Some(sample_session());
-        store.upsert(race).unwrap();
-        simulate_handover(&mut store, &native_dir, &format!("native-{race_id}"), true)
-            .expect("prefixed interrupted handover must succeed");
-        let row = store
-            .get(&format!("native-{race_id}"))
-            .expect("desktop row must survive");
-        assert_eq!(row.origin, JobOrigin::Desktop);
-        assert_eq!(row.state, JobState::Queued);
-        assert!(row.session.is_some(), "handover must preserve the session");
-        assert!(
-            store.get(race_id).is_none(),
-            "stale Native mirror row must be swept"
-        );
-        assert!(!native_dir.join(format!("{race_id}.json")).exists());
-
-        // Completed job: refused, files intact.
-        let done_id = "f0e1d2c3-b4a5-4678-89ab-cdef01234567";
-        write_native_fixture(&native_dir, done_id, "Completed");
-        simulate_handover(&mut store, &native_dir, done_id, false)
-            .expect_err("completed handover must refuse");
-        assert!(native_dir.join(format!("{done_id}.json")).exists());
-
         let _ = fs::remove_dir_all(&dir);
     }
 

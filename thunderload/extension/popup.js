@@ -11,22 +11,6 @@ let sources = [];
 // (about:addons toggle) — content scripts and webRequest silently
 // stop, so the popup must say so instead of "No media found".
 let hostPermissionGranted = true;
-// False when the desktop app is not connected: either the native
-// messaging permission is missing, or the native host does not
-// answer its ping. The note stays up in both cases, with a button
-// to retry from here.
-let nativePermissionGranted = true;
-// Slice 3 (PR-3): the background worker can start before the
-// nativeMessaging permission is present, so the worker reloads once
-// to pick it up, which kills the in-flight ping. Present-but-no-ping
-// is the reconnecting state, not a missing permission: the note says
-// reconnecting (with a retry) while the worker reloads.
-let nativeReconnecting = false;
-// True only once a native ping has actually answered in this
-// popup session. The status line may claim the old native
-// connection only then; before that, a silent app is just
-// app-not-running.
-let nativePingOk = false;
 let scanRun = 0;
 // Slice 7c (Gemini claim 8): the background caps the list at
 // MAX_SOURCES_PER_TAB and reports it as `truncated` — the popup must
@@ -47,7 +31,7 @@ let ytdlpInspecting = false;
 // PR 2: the last yt-dlp inspect failure text, kept on the card
 // persistently (like the panel's panelYtDlp.error) instead of a
 // 4.2 s toast that leaves the card saying "No media found". The
-// text is what the host returned; a later successful inspect (or
+// text is what the app returned; a later successful inspect (or
 // the generic fallback finding formats) clears it.
 let ytdlpInspectError = null;
 // X4: the raw detail for the inspect failure above (one yt-dlp
@@ -57,7 +41,7 @@ let ytdlpInspectDetail = null;
 // 1b M-A1: the last download-job failure, kept on the popup
 // persistently like the inspect error above instead of a 4.2 s
 // toast that leaves no trace of why it failed. The label is the
-// host's error text; the detail is the raw underlying cause when
+// app's error text; the detail is the raw underlying cause when
 // the host sent one. Cleared when a download completes.
 let lastDownloadError = null;
 let lastDownloadDetail = null;
@@ -88,49 +72,21 @@ function sanitizeSubtitleFilename(name) {
 
 const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 
-// Fix 3: the ThunderLoad app / native host is required for Direct
-// media. A googlevideo segment downloaded by the browser is one
-// audio/video chunk, not the video, so there is no silent browser
-// fallback any more: a missing permission or a disconnected host
-// surfaces this error instead, pointing at the desktop app's
-// Settings → Browser connection step (the setup steps themselves
-// live in the desktop app, not here).
-const NATIVE_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app, go to Settings → Browser connection, and choose Connect browser, then try again.";
-// X3: same cause split as background.js. One generic string hid
-// whether the permission, the host registration, the extension ID,
-// a dead host, or a timeout was the cause. Keep the two copies in
-// sync; the popup maps what it receives, the background maps what
-// it sends, and a message already mapped matches no cause pattern,
-// so double-mapping is a no-op.
-const NATIVE_CONNECTION_MESSAGES = {
-  permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
-  "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app, go to Settings → Browser connection, select this browser, and choose Connect browser, then try again.",
-  forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
-  died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
-  timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
-};
-function nativeConnectionCause(message) {
-  const text = String(message || "");
-  if (/permission has not been granted|permission was not granted|desktop engine permission was not granted/i.test(text)) return "permission";
-  if (/native messaging host not found|specified native messaging host not found|no such native application/i.test(text)) return "not-found";
-  if (/forbidden/i.test(text)) return "forbidden";
-  if (/native host has exited|native host disconnected/i.test(text)) return "died";
-  if (/timed out/i.test(text)) return "timeout";
-  if (/disconnected/i.test(text)) return "died";
-  return null;
-}
-function isNativeConnectionError(message) {
-  return /permission has not been granted|permission was not granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited/i.test(String(message || ""));
-}
-function nativeErrorMessage(error) {
+// Fix 3: the ThunderLoad app is required for Direct media. A
+// googlevideo segment downloaded by the browser is one
+// audio/video chunk, not the video, so there is no silent
+// browser fallback: a missing app surfaces a plain error
+// naming the next step instead.
+const APP_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the ThunderLoad desktop app, then tap Connect in the extension and choose Allow in the app.";
+function engineErrorMessage(error) {
   const text = error?.message || String(error || "");
-  const cause = nativeConnectionCause(text);
-  if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
-  return isNativeConnectionError(text) ? NATIVE_NOT_CONNECTED_ERROR : text;
+  if (/timed out|taking too long/i.test(text)) {
+    return "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app.";
+  }
+  return text || APP_NOT_CONNECTED_ERROR;
 }
 // X7: every awaited runtime.sendMessage races against a timeout
-// (same shape as content.js sendMessageTimeout and the pingNative
-// 5 s race below). A background that never answers, a stuck worker
+// (same shape as content.js sendMessageTimeout). A background that never answers, a stuck worker
 // or a dead listener, used to hang the popup on "Scanning this
 // tab…" or a disabled button forever. Each call passes the
 // background's own timeout for that call plus margin, so the
@@ -158,121 +114,20 @@ function showToast(text) {
   window.clearTimeout(showToast.timer);
   showToast.timer = window.setTimeout(() => toast.classList.remove("show"), 4200);
 }
-async function requestNative(action, payload, userInitiated = false) {
-  // No permission prompt here: nativeMessaging is a required
-  // permission, so there is no grant step to offer. A missing
-  // permission fails in the background with the permission error,
-  // which the caller maps to the re-enable message.
-  // X7: the background waits 30 s for a native call; 45 s here so
-  // its own answer normally wins. A user-initiated download may
-  // pair first (the Allow prompt waits up to 60 s in the app), so
-  // those calls get 120 s; the download itself starts in the
-  // background either way, even if this popup closes meanwhile.
+async function requestEngineAction(action, payload, userInitiated = false) {
+  // X7: the background waits per action (30 s, or 180 s for the
+  // long-running subtitles and yt-dlp update calls); this wait
+  // stays longer so the background answer normally wins. A
+  // user-initiated call may pair first (the Allow prompt waits up
+  // to 60 s in the app), so those calls get the background wait
+  // plus 80 s, with 120 s as the floor; the download itself
+  // starts in the background either way, even if this popup
+  // closes meanwhile.
+  const backgroundMs = globalThis.ThunderLink ? ThunderLink.engineTimeoutMs(action) : 30000;
   return sendMessageTimeout(
-    { type: "NATIVE_REQUEST", action, payload, userInitiated },
-    userInitiated ? 120000 : 45000
+    { type: "ENGINE_REQUEST", action, payload, userInitiated },
+    userInitiated ? Math.max(120000, backgroundMs + 80000) : backgroundMs + 15000
   );
-}
-// The ping may never settle (a slow host, a stuck worker), so race it and show the reconnecting state instead of hanging on "Scanning this tab…" or a disabled button.
-// The race result is { ok, timedOut }: timedOut is true only when
-// the 5 s race fired before any answer. A null at 5 s does not mean
-// the host is gone, only that it has not answered yet.
-// m11: the race is 5 s but the background's native request timeout
-// is 30 s. A timed-out ping shows "waiting" until 30 s have passed
-// since the ping started, and only then "reconnecting" (see
-// notePingWaiting). A settled failure ({ ok: false } or a rejected
-// send) is final, so it never enters the waiting state: callers
-// send it straight to reconnecting, as base did. If the ping
-// answers after the race, the waiting or reconnecting state clears
-// (see the .then below).
-const PING_TIMEOUT_MS = 5000;
-const NATIVE_PING_SETTLE_MS = 30000;
-let nativeWaiting = false;
-let nativeWaitingTimer = null;
-let lastPingStartedAt = 0;
-let pingRun = 0;
-// M1: the cause of the last settled ping failure, from the X3 split
-// (permission, not-found, forbidden, died, timeout), or null when
-// the failure carried no classifiable cause. The note names this
-// cause instead of saying "reconnecting" for a host that was never
-// registered, where retrying can never succeed.
-let nativeFailureCause = null;
-// 1b m-1: the cause of a ping that settled AFTER the 5 s race
-// fired (for example the host died while the popup was waiting).
-// The waiting timer labels the failure with this cause instead of
-// calling every late settle a timeout. Null when the ping has not
-// settled late, or settled with no classifiable cause.
-let settledPingCause = null;
-function pingNative() {
-  lastPingStartedAt = Date.now();
-  settledPingCause = null;
-  const run = ++pingRun;
-  const pingPromise = api.runtime.sendMessage({ type: "NATIVE_REQUEST", action: "ping", payload: {} });
-  pingPromise.then(
-    (result) => {
-      if (run !== pingRun) return;
-      if (result?.ok) {
-        if (nativeWaiting || nativeReconnecting) {
-          if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
-          nativeWaiting = false;
-          nativeReconnecting = false;
-          nativeFailureCause = null;
-          nativePermissionGranted = true;
-          nativePingOk = true;
-          renderLinkStatus();
-          render();
-        }
-      } else {
-        // 1b m-1: the ping settled after the 5 s race (the host
-        // died while waiting, or the background's own timeout
-        // fired). Remember the real cause for the waiting timer.
-        settledPingCause = nativeConnectionCause(result?.error || "") || null;
-      }
-    },
-    (error) => {
-      // 1b m-1: same as above for a rejected ping send.
-      if (run === pingRun) settledPingCause = nativeConnectionCause(error?.message || "") || null;
-    }
-  );
-  return Promise.race([
-    pingPromise.then(
-      (result) => ({ ok: !!result?.ok, timedOut: false, cause: result?.ok ? null : nativeConnectionCause(result?.error || ""), error: result?.error || null }),
-      (error) => ({ ok: false, timedOut: false, cause: nativeConnectionCause(error?.message || ""), error: error?.message || null })
-    ),
-    new Promise((resolve) => setTimeout(() => resolve({ ok: false, timedOut: true, cause: null, error: null }), PING_TIMEOUT_MS))
-  ]);
-}
-// Clear a pending waiting state (the ping definitively failed,
-// or no ping is being attempted): the 30 s timer must not flip
-// the note to "reconnecting" afterwards.
-function clearPingWaiting() {
-  nativeWaiting = false;
-  settledPingCause = null;
-  if (nativeWaitingTimer) { clearTimeout(nativeWaitingTimer); nativeWaitingTimer = null; }
-}
-// The ping timed out at 5 s: the host may still answer (the
-// background waits 30 s), so show "waiting" until 30 s have passed
-// since the ping started, then flip to "reconnecting". Only a
-// timed-out ping enters this state, never a settled failure.
-function notePingWaiting() {
-  nativeWaiting = true;
-  nativeReconnecting = false;
-  nativeFailureCause = null;
-  nativePermissionGranted = false;
-  render();
-  if (nativeWaitingTimer) clearTimeout(nativeWaitingTimer);
-  const remaining = Math.max(0, NATIVE_PING_SETTLE_MS - (Date.now() - lastPingStartedAt));
-  nativeWaitingTimer = setTimeout(() => {
-    nativeWaiting = false;
-    nativeReconnecting = true;
-    // M6: the background's own 30 s timeout has now elapsed, so a
-    // host that still has not answered is a timeout, not a mystery.
-    // 1b m-1: unless the ping settled late with a real cause (the
-    // host died while waiting), which names the failure instead.
-    nativeFailureCause = settledPingCause || "timeout";
-    renderLinkStatus();
-    render();
-  }, remaining);
 }
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -336,11 +191,9 @@ function variantSizeLabel(variant) {
 
 // ThunderLink status and live downloads. The background owns the
 // connection; the popup renders what it reports: connected, app
-// not running, pairing needed, or the old native connection when
-// the app does not answer but the native host does. The Connect
-// button starts pairing in the background, so it completes even
-// if this popup closes when the app window comes forward for the
-// Allow prompt.
+// not running, or pairing needed. The Connect button starts
+// pairing in the background, so it completes even if this popup
+// closes when the app window comes forward for the Allow prompt.
 const linkStatusEl = document.getElementById("linkStatus");
 const linkJobsEl = document.getElementById("linkJobs");
 let linkStatus = null;
@@ -355,15 +208,7 @@ function renderLinkStatus() {
   if (!linkStatusEl) return;
   linkStatusEl.replaceChildren();
   if (!linkStatus) return;
-  // The background already pings the native host (cached) when
-  // the app is silent, so its status normally says
-  // native-fallback itself; the popup's own ping result is the
-  // second proof here, so the line always names the path
-  // downloads will actually take.
-  let state = linkStatus.state;
-  if (state === "app-not-running" && nativePingOk && !nativeReconnecting && !nativeWaiting) {
-    state = "native-fallback";
-  }
+  const state = linkStatus.state;
   // Something answering ends the opening state: the flip the
   // poll was waiting for has landed.
   if (state !== "app-not-running") {
@@ -388,15 +233,10 @@ function renderLinkStatus() {
   } else if (globalThis.ThunderLink?.shouldShowOpenAppButton(state)) {
     // Nothing is answering: one tap fires thunderload://open and
     // the background polls until the app answers or the bound
-    // runs out. When the native host answers the state above is
-    // native-fallback instead, and this button never shows.
+    // runs out.
     const button = el("button", "download-btn", "Open ThunderLoad");
     button.disabled = linkOpening;
     button.addEventListener("click", () => { void openLinkApp(button); });
-    linkStatusEl.append(button);
-  } else if (state === "native-fallback") {
-    const button = el("button", "download-btn", "Check again");
-    button.addEventListener("click", () => { void scanActiveTab(); });
     linkStatusEl.append(button);
   }
 }
@@ -463,7 +303,7 @@ async function connectLink(button) {
     }
     linkPairError = result?.error || "Could not connect to the ThunderLoad app.";
   } catch (error) {
-    linkPairError = nativeErrorMessage(error);
+    linkPairError = engineErrorMessage(error);
   }
   renderLinkStatus();
 }
@@ -472,7 +312,7 @@ async function refreshLinkStatus() {
     const result = await sendMessageTimeout({ type: "LINK_STATUS" }, 10000);
     if (result?.status) linkStatus = result.status;
     if (Array.isArray(result?.jobs)) linkJobs = result.jobs;
-  } catch (_) { /* The native note below still reports honestly. */ }
+  } catch (_) { /* The status line keeps its last answer. */ }
   renderLinkStatus();
   renderLinkJobs();
   return linkStatus;
@@ -528,7 +368,7 @@ async function controlLinkJob(jobId, action, button) {
     const result = await sendMessageTimeout({ type: "LINK_JOB_CONTROL", jobId, action }, 20000);
     if (!result?.ok) showToast(result?.error || "The ThunderLoad app could not do that.");
   } catch (error) {
-    showToast(nativeErrorMessage(error));
+    showToast(engineErrorMessage(error));
   } finally {
     if (button) button.disabled = false;
     void refreshLinkStatus();
@@ -558,12 +398,16 @@ function renderSubtitleRows(list, variants) {
 async function downloadSubtitle(subtitle) {
   try {
     if (subtitle.format === "m3u8") {
-      // X7: background waits 30 s for a native call; 45 s here.
+      // A subtitle tap is a user action: it may pair first, so
+      // the wait covers the Allow prompt plus the background's
+      // 180 s assembly wait, or this side would time out and a
+      // retry would assemble a second copy.
       const result = await sendMessageTimeout({
-        type: "NATIVE_REQUEST",
+        type: "ENGINE_REQUEST",
         action: "hls.subtitles.download",
+        userInitiated: true,
         payload: { playlistUrl: subtitle.url, url: subtitle.url, filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + ".vtt"), referer: pageUrl }
-      }, 45000);
+      }, 260000);
       if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
     } else {
       const result = await sendMessageTimeout({
@@ -575,7 +419,7 @@ async function downloadSubtitle(subtitle) {
     }
     showToast("Subtitles saved.");
   } catch (error) {
-    showToast(nativeErrorMessage(error));
+    showToast(engineErrorMessage(error));
   }
 }
 
@@ -589,59 +433,6 @@ function appendInterceptNote() {
     pendingIntercepts.length === 1
       ? "1 download is waiting for the desktop app."
       : pendingIntercepts.length + " downloads are waiting for the desktop app."));
-}
-// When the desktop app is not connected, the popup names the cause
-// and offers a connect tap. The flag is set only after a ping proves
-// the native host answers: if the ping fails (host not running or
-// not registered), the button is re-enabled and the note stays, so
-// the user can retry from here without reopening the popup.
-function appendNativePermissionNote() {
-  if (nativePermissionGranted) return;
-  // m11: the ping has not answered in 5 s, but the background
-  // waits 30 s, so the host may still answer. Say waiting, not
-  // reconnecting, until the wait settles (notePingWaiting flips
-  // it to reconnecting at 30 s).
-  if (nativeWaiting) {
-    const note = el("div", "intercept-note", "Waiting for the desktop app…");
-    sourceList.append(note);
-    return;
-  }
-  // M1: the note names the actual failure (nativeFailureCause,
-  // from the X3 split) instead of "reconnecting" for every cause.
-  // A host that was never registered cannot be fixed by retrying,
-  // so not-found and forbidden point at Settings and offer only a
-  // re-check after setup; died and timeout offer a retry. A
-  // permission failure falls through to the permission note below:
-  // the fix is a reload of the extension, and the button re-checks
-  // after that.
-  if (nativeReconnecting) {
-    if (nativeFailureCause !== "permission") {
-      const causeText = nativeFailureCause ? NATIVE_CONNECTION_MESSAGES[nativeFailureCause] : null;
-      const note = el("div", "intercept-note", causeText || "ThunderLoad desktop app is not answering. Tap Retry if it doesn't connect in a few seconds.");
-      const button = el("button", "primary primary-btn", nativeFailureCause === "not-found" || nativeFailureCause === "forbidden" ? "Check again" : "Retry connection");
-      button.style.marginTop = "8px";
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        await scanActiveTab();
-      });
-      note.append(button);
-      sourceList.append(note);
-      return;
-    }
-  }
-  // No grant step here: nativeMessaging is a required permission,
-  // so there is nothing to ask for. The button re-checks the
-  // connection (scanActiveTab re-pings and re-renders); the note
-  // clears on its own once the permission is back.
-  const note = el("div", "intercept-note", NATIVE_CONNECTION_MESSAGES.permission);
-  const button = el("button", "primary primary-btn", "Check again");
-  button.style.marginTop = "8px";
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    await scanActiveTab();
-  });
-  note.append(button);
-  sourceList.append(note);
 }
 // H7: when host access was revoked, detection is silently dead —
 // the notice names the cause and offers a re-enable tap. The request
@@ -718,7 +509,7 @@ function renderQualityRows(list, variants, source) {
       try {
         const result = await startVariant(variant, source, variant.kind === "hls" ? "video.download" : variant.kind === "dash" ? "dash.download" : "download.start");
         showToast(result.message || "Download started in ThunderLoad.");
-      } catch (error) { showToast(nativeErrorMessage(error)); }
+      } catch (error) { showToast(engineErrorMessage(error)); }
       finally { download.disabled = false; }
     });
     row.append(download);
@@ -755,7 +546,6 @@ function render() {
   // a scan, so a render during a scan leaves that alone.
   if (bulkRunning) rescanBtn.disabled = true;
   sourceList.replaceChildren();
-  appendNativePermissionNote();
   appendHostPermissionNote();
   appendDownloadErrorNote();
   appendFallbackNote();
@@ -856,7 +646,7 @@ function renderYtDlpCard() {
     try {
       const result = await startYtDlpVariant(ytdlpVariants[0]);
       showToast(result.message || "Download started in ThunderLoad.");
-    } catch (error) { showToast(nativeErrorMessage(error)); }
+    } catch (error) { showToast(engineErrorMessage(error)); }
     finally { primaryBtn.textContent = originalText; primaryBtn.disabled = false; }
   });
   card.append(primaryBtn);
@@ -885,7 +675,7 @@ function renderYtDlpQualityRows(list, variants) {
       try {
         const result = await startYtDlpVariant(variant);
         showToast(result.message || "Download started in ThunderLoad.");
-      } catch (error) { showToast(nativeErrorMessage(error)); }
+      } catch (error) { showToast(engineErrorMessage(error)); }
       finally { download.disabled = false; }
     });
     row.append(download);
@@ -914,7 +704,7 @@ function ytdlpToolDownloadButton(tool, onDone) {
       if (!result?.ok) throw new Error(result?.error || "Download failed.");
       if (typeof onDone === "function") onDone();
     } catch (error) {
-      showToast(nativeErrorMessage(error));
+      showToast(engineErrorMessage(error));
       button.disabled = false;
     }
   });
@@ -939,7 +729,18 @@ async function startYtDlpVariant(variant) {
   // X7: background waits 30 s for the start call; 120 s here
   // because a first download may pair first (Allow prompt, 60 s).
   const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 120000);
-  if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start this download."));
+  if (!result?.ok) {
+    // The tool vanished between the inspect and this start: show
+    // the same consent card an inspect failure shows, instead of
+    // leaving only a plain label in a toast.
+    const missingTool = normalizeMissingTool(result?.toolsMissing);
+    if (missingTool) {
+      ytdlpToolsMissing = missingTool;
+      render();
+    }
+    const label = engineErrorMessage(result?.error || "Could not start this download.");
+    throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
+  }
   return { ok: true, message: result.message || "Download started in ThunderLoad." };
 }
 async function inspectYtDlpPage() {
@@ -957,7 +758,7 @@ async function inspectYtDlpPage() {
       // maps it too; double-mapping is a no-op). X4: the detail
       // rides alongside it for the card.
       if (!ytdlpToolsMissing) {
-        ytdlpInspectError = nativeErrorMessage(result?.error || "Could not inspect this page.");
+        ytdlpInspectError = engineErrorMessage(result?.error || "Could not inspect this page.");
         ytdlpInspectDetail = result?.detail || null;
       }
       ytdlpVariants = null;
@@ -981,7 +782,7 @@ async function inspectYtDlpPage() {
     }
   } catch (error) {
     // PR 2: same persistent treatment for a thrown inspect failure.
-    ytdlpInspectError = nativeErrorMessage(error);
+    ytdlpInspectError = engineErrorMessage(error);
     ytdlpInspectDetail = null;
     ytdlpVariants = null;
     ytdlpGeneric = false;
@@ -994,7 +795,7 @@ async function inspectYtDlpPage() {
 }
 async function checkYtDlpDeno() {
   try {
-    // X7: background waits 30 s for a native call; 45 s here.
+    // X7: background waits 30 s for an engine call; 45 s here.
     const status = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
     if (status?.ok && status.deno && status.deno.present === false) {
       ytdlpDenoMissing = true;
@@ -1030,7 +831,7 @@ async function downloadPrimary(button) {
       result = await downloadOne(primarySource);
     }
     showToast(result?.ok ? (result.message || "Download started.") : (result?.error || "Could not start this download."));
-  } catch (error) { showToast(nativeErrorMessage(error)); }
+  } catch (error) { showToast(engineErrorMessage(error)); }
   finally { button.textContent = originalText; button.disabled = false; }
 }
 async function downloadOne(source) {
@@ -1060,13 +861,12 @@ async function downloadOne(source) {
   // Fail safe: an inspect failure, no downloadable variant, or a
   // segment-shaped URL returns a clear error and downloads nothing.
   // There is no browser-download path in this function and no
-  // permission prompt on click: nativeMessaging is a required
-  // permission, and a missing permission or a disconnected/erroring
-  // host returns the clear "app not connected" error pointing at
-  // the desktop app's Settings → Browser connection step.
+  // permission prompt on click: a silent app or a declined
+  // pairing returns the clear "app not connected" error naming
+  // the next step.
   try {
-    const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl }, true);
-    if (!inspected?.ok) throw new Error(nativeErrorMessage(inspected?.error || "Could not inspect this media source."));
+    const inspected = await requestEngineAction("video.inspect", { url: source.url, referer: pageUrl }, true);
+    if (!inspected?.ok) throw new Error(engineErrorMessage(inspected?.error || "Could not inspect this media source."));
     const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
     variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
     const selected = variants[0];
@@ -1077,7 +877,7 @@ async function downloadOne(source) {
     }
     return await startVariant(selected, source, action);
   } catch (error) {
-    return { ok: false, error: nativeErrorMessage(error) };
+    return { ok: false, error: engineErrorMessage(error) };
   }
 }
 // M-28: a URL shaped like one fragment of a streamed video, not a
@@ -1226,7 +1026,7 @@ async function downloadAll() {
   // mid-run rebuild, and the finally below re-enables it.
   rescanBtn.disabled = true;
   updateBulkButton();
-  // One item at a time, in list order: the native host handles one
+  // One item at a time, in list order: the app handles one
   // inspect + start per call, and a failure must not abort the
   // items after it.
   try {
@@ -1236,7 +1036,7 @@ async function downloadAll() {
         if (result?.ok === false) throw new Error(result?.error || "Could not start this download.");
       } catch (error) {
         bulkFailed++;
-        failures.push(item.label + ": " + nativeErrorMessage(error));
+        failures.push(item.label + ": " + engineErrorMessage(error));
       } finally {
         bulkDone++;
         updateBulkButton();
@@ -1263,7 +1063,7 @@ async function downloadAll() {
 }
 async function startVariant(variant, source, action) {
   const filename = filenameFromUrl(source.url, "video");
-  const result = await requestNative(action, {
+  const result = await requestEngineAction(action, {
     url: variant.url,
     // Slice 4: the master playlist URL, so the engine can re-resolve it
     // with the selected variant + audio instead of downloading the child
@@ -1276,7 +1076,10 @@ async function startVariant(variant, source, action) {
     // Slice 6: a live row records the stream as it arrives.
     live: !!(variant.isLive || variant.is_live)
   }, true);
-  if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start the selected quality."));
+  if (!result?.ok) {
+    const label = engineErrorMessage(result?.error || "Could not start the selected quality.");
+    throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
+  }
   return { ok: true, message: "Downloading " + (variant.quality || "media") + " in ThunderLoad." };
 }
 async function autoInspectPrimary() {
@@ -1284,9 +1087,9 @@ async function autoInspectPrimary() {
   if (primarySource.kind !== "DASH manifest" && primarySource.kind !== "HLS playlist") return;
   const target = primarySource;
   try {
-    // No prompt here: if the permission is missing, the inspect
-    // fails quietly and the download shows the error instead.
-    const inspected = await requestNative("video.inspect", { url: target.url, referer: pageUrl });
+    // No prompt here: an unpaired or silent app fails the
+    // inspect quietly and the download tap shows the error.
+    const inspected = await requestEngineAction("video.inspect", { url: target.url, referer: pageUrl });
     if (primarySource !== target) return;
     if (!inspected?.ok) return;
     const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
@@ -1304,49 +1107,9 @@ async function scanActiveTab() {
   rescanBtn.disabled = true;
   sourceList.replaceChildren(el("div", "empty", "Scanning this tab…"));
   try {
-    // ThunderLink first: when the app answers, its status line
-    // is the truth and the native ping (and its note) would only
-    // describe the fallback that is not in use.
-    const link = await refreshLinkStatus();
-    if (run !== scanRun) return;
-    const linkAnswers = link && (link.state === "connected" || link.state === "pairing-needed" || link.state === "pairing");
-    if (linkAnswers) {
-      clearPingWaiting();
-      nativePermissionGranted = true;
-      nativeReconnecting = false;
-      nativeFailureCause = null;
-    } else {
-    // The desktop connection is the permission AND a host that
-    // answers: the permission alone does not prove the app is
-    // reachable, so a failed ping keeps the note up and the user
-    // can retry from it. (The host answers ping itself, so this
-    // is a fast round-trip, not an engine inspect.)
-    // Present-but-no-ping is the reconnecting state: the host may still be starting.
-    // The scan below still runs; only the note changes.
-    if (typeof api.permissions?.contains === "function") {
-      try {
-        nativePermissionGranted = await api.permissions.contains({ permissions: ["nativeMessaging"] });
-      } catch (_) {}
-    }
-    if (nativePermissionGranted) {
-      try {
-        const ping = await pingNative();
-        if (ping?.ok) { nativeReconnecting = false; nativeFailureCause = null; nativePingOk = true; }
-        else if (ping?.timedOut) notePingWaiting();
-        else { clearPingWaiting(); nativePermissionGranted = false; nativeReconnecting = true; nativeFailureCause = ping?.cause || null; }
-      } catch (error) {
-        clearPingWaiting();
-        nativePermissionGranted = false;
-        nativeReconnecting = true;
-        nativeFailureCause = nativeConnectionCause(error?.message || "") || null;
-      }
-    } else {
-      clearPingWaiting();
-      nativeReconnecting = false;
-      nativeFailureCause = null;
-    }
-    renderLinkStatus();
-    }
+    // The link status line is the connection truth: connected,
+    // pairing-needed, or app-not-running with its Open button.
+    await refreshLinkStatus();
     if (run !== scanRun) return;
     // X7: the scan injects a script, waits 250 ms, then pulls
     // results; 30 s bounds a scan whose background never answers.
@@ -1479,7 +1242,7 @@ interceptToggle.addEventListener("change", () => {
   catch (_) { /* Storage unavailable; the toggle still applies to this session. */ }
 });
 api.runtime.onMessage.addListener((message) => {
-  if (message?.type === "NATIVE_EVENT") {
+  if (message?.type === "ENGINE_EVENT") {
     const event = message.event;
     if (event?.event === "download.complete") {
       lastDownloadError = null;
@@ -1521,9 +1284,6 @@ api.runtime.onMessage.addListener((message) => {
     renderLinkStatus();
     renderLinkJobs();
   }
-  // The native host dying only matters when a native job died
-  // with it; link downloads keep running in the app.
-  if (message?.type === "NATIVE_DISCONNECTED" && message.hasNativeJobs) showToast("Engine disconnected");
   if (message?.type === "CONTEXT_DOWNLOAD_RESULT" && !message.result?.ok) showToast(message.result?.error || "Download failed");
 });
 loadInterceptToggle();

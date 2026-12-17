@@ -27,7 +27,6 @@ thunderload/
 ├── engine/      Rust transfer engine: HTTP ranges, HLS, DASH, job store, session handoff
 ├── desktop/     Tauri 2 + React client (Downloads, Queues, Scheduler, Settings)
 ├── extension/   Chromium + Firefox extension (media detection, grabber, popup)
-├── native-host/ Rust native-messaging bridge between extension and desktop
 ├── scripts/     Extension packaging and validation
 └── docs/        Browser distribution, store submission, and privacy notes
 ```
@@ -42,17 +41,9 @@ script rejects the build when they are missing (this also applies to
 
 ```sh
 node scripts/package-extensions.mjs
-cargo build --release -p thunderload-host
 npm install --prefix desktop
 npm run build --prefix desktop
 npm run tauri --prefix desktop -- build
-```
-
-On Linux and macOS, copy the host binary to the resource name the Tauri
-config expects before building:
-
-```sh
-cp target/release/thunderload-host target/release/thunderload-host.exe
 ```
 
 Outputs: NSIS setup under `target/release/bundle/nsis/` (Windows),
@@ -118,7 +109,7 @@ that check, and do not skip it because a fix looks small.
 
 - **The Firefox add-on ID `thunderload@example.com`** in
   `extension/manifest.firefox.json` is the project's stable identity.
-  Changing it breaks native-host matching for existing installs.
+  Changing it breaks the add-on identity for existing installs.
 
 ## Security issues
 

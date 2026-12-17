@@ -139,7 +139,7 @@ pub enum YtDlpTool {
 }
 
 impl YtDlpTool {
-    /// Wire id, used in native-host / Tauri payloads.
+    /// Wire id, used in ThunderLink / Tauri payloads.
     pub fn id(self) -> &'static str {
         match self {
             YtDlpTool::YtDlp => "ytdlp",
@@ -611,15 +611,24 @@ async fn verify_tool_on_disk(tool: YtDlpTool) -> Result<()> {
     }
 }
 
+/// Verify a tool before a caller commits to work that needs it.
+/// The link download-start path runs this first, so a tool that
+/// vanished after the inspect fails the start call itself with
+/// the typed ToolsMissing error the consent UI reads, instead of
+/// failing inside the spawned download task where only a plain
+/// label survives. The download itself verifies again before
+/// executing, so this never replaces that check.
+pub async fn verify_tool(tool: YtDlpTool) -> Result<()> {
+    verify_tool_on_disk(tool).await
+}
+
 /// One in-process lock per tool, taken by `download_tool` for the
 /// whole download+install. Two callers in one process can ask for
-/// the same tool at once — the desktop Tauri command and the native
-/// host's `ytdlp.ensure_tool` handler (one per browser message) —
-/// and without it both would download into the same temp file.
-/// This stops same-process double-runs; it does NOT stop two
-/// processes (the desktop app and the native host are separate
-/// processes), which is why the temp file is also unique per
-/// attempt below.
+/// the same tool at once, the desktop Settings command and a
+/// browser ensure-tool request, and without it both would
+/// download into the same temp file. This stops same-process
+/// double-runs; it does NOT stop two processes, which is why the
+/// temp file is also unique per attempt below.
 static TOOL_DOWNLOAD_LOCKS: std::sync::OnceLock<[tokio::sync::Mutex<()>; 2]> =
     std::sync::OnceLock::new();
 
@@ -645,8 +654,8 @@ fn attempt_suffix() -> String {
 
 /// A temp path no other attempt can share. The old fixed name
 /// (`.deno.exe-download.tmp`) was the race: two overlapping Deno
-/// downloads — desktop Settings and the native host's
-/// `ytdlp.ensure_tool` — both `File::create` (truncate) the same
+/// downloads, desktop Settings and a browser ensure-tool
+/// request, both `File::create` (truncate) the same
 /// file, so the bytes on disk interleave while each caller's
 /// in-memory hash still passes. Expand-Archive then reads the
 /// corrupt on-disk zip and fails with "Could not unpack the Deno

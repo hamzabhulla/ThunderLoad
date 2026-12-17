@@ -20,7 +20,7 @@ for (const [name,manifest] of [["Chromium",chromium],["Firefox",firefox]]) {
   if (!manifest.permissions?.includes("activeTab") || !manifest.permissions?.includes("downloads")) throw new Error(name+" manifest lacks activeTab or downloads");
   if (!manifest.permissions?.includes("webRequest")) throw new Error(name+" manifest lacks webRequest for media-traffic observation");
   if (!manifest.permissions?.includes("storage")) throw new Error(name+" manifest lacks storage for the intercept toggle and persisted detections");
-  if (!manifest.permissions?.includes("nativeMessaging")) throw new Error(name+" must declare nativeMessaging in permissions");
+  if (manifest.permissions?.includes("nativeMessaging")) throw new Error(name+" must not declare nativeMessaging: the extension talks to the app over ThunderLink only");
   if (!manifest.host_permissions?.includes("<all_urls>")) throw new Error(name+" must request <all_urls> host access for automatic detection");
   const script = manifest.content_scripts?.[0];
   if (!script || !script.matches?.includes("<all_urls>") || !script.js?.includes("content.js") || script.run_at !== "document_idle" || script.all_frames !== true) throw new Error(name+" must auto-inject content.js on every page (all frames, document_idle)");
@@ -84,7 +84,7 @@ for (const key of ["permissions", "optional_permissions", "host_permissions"]) {
 // name on the consent + progress steps ("yt-dlp download ho raha
 // hai" / "Deno download ho raha hai") and must never show a generic
 // "downloading tool" label. No manifest permission was added for
-// this slice (the tools run in the native host, not the extension).
+// this slice (the tools run in the desktop app, not the extension).
 const background = await readFile(resolve(ext, "background.js"), "utf8");
 // The background uses the alarms API for its 30 s intercept-flush
 // ticker (alarms.create + onAlarm). The same background.js ships in
@@ -102,7 +102,7 @@ if (background.includes("alarms.create") || background.includes("alarms.onAlarm"
 for (const type of ["YTDLP_INSPECT", "YTDLP_DOWNLOAD", "YTDLP_ENSURE_TOOL", "YTDLP_TOOLS_STATUS", "YTDLP_CHECK_UPDATE", "YTDLP_OPEN_MANUAL_PAGE"]) {
   if (!background.includes('"' + type + '"')) throw new Error("background.js must handle " + type);
 }
-if (!background.includes("ytdlp.inspect") || !background.includes("ytdlp.download")) throw new Error("background.js must forward yt-dlp actions to the native host");
+if (!background.includes("ytdlp.inspect") || !background.includes("ytdlp.download")) throw new Error("background.js must forward yt-dlp actions to the desktop app");
 const content = await readFile(resolve(ext, "content.js"), "utf8");
 const popup = await readFile(resolve(ext, "popup.js"), "utf8");
 for (const [name, text] of [["content.js", content], ["popup.js", popup]]) {
@@ -115,12 +115,12 @@ if (!popup.includes("YTDLP_INSPECT") || !popup.includes("YTDLP_DOWNLOAD")) throw
 // Slice 5: auth forwarding + IDM-style panel contract. yt-dlp
 // inspect and download must carry the page URL as the referer, so a
 // login-walled video inspects and downloads with the session instead
-// of 403ing (cookies + UA were already attached by requestNative).
+// of 403ing (cookies + UA ride the session bundle).
 // The panel must show live progress for a download started from it:
-// the background passes the native jobId through, and content.js
+// the background passes the jobId through, and content.js
 // renders the progress section and tracks download.* events.
 if (!background.includes("referer: pageUrl") || !background.includes("referer: message.pageUrl")) throw new Error("background.js must forward the page URL as the referer for yt-dlp inspect and download");
-if (!background.includes("jobId")) throw new Error("background.js must pass the native jobId through to the panel");
+if (!background.includes("jobId")) throw new Error("background.js must pass the jobId through to the panel");
 if (!content.includes("p-progress") || !content.includes("download.progress")) throw new Error("content.js must show live download progress in the panel");
 if (!content.includes("p-title-text")) throw new Error("content.js must show the video/page title at the top of the panel");
 // Slice 6: Firefox blocking build + GenericIE + interception transport
@@ -134,7 +134,7 @@ if (!background.includes("queueIntercept") || !background.includes("INTERCEPT_RE
 if (!background.includes("thunderload.interceptQueue.v1")) throw new Error("background.js must persist the intercept queue so a worker restart cannot drop a waiting download");
 if (!background.includes('"GET_INTERCEPT_STATUS"')) throw new Error("background.js must report the waiting intercept queue to the panel/popup");
 if (!background.includes("onBeforeRequest") || !background.includes('"blocking"')) throw new Error("background.js must cancel direct-media navigations on Firefox only");
-if (!background.includes("hls.subtitles.download")) throw new Error("background.js must forward subtitle downloads to the native host");
+if (!content.includes("hls.subtitles.download")) throw new Error("content.js must forward subtitle downloads to the desktop app");
 for (const [name, text] of [["content.js", content], ["popup.js", popup]]) {
   if (!text.includes("Live · ")) throw new Error(name + " must prefix live rows with Live");
   if (!text.includes("subtitles")) throw new Error(name + " must surface subtitle tracks");
@@ -159,7 +159,7 @@ for (const [name, manifest] of [["Chromium", chromium], ["Firefox", firefox]]) {
 }
 if (JSON.stringify(firefox.background?.scripts) !== JSON.stringify(["link.js", "background.js"])) throw new Error("Firefox background scripts must load link.js before background.js");
 const link = await readFile(resolve(ext, "link.js"), "utf8");
-for (const needle of ["127.0.0.1:47823", "/v1/health", "/v1/pair", "/v1/inspect", "/v1/download", "/v1/jobs", "/v1/events", "choosePath", "detectBrowserLabel"]) {
+for (const needle of ["127.0.0.1:47823", "/v1/health", "/v1/pair", "/v1/inspect", "/v1/download", "/v1/subtitles", "/v1/tools/status", "/v1/tools/ensure", "/v1/tools/check-update", "/v1/jobs", "/v1/events", "choosePath", "detectBrowserLabel"]) {
   if (!link.includes(needle)) throw new Error("link.js must carry the ThunderLink contract piece " + needle);
 }
 for (const type of ["LINK_STATUS", "LINK_PAIR", "LINK_JOB_CONTROL"]) {
@@ -167,3 +167,8 @@ for (const type of ["LINK_STATUS", "LINK_PAIR", "LINK_JOB_CONTROL"]) {
 }
 if (!background.includes("requestEngine")) throw new Error("background.js must route engine actions through requestEngine");
 console.log("Extension manifests and required assets are valid.");
+
+// The old transport is gone: no extension file may reference it.
+for (const [name, text] of [["background.js", background], ["content.js", content], ["popup.js", popup], ["link.js", link]]) {
+  if (/connectNative|nativeMessaging|com\.thunderload\.host/.test(text)) throw new Error(name + " must not reference the removed native messaging transport");
+}
