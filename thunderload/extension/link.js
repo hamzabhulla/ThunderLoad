@@ -1,0 +1,746 @@
+// ThunderLink client: the extension side of the direct connection
+// to the desktop app (engine link.rs, Slice 1). The app listens on
+// 127.0.0.1:47823; this module talks to it over HTTP and a
+// WebSocket, pairs once with an Allow prompt in the app, and then
+// carries inspect, download and job control with the pairing
+// token. When nothing answers on the port (old app version, or the
+// app is closed) the background keeps using the native messaging
+// host exactly as before; the choice logic lives here so it can be
+// tested on its own (link.test.mjs).
+//
+// This file is loaded three ways: importScripts in the Chrome
+// service worker, a background script before background.js in
+// Firefox, and a plain script tag in the popup. It attaches one
+// namespace, globalThis.ThunderLink, and touches no extension API
+// itself: fetch, WebSocket and storage are injected by the caller,
+// which is also how the Node tests drive it against the real
+// server.
+(() => {
+  "use strict";
+
+  const LINK_BASE_URL = "http://127.0.0.1:47823";
+  const LINK_WS_URL = "ws://127.0.0.1:47823/v1/events";
+  const LINK_TOKEN_KEY = "thunderload.linkToken.v1";
+  // The health check gates every action, so it must answer fast or
+  // not at all: a refused connection on loopback is instant, and
+  // anything slower than this is not the app answering.
+  const HEALTH_TIMEOUT_MS = 1200;
+  // The app waits 60 s for the Allow tap; the pair call waits a
+  // little longer so the app's own timeout answer wins.
+  const PAIR_TIMEOUT_MS = 70000;
+
+  // Plain status lines. Each state names what is true and what to
+  // do next; there is no generic "not connected" line. The popup
+  // and the panel render these verbatim.
+  const LINK_STATUS_TEXT = {
+    connected: "Connected to the ThunderLoad app.",
+    pairing: "Check the ThunderLoad app and tap Allow.",
+    "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
+    "app-not-running": "ThunderLoad app is not running. Open the app, then check again.",
+    "native-fallback": "Using the old native connection. Open the ThunderLoad app for the direct connection.",
+    checking: "Checking the ThunderLoad app…"
+  };
+
+  // The browser label is the pairing identity on the app side:
+  // re-pairing the same label replaces that browser's token, so
+  // every browser must send its own name. Detection order matters:
+  // Edge, Opera and Brave user agents all contain "Chrome", so the
+  // specific names are checked before the generic one. Brave hides
+  // from the user agent on purpose; the caller passes the
+  // navigator.brave probe result in.
+  function detectBrowserLabel({ userAgent = "", brands = [], isFirefox = false, isBrave = false } = {}) {
+    if (isFirefox) return "Firefox";
+    const brandText = (Array.isArray(brands) ? brands : []).join(" ");
+    const ua = String(userAgent || "");
+    if (/\bEdg(?:e|A|iOS)?\//.test(ua) || /Microsoft Edge/.test(brandText)) return "Edge";
+    if (/\bOPR\/|\bOpera\b/.test(ua) || /\bOpera\b/.test(brandText)) return "Opera";
+    if (isBrave || /\bBrave\b/.test(brandText)) return "Brave";
+    if (/\bVivaldi\//.test(ua)) return "Vivaldi";
+    if (/\bArc\//.test(ua)) return "Arc";
+    if (/\bYaBrowser\//.test(ua)) return "Yandex Browser";
+    if (/\bSamsungBrowser\//.test(ua)) return "Samsung Internet";
+    if (/\bFirefox\//.test(ua)) return "Firefox";
+    if (/\bChromium\//.test(ua)) return "Chromium";
+    if (/\bChrome\//.test(ua) || /\bHeadlessChrome\//.test(ua) || /Google Chrome/.test(brandText)) return "Chrome";
+    if (/\bSafari\//.test(ua)) return "Safari";
+    return "Browser";
+  }
+
+  // Which transport one action takes. The link is preferred
+  // whenever the app answers its health check. Pairing only starts
+  // from a user action (a Download tap, the Connect button), never
+  // from an automatic inspect or an intercepted download retry:
+  // an Allow dialog nobody asked for would train the user to tap
+  // Allow blindly. Automatic actions without a token keep using
+  // the native host during the transition, so nothing regresses
+  // before the first pairing. Actions the link server does not
+  // carry (tool downloads, HLS subtitles, live recording) always
+  // stay on the native host; mapNativeActionToLink returns null
+  // for those and the caller passes linkSupported=false.
+  function choosePath({ healthOk, hasToken, userInitiated, linkSupported }) {
+    if (!linkSupported) return "native";
+    if (!healthOk) return "native";
+    if (hasToken) return "link";
+    return userInitiated ? "pair-then-link" : "native";
+  }
+
+  // The status the UI shows, from the last health answer and the
+  // token state. Health pairingRequired only says no browser has
+  // paired yet; this browser's own token is what counts here, so
+  // the flag is not an input. nativeOk is whether the old native
+  // host answered its ping; it only matters when the app does not
+  // answer, to say honestly that downloads still work the old way.
+  function linkStatusFrom({ healthOk, hasToken, pairing, nativeOk }) {
+    if (pairing) return { state: "pairing", path: "link" };
+    if (healthOk && hasToken) return { state: "connected", path: "link" };
+    if (healthOk) return { state: "pairing-needed", path: "link" };
+    if (nativeOk) return { state: "native-fallback", path: "native" };
+    return { state: "app-not-running", path: "none" };
+  }
+
+  function cleanOptional(value) {
+    return typeof value === "string" && value.trim() ? value : undefined;
+  }
+
+  // Maps one native-host action onto the link API, or returns null
+  // when the link server has no endpoint for it. The payload is
+  // the exact object the background sends the native host today,
+  // session bundle included; the returned body matches the
+  // InspectRequest / DownloadRequest shapes in link.rs.
+  //
+  // HLS selection: the native payload carries the variant's media
+  // playlist as url and the master playlist as masterUrl. The
+  // desktop start command takes the master as url and the media
+  // playlist URL as representationId (HLS variants have no
+  // representation id of their own), so the mapping swaps them
+  // into the fields the link host forwards. DASH is the same
+  // shape: the manifest is masterUrl, the representation ids ride
+  // as sent. A live HLS row returns null: the link download
+  // request has no live flag and the host would start a VOD
+  // download of a live playlist, so live recording stays on the
+  // native host until the server grows the field.
+  function mapNativeActionToLink(action, payload = {}) {
+    const session = payload.session || undefined;
+    const referer = cleanOptional(payload.referer);
+    switch (action) {
+      case "video.inspect":
+        return { method: "POST", path: "/v1/inspect", body: { kind: "video", url: payload.url || "", referer, session } };
+      case "ytdlp.inspect":
+        return { method: "POST", path: "/v1/inspect", body: { kind: "ytdlp", url: payload.url || "", referer, generic: !!payload.generic, session } };
+      case "download.start":
+        return { method: "POST", path: "/v1/download", body: { kind: "direct", url: payload.url || "", filename: cleanOptional(payload.filename), referer, session } };
+      case "video.download": {
+        if (payload.live) return null;
+        const master = cleanOptional(payload.masterUrl);
+        const media = cleanOptional(payload.url);
+        return {
+          method: "POST",
+          path: "/v1/download",
+          body: {
+            kind: "hls",
+            url: master || payload.url || "",
+            filename: cleanOptional(payload.filename),
+            referer,
+            representationId: master && media && master !== media ? media : cleanOptional(payload.representationId),
+            audioRepresentationId: cleanOptional(payload.audioRepresentationId),
+            session
+          }
+        };
+      }
+      case "dash.download": {
+        const master = cleanOptional(payload.masterUrl);
+        return {
+          method: "POST",
+          path: "/v1/download",
+          body: {
+            kind: "dash",
+            url: master || payload.url || "",
+            filename: cleanOptional(payload.filename),
+            referer,
+            representationId: cleanOptional(payload.representationId),
+            audioRepresentationId: cleanOptional(payload.audioRepresentationId),
+            session
+          }
+        };
+      }
+      case "ytdlp.download":
+        return {
+          method: "POST",
+          path: "/v1/download",
+          body: {
+            kind: "ytdlp",
+            url: payload.url || "",
+            pageUrl: cleanOptional(payload.url),
+            formatSelector: cleanOptional(payload.formatSelector),
+            filename: cleanOptional(payload.filename),
+            referer,
+            representationId: cleanOptional(payload.representationId),
+            audioRepresentationId: cleanOptional(payload.audioRepresentationId),
+            session
+          }
+        };
+      default:
+        // ping, hls.subtitles.download, ytdlp.ensure_tool,
+        // ytdlp.tools_status, ytdlp.check_update and anything
+        // unknown have no link endpoint yet.
+        return null;
+    }
+  }
+
+  // Turns a link HTTP answer into the reply shape the background
+  // already handles from the native host: { ok, data, error,
+  // detail, toolsMissing, cause }. Inspect data is identical on
+  // both transports ({ variants } or { title, variants, generic })
+  // except toolsMissing: the native host answers ok:false with
+  // toolsMissing beside the error, the link host answers ok:true
+  // with toolsMissing inside data. Normalizing here keeps every
+  // caller unchanged.
+  function normalizeLinkReply(action, status, body) {
+    if (body && body.ok) {
+      if (action === "ytdlp.inspect" && body.data && Array.isArray(body.data.toolsMissing) && body.data.toolsMissing.length) {
+        return { ok: false, error: "A required tool is not installed yet.", toolsMissing: body.data.toolsMissing };
+      }
+      if (body.jobId) return { ok: true, data: { accepted: true, jobId: body.jobId } };
+      return { ok: true, data: body.data || {} };
+    }
+    const code = body && typeof body.code === "string" ? body.code : "";
+    const message = body && typeof body.error === "string" && body.error
+      ? body.error
+      : "The ThunderLoad app could not complete this request.";
+    const cause = status === 401 || code === "unauthorized" ? "unauthorized" : code || "link-error";
+    return { ok: false, error: message, cause, status };
+  }
+
+  // Translates one /v1/events frame into the event shape the
+  // native host sends ({ event: "download.progress", jobId,
+  // progress }), so the popup and panel handlers work unchanged
+  // for both transports. Returns null for frames that are not job
+  // events (auth-ok, auth-failed and resync are handled by the
+  // client itself). The desktop progress payload carries
+  // segments_done / segments_total in snake_case; both spellings
+  // are normalized to the camelCase the UI reads.
+  function normalizeLinkEvent(frame) {
+    if (!frame || typeof frame.type !== "string") return null;
+    const jobId = typeof frame.jobId === "string" ? frame.jobId : null;
+    switch (frame.type) {
+      case "download-progress": {
+        const progress = frame.progress || {};
+        return {
+          event: "download.progress",
+          jobId,
+          progress: {
+            downloaded: typeof progress.downloaded === "number" ? progress.downloaded : null,
+            total: typeof progress.total === "number" ? progress.total : null,
+            percent: typeof progress.percent === "number" ? progress.percent : null,
+            phase: typeof progress.phase === "string" ? progress.phase : "",
+            segmentsDone: progress.segmentsDone ?? progress.segments_done ?? null,
+            segmentsTotal: progress.segmentsTotal ?? progress.segments_total ?? null
+          }
+        };
+      }
+      case "download-complete":
+        return { event: "download.complete", jobId, path: frame.path || "" };
+      case "download-error":
+        return { event: "download.error", jobId, error: frame.error || "Download failed.", detail: frame.detail || null };
+      case "download-cancelled":
+        return { event: "download.cancelled", jobId };
+      case "download-paused":
+        return { event: "download.paused", jobId };
+      default:
+        return null;
+    }
+  }
+
+  // One job row from GET /v1/jobs (the desktop JobRecord, session
+  // stripped) folded with a live event. Pure: returns a new row.
+  // State names are the JobState variants as serialized
+  // ("Downloading", "Paused", ...).
+  function applyEventToJob(job, event) {
+    if (!job || !event || job.id !== event.jobId) return job;
+    const next = { ...job };
+    if (event.event === "download.progress" && event.progress) {
+      next.state = "Downloading";
+      if (typeof event.progress.downloaded === "number") next.downloaded = event.progress.downloaded;
+      if (typeof event.progress.total === "number") next.total = event.progress.total;
+      if (typeof event.progress.percent === "number") next.percent = event.progress.percent;
+      if (event.progress.phase) next.detail = event.progress.phase;
+    } else if (event.event === "download.paused") {
+      next.state = "Paused";
+    } else if (event.event === "download.complete") {
+      next.state = "Completed";
+      next.percent = 100;
+      if (typeof next.total === "number") next.downloaded = next.total;
+    } else if (event.event === "download.error") {
+      next.state = "Failed";
+      next.error = event.error || "Download failed.";
+    } else if (event.event === "download.cancelled") {
+      next.state = "Cancelled";
+    }
+    return next;
+  }
+
+  function isActiveJob(job) {
+    return !!job && (job.state === "Downloading" || job.state === "Paused" || job.state === "Queued");
+  }
+
+  // The popup job list, bounded. Active jobs always show, failed
+  // jobs only while the failure is recent (the JobRecord carries
+  // updatedAtMs, stamped again by the background when a failure
+  // event lands in this session), and the total is capped with
+  // active jobs first, newest first inside each group. Without
+  // this, every failed job in the app history rendered in the
+  // popup forever and rode every progress broadcast.
+  const VISIBLE_JOBS_CAP = 8;
+  const FAILED_JOB_RECENT_MS = 24 * 60 * 60 * 1000;
+  function jobTimestampMs(job) {
+    if (typeof job?.updatedAtMs === "number" && job.updatedAtMs > 0) return job.updatedAtMs;
+    if (typeof job?.createdAtMs === "number" && job.createdAtMs > 0) return job.createdAtMs;
+    return 0;
+  }
+  function visibleLinkJobs(jobs, nowMs = Date.now(), cap = VISIBLE_JOBS_CAP) {
+    const shown = (Array.isArray(jobs) ? jobs : []).filter((job) => {
+      if (!job) return false;
+      if (isActiveJob(job)) return true;
+      if (job.state !== "Failed") return false;
+      const at = jobTimestampMs(job);
+      return at > 0 && nowMs - at <= FAILED_JOB_RECENT_MS;
+    });
+    shown.sort((a, b) => (isActiveJob(b) ? 1 : 0) - (isActiveJob(a) ? 1 : 0)
+      || jobTimestampMs(b) - jobTimestampMs(a));
+    return shown.slice(0, Math.max(0, cap));
+  }
+
+  // Pairing refusals that must not block the action: the user
+  // said no, nobody answered, a prompt is already up, or the
+  // server is cooling down after the last attempt. The action
+  // falls back to the native host for that one tap, exactly as
+  // it worked before the link existed, while the status line
+  // stays pairing-needed. Other pairing failures (the app
+  // stopped answering mid-pair) keep their own error.
+  const PAIRING_REFUSAL_CAUSES = new Set([
+    "pairing_denied", "pairing_timeout", "pairing_cooldown", "pairing_pending"
+  ]);
+  function isPairingRefusal(cause) {
+    return PAIRING_REFUSAL_CAUSES.has(cause);
+  }
+  // Folds a pairing refusal and the native fallback reply into
+  // the one reply the caller sees. A native success stands on
+  // its own (path native, pairingCause kept for honesty); a
+  // native failure names both causes, so neither the declined
+  // pairing nor the dead native host is hidden. The caller
+  // passes the native error already plain-worded.
+  function pairingFallbackReply(paired, native) {
+    if (native && native.ok) return { ...native, path: "native", pairingCause: paired?.cause || null };
+    const pairingText = paired?.error || "Pairing with the ThunderLoad app did not complete.";
+    const nativeText = native?.error || "The old native connection did not answer.";
+    return {
+      ...(native || {}),
+      ok: false,
+      path: "native",
+      cause: native?.cause || "native-failed",
+      pairingCause: paired?.cause || null,
+      error: pairingText + " The old native connection also failed: " + nativeText
+    };
+  }
+
+  // Speed from two downloaded-byte samples. Returns null when the
+  // samples cannot prove a rate (first sample, clock step, or the
+  // counter went backwards on a resume), so the UI shows nothing
+  // instead of a guessed number.
+  function speedFromSamples(previous, current) {
+    if (!previous || !current) return null;
+    const elapsedMs = current.at - previous.at;
+    const bytes = current.downloaded - previous.downloaded;
+    if (!(elapsedMs > 0) || !(bytes >= 0)) return null;
+    if (elapsedMs < 250) return null;
+    return (bytes * 1000) / elapsedMs;
+  }
+
+  function formatBytes(value) {
+    if (!Number.isFinite(value) || value < 0) return "";
+    if (value < 1024) return Math.round(value) + " B";
+    const units = ["KB", "MB", "GB", "TB"];
+    let size = value / 1024;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+    return size.toFixed(1) + " " + units[unit];
+  }
+
+  function formatSpeed(bytesPerSecond) {
+    if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "";
+    return formatBytes(bytesPerSecond) + "/s";
+  }
+
+  function formatEta(remainingBytes, bytesPerSecond) {
+    if (!Number.isFinite(remainingBytes) || remainingBytes < 0) return "";
+    if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "";
+    const seconds = Math.round(remainingBytes / bytesPerSecond);
+    if (seconds < 60) return seconds + "s left";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + "m " + (seconds % 60) + "s left";
+    const hours = Math.floor(minutes / 60);
+    return hours + "h " + (minutes % 60) + "m left";
+  }
+
+  // The progress line under a job in the popup: percent, bytes,
+  // speed and time left, each part only when the data proves it.
+  function jobProgressText(job, speedBps) {
+    if (!job) return "";
+    if (job.state === "Paused") return "Paused";
+    if (job.state === "Queued") return "Waiting";
+    if (job.state === "Completed") return "Complete";
+    if (job.state === "Failed") return job.error || "Failed";
+    if (job.state === "Cancelled") return "Cancelled";
+    const parts = [];
+    const percent = typeof job.percent === "number"
+      ? job.percent
+      : (typeof job.total === "number" && job.total > 0 && typeof job.downloaded === "number"
+        ? (job.downloaded * 100) / job.total
+        : null);
+    if (percent !== null && Number.isFinite(percent)) parts.push(Math.max(0, Math.min(100, Math.round(percent))) + "%");
+    const downloaded = formatBytes(job.downloaded);
+    const total = formatBytes(job.total);
+    if (downloaded && total) parts.push(downloaded + " of " + total);
+    else if (downloaded) parts.push(downloaded);
+    const speed = formatSpeed(speedBps);
+    if (speed) parts.push(speed);
+    if (typeof job.total === "number" && typeof job.downloaded === "number") {
+      const eta = formatEta(job.total - job.downloaded, speedBps);
+      if (eta) parts.push(eta);
+    }
+    return parts.join(" · ") || "Downloading…";
+  }
+
+  function pairErrorMessage(code, fallback) {
+    if (code === "pairing_denied") return "Pairing was declined in the ThunderLoad app. Tap Connect and choose Allow to connect this browser.";
+    if (code === "pairing_timeout") return "Nobody answered in the ThunderLoad app. Tap Connect, then choose Allow in the app.";
+    if (code === "pairing_pending") return "A pairing request is already waiting in the ThunderLoad app. Choose Allow there.";
+    if (code === "pairing_cooldown") return "Pairing was just attempted. Wait a few seconds, then tap Connect again.";
+    return fallback || "Could not connect to the ThunderLoad app. Open the app and try again.";
+  }
+
+  // The client. All platform pieces are injected:
+  //   fetchFn(url, options)      fetch-compatible
+  //   WebSocketCtor              WebSocket constructor
+  //   storage                    { get(key), set(object), remove(key) }, promise based
+  //   browserLabel()             distinct label for pairing
+  //   extensionVersion()         version string for pairing
+  //   onEvent(event)             normalized job events
+  //   onAuthLost()               token refused (401 or auth-failed)
+  //   onSocketState(connected)   event stream up or down
+  function createLinkClient(options) {
+    const fetchFn = options.fetchFn;
+    const WebSocketCtor = options.WebSocketCtor;
+    const storage = options.storage;
+    const baseUrl = options.baseUrl || LINK_BASE_URL;
+    const wsUrl = options.wsUrl || LINK_WS_URL;
+    let token = null;
+    let tokenLoaded = false;
+    let socket = null;
+    let socketAuthed = false;
+    let socketWanted = false;
+    let reconnectTimer = null;
+    let reconnectDelayMs = 1000;
+    let pairInFlight = null;
+
+    async function loadToken() {
+      if (tokenLoaded) return token;
+      tokenLoaded = true;
+      try {
+        const stored = await storage.get(LINK_TOKEN_KEY);
+        const value = stored && typeof stored === "object" ? stored[LINK_TOKEN_KEY] : stored;
+        token = value && typeof value.token === "string" && value.token ? value.token : null;
+      } catch (_) {
+        token = null;
+      }
+      return token;
+    }
+
+    async function saveToken(nextToken, browserId) {
+      token = nextToken;
+      tokenLoaded = true;
+      try {
+        await storage.set({ [LINK_TOKEN_KEY]: { token: nextToken, browserId: browserId || null, pairedAt: Date.now() } });
+      } catch (_) { /* The token still works for this worker's life. */ }
+    }
+
+    async function clearToken() {
+      const had = !!token;
+      token = null;
+      tokenLoaded = true;
+      try { await storage.remove(LINK_TOKEN_KEY); } catch (_) { /* Best effort. */ }
+      closeSocket();
+      if (had && typeof options.onAuthLost === "function") options.onAuthLost();
+      return had;
+    }
+
+    async function hasToken() {
+      return !!(await loadToken());
+    }
+
+    // One HTTP call with a hard timeout. Network failure (nothing
+    // listening, app closed mid-call) resolves as
+    // { networkError: true } instead of throwing, so callers make
+    // the fallback choice in one place.
+    async function http(method, path, body, timeoutMs, withAuth) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let timedOut = false;
+      const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : null;
+      try {
+        const headers = {};
+        if (body !== undefined) headers["Content-Type"] = "application/json";
+        if (withAuth && token) headers.Authorization = "Bearer " + token;
+        const response = await fetchFn(baseUrl + path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller ? controller.signal : undefined
+        });
+        let parsed = null;
+        try { parsed = await response.json(); } catch (_) { parsed = null; }
+        return { status: response.status, body: parsed };
+      } catch (error) {
+        return { networkError: true, timedOut, error };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    // GET /v1/health, no auth. ok means the app answered and
+    // identified itself; anything else on the port (another
+    // program, a stale proxy answer) is not the app.
+    async function health() {
+      const result = await http("GET", "/v1/health", undefined, HEALTH_TIMEOUT_MS, false);
+      if (result.networkError || result.status !== 200 || !result.body || result.body.app !== "ThunderLoad") {
+        return { ok: false };
+      }
+      // A protocol this build does not speak is not the link:
+      // the native host carries the action instead of speaking
+      // a dialect neither side agreed on. A missing protocol
+      // field is tolerated; the server has always sent it.
+      if (typeof result.body.protocol === "number" && result.body.protocol !== 1) {
+        return { ok: false };
+      }
+      return {
+        ok: true,
+        version: typeof result.body.version === "string" ? result.body.version : "",
+        protocol: typeof result.body.protocol === "number" ? result.body.protocol : null,
+        pairedBrowsers: typeof result.body.pairedBrowsers === "number" ? result.body.pairedBrowsers : null,
+        pairingRequired: result.body.pairingRequired === true
+      };
+    }
+
+    // POST /v1/pair. Concurrent callers share one in-flight
+    // request: the app allows one pending prompt, and a second
+    // POST would only earn a pairing_pending refusal. Resolves
+    // { ok: true } once the token is stored, or { ok: false,
+    // error, cause } with a plain message.
+    function pair() {
+      if (pairInFlight) return pairInFlight;
+      pairInFlight = (async () => {
+        const label = typeof options.browserLabel === "function" ? await options.browserLabel() : "Browser";
+        const version = typeof options.extensionVersion === "function" ? options.extensionVersion() : "";
+        const result = await http("POST", "/v1/pair", { browser: label, extensionVersion: version || "" }, PAIR_TIMEOUT_MS, false);
+        if (result.networkError) {
+          return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+        }
+        if (result.status === 200 && result.body && result.body.ok && typeof result.body.token === "string" && result.body.token) {
+          await saveToken(result.body.token, result.body.browserId);
+          return { ok: true };
+        }
+        const code = result.body && typeof result.body.code === "string" ? result.body.code : "";
+        return { ok: false, cause: code || "pairing-failed", error: pairErrorMessage(code, result.body && result.body.error) };
+      })().finally(() => { pairInFlight = null; });
+      return pairInFlight;
+    }
+
+    function isPairing() {
+      return !!pairInFlight;
+    }
+
+    // One authenticated action, already mapped. A 401 clears the
+    // stored token: it was revoked or replaced by a re-pairing,
+    // and keeping it would fail every later call the same way.
+    async function requestMapped(action, mapped, timeoutMs) {
+      await loadToken();
+      const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
+      if (result.networkError) {
+        // A start that timed out may already have been accepted
+        // by the app; its outcome is unknown, not "app closed".
+        // Callers must not retry it or fall back to a browser
+        // download, or the file downloads twice. A refused or
+        // dropped connection and an inspect timeout keep the
+        // app-not-running cause: nothing was started there.
+        const isStart = action === "download.start" || action === "video.download"
+          || action === "dash.download" || action === "ytdlp.download";
+        if (result.timedOut && isStart) {
+          return { ok: false, cause: "outcome-unknown", error: "The ThunderLoad app did not answer in time. It may have already started this download, so check the app before trying again." };
+        }
+        return { ok: false, cause: "app-not-running", error: "The ThunderLoad app stopped answering. Open the app, then try again." };
+      }
+      const reply = normalizeLinkReply(action, result.status, result.body);
+      if (reply.cause === "unauthorized") await clearToken();
+      return reply;
+    }
+
+    async function listJobs() {
+      await loadToken();
+      const result = await http("GET", "/v1/jobs", undefined, 10000, true);
+      if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+      if (result.status === 401) {
+        await clearToken();
+        return { ok: false, cause: "unauthorized", error: "This browser is not paired with ThunderLoad yet" };
+      }
+      if (result.status !== 200 || !result.body || result.body.ok !== true) {
+        return { ok: false, cause: "link-error", error: (result.body && result.body.error) || "Could not read downloads from the ThunderLoad app." };
+      }
+      return { ok: true, jobs: Array.isArray(result.body.jobs) ? result.body.jobs : [] };
+    }
+
+    async function controlJob(jobId, controlAction) {
+      await loadToken();
+      const path = "/v1/jobs/" + encodeURIComponent(jobId) + "/" + controlAction;
+      const result = await http("POST", path, {}, 15000, true);
+      if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+      if (result.status === 401) {
+        await clearToken();
+        return { ok: false, cause: "unauthorized", error: "This browser is not paired with ThunderLoad yet" };
+      }
+      if (result.status !== 200 || !result.body || result.body.ok !== true) {
+        return { ok: false, cause: "control-failed", error: (result.body && result.body.error) || "The ThunderLoad app could not do that." };
+      }
+      return { ok: true };
+    }
+
+    function closeSocket() {
+      socketAuthed = false;
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (socket) {
+        const current = socket;
+        socket = null;
+        try { current.close(); } catch (_) { /* Already closed. */ }
+      }
+    }
+
+    function scheduleReconnect() {
+      if (!socketWanted || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connectEvents();
+      }, reconnectDelayMs);
+      reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30000);
+    }
+
+    // Opens the event stream if a token exists. Safe to call on
+    // every popup open and download start: an open or opening
+    // socket is reused, and a dead one is replaced. In MV3 the
+    // worker (and this socket) dies when idle; the next call
+    // reconnects, and the caller re-reads GET /v1/jobs to fill
+    // the gap, so no event has to be replayed.
+    async function connectEvents() {
+      socketWanted = true;
+      if (socket && (socket.readyState === 0 || socket.readyState === 1)) return socketAuthed;
+      await loadToken();
+      if (!token || typeof WebSocketCtor !== "function") return false;
+      let ws;
+      try {
+        ws = new WebSocketCtor(wsUrl);
+      } catch (_) {
+        scheduleReconnect();
+        return false;
+      }
+      socket = ws;
+      socketAuthed = false;
+      ws.onopen = () => {
+        // First frame carries the token; the server refuses a
+        // token in the URL query string.
+        try { ws.send(JSON.stringify({ type: "auth", token })); } catch (_) { /* Close handler retries. */ }
+      };
+      ws.onmessage = (message) => {
+        let frame = null;
+        try { frame = JSON.parse(typeof message.data === "string" ? message.data : ""); } catch (_) { return; }
+        if (!frame || typeof frame.type !== "string") return;
+        if (frame.type === "auth-ok") {
+          socketAuthed = true;
+          reconnectDelayMs = 1000;
+          if (typeof options.onSocketState === "function") options.onSocketState(true);
+          return;
+        }
+        if (frame.type === "auth-failed") {
+          socketWanted = false;
+          void clearToken();
+          return;
+        }
+        if (frame.type === "resync") {
+          if (typeof options.onResync === "function") options.onResync();
+          return;
+        }
+        const event = normalizeLinkEvent(frame);
+        if (event && typeof options.onEvent === "function") options.onEvent(event);
+      };
+      ws.onclose = () => {
+        if (socket === ws) socket = null;
+        const wasAuthed = socketAuthed;
+        socketAuthed = false;
+        if (wasAuthed && typeof options.onSocketState === "function") options.onSocketState(false);
+        scheduleReconnect();
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) { /* Close handler retries. */ }
+      };
+      return false;
+    }
+
+    function disconnectEvents() {
+      socketWanted = false;
+      closeSocket();
+    }
+
+    function socketConnected() {
+      return socketAuthed;
+    }
+
+    return {
+      loadToken,
+      hasToken,
+      clearToken,
+      health,
+      pair,
+      isPairing,
+      requestMapped,
+      listJobs,
+      controlJob,
+      connectEvents,
+      disconnectEvents,
+      socketConnected
+    };
+  }
+
+  const ThunderLink = {
+    LINK_BASE_URL,
+    LINK_WS_URL,
+    LINK_TOKEN_KEY,
+    LINK_STATUS_TEXT,
+    detectBrowserLabel,
+    choosePath,
+    linkStatusFrom,
+    mapNativeActionToLink,
+    normalizeLinkReply,
+    normalizeLinkEvent,
+    applyEventToJob,
+    isActiveJob,
+    visibleLinkJobs,
+    isPairingRefusal,
+    pairingFallbackReply,
+    speedFromSamples,
+    formatBytes,
+    formatSpeed,
+    formatEta,
+    jobProgressText,
+    pairErrorMessage,
+    createLinkClient
+  };
+
+  globalThis.ThunderLink = ThunderLink;
+  if (typeof module !== "undefined" && module.exports) module.exports = ThunderLink;
+})();

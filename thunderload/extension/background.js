@@ -1,5 +1,15 @@
 const api = globalThis.browser ?? chrome;
 const HOST_NAME = "com.thunderload.host";
+// ThunderLink (link.js): the direct connection to the desktop app
+// on 127.0.0.1:47823. Chrome loads it with importScripts in the
+// service worker; Firefox lists it as a background script before
+// this file, so the namespace is already there. If the file is
+// missing from a package the namespace stays null and every
+// action keeps using the native host, exactly as before.
+if (!globalThis.ThunderLink && typeof importScripts === "function") {
+  try { importScripts("link.js"); } catch (_) { /* Native path only. */ }
+}
+const ThunderLink = globalThis.ThunderLink || null;
 let nativePort = null;
 // nativeMessaging is a required permission (manifest.json), so a
 // worker always starts with it granted: there is no worker that
@@ -33,6 +43,11 @@ const jobTabById = new Map();
 // Set wherever jobTabById is set; cleared with it on terminal
 // events, disconnect and tab close.
 const jobUrlById = new Map();
+// Which transport started each tracked job ("link" or "native").
+// The panel only offers pause/cancel for link jobs (the native
+// host has no control action), and a native host death must not
+// error a link job that is still downloading in the app.
+const jobPathById = new Map();
 const sourcesByTab = new Map();
 const truncatedByTab = new Map();
 const MAX_SOURCES_PER_TAB = 100;
@@ -199,6 +214,44 @@ async function hasHostPermission() {
     return await api.permissions.contains({ origins: HOST_ORIGINS });
   } catch (_) { return true; }
 }
+// One job event from either transport, in the native host's
+// shape ({ event: "download.progress", jobId, progress }). The
+// native port forwards everything the host sends; the link event
+// stream forwards only jobs this extension started, so a download
+// started in the desktop app never toasts or records a failure
+// here as if the browser had started it.
+function handleEngineEvent(message) {
+  // m6: a download failure is recorded even when nobody is
+  // listening, so the popup/panel can show it on a later open.
+  if (message?.event === "download.error") {
+    recordDownloadNotice({ kind: "download-error", jobId: message.jobId || null, tabId: jobTabById.get(message.jobId) ?? null, url: jobUrlById.get(message.jobId) || null, error: message.error || "Download failed.", detail: message.detail || null });
+  }
+  if (message?.event === "download.complete" && message?.jobId) void clearDownloadNoticeForJob(message.jobId);
+  api.runtime.sendMessage({ type: "NATIVE_EVENT", event: message }).catch(() => {});
+  // F3: intercept and context-menu downloads are tracked by URL
+  // only (no tab to forward to), so the terminal cleanup must
+  // cover a job that is in jobUrlById but not jobTabById, or the
+  // URL entry leaks and a later failure keeps attributing to it.
+  if (message?.jobId && (jobTabById.has(message.jobId) || jobUrlById.has(message.jobId))) {
+    const tabId = jobTabById.get(message.jobId);
+    if (typeof tabId === "number") api.tabs?.sendMessage?.(tabId, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
+    if (message.event === "download.complete" || message.event === "download.error" || message.event === "download.cancelled") {
+      jobTabById.delete(message.jobId);
+      jobUrlById.delete(message.jobId);
+      jobPathById.delete(message.jobId);
+    }
+  }
+  if (message?.event === "ytdlp.tool_progress" && typeof api.tabs?.query === "function") {
+    api.tabs.query({ active: true }).then((tabs) => {
+      for (const tab of tabs || []) {
+        if (typeof tab?.id === "number") {
+          api.tabs?.sendMessage?.(tab.id, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
+        }
+      }
+    }).catch(() => {});
+  }
+}
+
 function ensureNativePort() {
   if (nativePort) return nativePort;
   // Chrome only exposes runtime.connectNative while the required
@@ -255,68 +308,62 @@ function ensureNativePort() {
       resolve(message);
       return;
     }
-    // m6: a download failure is recorded even when nobody is
-    // listening, so the popup/panel can show it on a later open.
-    if (message?.event === "download.error") {
-      recordDownloadNotice({ kind: "download-error", jobId: message.jobId || null, tabId: jobTabById.get(message.jobId) ?? null, url: jobUrlById.get(message.jobId) || null, error: message.error || "Download failed.", detail: message.detail || null });
-    }
-    if (message?.event === "download.complete" && message?.jobId) void clearDownloadNoticeForJob(message.jobId);
-    api.runtime.sendMessage({ type: "NATIVE_EVENT", event: message }).catch(() => {});
-    // F3: intercept and context-menu downloads are tracked by URL
-    // only (no tab to forward to), so the terminal cleanup must
-    // cover a job that is in jobUrlById but not jobTabById, or the
-    // URL entry leaks and a later failure keeps attributing to it.
-    if (message?.jobId && (jobTabById.has(message.jobId) || jobUrlById.has(message.jobId))) {
-      const tabId = jobTabById.get(message.jobId);
-      if (typeof tabId === "number") api.tabs?.sendMessage?.(tabId, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
-      if (message.event === "download.complete" || message.event === "download.error" || message.event === "download.cancelled") {
-        jobTabById.delete(message.jobId);
-        jobUrlById.delete(message.jobId);
-      }
-    }
-    if (message?.event === "ytdlp.tool_progress" && typeof api.tabs?.query === "function") {
-      api.tabs.query({ active: true }).then((tabs) => {
-        for (const tab of tabs || []) {
-          if (typeof tab?.id === "number") {
-            api.tabs?.sendMessage?.(tab.id, { type: "NATIVE_EVENT", event: message })?.catch?.(() => {});
-          }
-        }
-      }).catch(() => {});
-    }
+    handleEngineEvent(message);
   });
   nativePort.onDisconnect.addListener(() => {
     nativePort = null;
     const disconnectError = api.runtime.lastError?.message || "Native host disconnected";
+    // Only native jobs die with the host. A link job keeps
+    // downloading in the app, so it keeps its tracking entries
+    // and its panel progress; erroring it here would report a
+    // failure that never happened.
+    const nativeJobIds = new Set(Array.from(jobPathById.entries()).filter(([, path]) => path !== "link").map(([jobId]) => jobId));
+    // Jobs tracked before jobPathById existed in this worker's
+    // life (none: every start records its path) would read as
+    // native, which is the safe side for a host death.
+    for (const jobId of jobUrlById.keys()) if (!jobPathById.has(jobId)) nativeJobIds.add(jobId);
     for (const [jobId, tabId] of jobTabById) {
+      if (!nativeJobIds.has(jobId)) continue;
       api.tabs?.sendMessage?.(tabId, {
         type: "NATIVE_EVENT",
         event: { event: "download.error", jobId, error: disconnectError }
       })?.catch?.(() => {});
     }
-    if (jobTabById.size) {
-      const firstJobId = jobTabById.keys().next().value;
+    const nativeTabJobs = Array.from(jobTabById.keys()).filter((jobId) => nativeJobIds.has(jobId));
+    const nativeUrlJobs = Array.from(jobUrlById.keys()).filter((jobId) => nativeJobIds.has(jobId));
+    if (nativeTabJobs.length) {
+      const firstJobId = nativeTabJobs[0];
       recordDownloadNotice({ kind: "download-error", jobId: firstJobId, tabId: jobTabById.get(firstJobId) ?? null, url: jobUrlById.get(firstJobId) || null, error: disconnectError, detail: null });
-    } else if (jobUrlById.size) {
+    } else if (nativeUrlJobs.length) {
       // N2: an intercept or context-menu job has no tab, so it is
       // tracked by URL only. Without this it was cleared below with
       // no notice, and a user whose intercepted download was in
       // flight when the host died saw nothing later. Same
       // first-job-only shape as above; the panel matches it by URL.
-      const firstJobId = jobUrlById.keys().next().value;
+      const firstJobId = nativeUrlJobs[0];
       recordDownloadNotice({ kind: "download-error", jobId: firstJobId, tabId: null, url: jobUrlById.get(firstJobId) || null, error: disconnectError, detail: null });
     }
-    jobTabById.clear();
-    jobUrlById.clear();
+    for (const jobId of nativeJobIds) {
+      jobTabById.delete(jobId);
+      jobUrlById.delete(jobId);
+      jobPathById.delete(jobId);
+    }
     for (const [id, resolve] of pendingRequests) resolve({ id, ok: false, error: disconnectError });
     pendingRequests.clear();
     for (const timer of pendingRequestTimers.values()) clearTimeout(timer);
     pendingRequestTimers.clear();
-    api.runtime.sendMessage({ type: "NATIVE_DISCONNECTED" }).catch(() => {});
+    // When the direct link is connected the host death changes
+    // nothing the user can see: downloads run in the app, and the
+    // panel must not flip to a disconnected state. The popup
+    // still hears it, with hasNativeJobs saying whether anything
+    // it shows actually died.
+    const linkConnected = linkStatusCache.state === "connected";
+    api.runtime.sendMessage({ type: "NATIVE_DISCONNECTED", hasNativeJobs: nativeJobIds.size > 0 }).catch(() => {});
     // X6: runtime.sendMessage never reaches content scripts, so a
     // panel with an in-flight download would never learn the host
     // died. Tell every tab directly; content.js clears a
     // non-terminal panel download to a real error on this message.
-    if (typeof api.tabs?.query === "function") {
+    if (!linkConnected && typeof api.tabs?.query === "function") {
       api.tabs.query({}).then((tabs) => {
         for (const tab of tabs || []) {
           if (typeof tab?.id === "number") api.tabs?.sendMessage?.(tab.id, { type: "NATIVE_DISCONNECTED" })?.catch?.(() => {});
@@ -447,6 +494,323 @@ async function sessionForUrl(url) {
     return null;
   }
 }
+// ThunderLink routing. Every engine action (inspect, download)
+// goes through requestEngine, which picks the transport per
+// action: the direct link to the app when it answers its health
+// check, the native host otherwise. The choice rules themselves
+// live in link.js (choosePath) so they are unit tested; this
+// section owns the state around them: the token, the health
+// cache, the status the popup and panel show, the live job list,
+// and the event stream.
+//
+// Pairing starts only from a user action (a Download tap, the
+// Connect button). Automatic inspects and intercepted-download
+// retries never pop the Allow dialog; without a token they keep
+// using the native host, so the transition cannot regress a
+// working setup before the first pairing.
+const linkStorageFallback = new Map();
+const linkStorage = {
+  get: async (key) => {
+    if (api.storage?.local) return api.storage.local.get(key);
+    return { [key]: linkStorageFallback.get(key) };
+  },
+  set: async (object) => {
+    if (api.storage?.local) return api.storage.local.set(object);
+    for (const [key, value] of Object.entries(object)) linkStorageFallback.set(key, value);
+  },
+  remove: async (key) => {
+    if (api.storage?.local) return api.storage.local.remove(key);
+    linkStorageFallback.delete(key);
+  }
+};
+async function linkBrowserLabel() {
+  let isBrave = false;
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.brave?.isBrave === "function") {
+      isBrave = await Promise.race([
+        navigator.brave.isBrave(),
+        new Promise((resolve) => setTimeout(() => resolve(false), 500))
+      ]);
+    }
+  } catch (_) { /* The user agent still names most browsers. */ }
+  const brands = typeof navigator !== "undefined" && Array.isArray(navigator.userAgentData?.brands)
+    ? navigator.userAgentData.brands.map((brand) => brand.brand)
+    : [];
+  return ThunderLink.detectBrowserLabel({
+    userAgent: typeof navigator !== "undefined" ? navigator.userAgent || "" : "",
+    brands,
+    isFirefox: typeof globalThis.browser?.runtime?.getBrowserInfo === "function",
+    isBrave: !!isBrave
+  });
+}
+let linkStatusCache = { state: "checking", path: "none", appVersion: "", text: ThunderLink ? ThunderLink.LINK_STATUS_TEXT.checking : "" };
+let linkHealthCache = { at: 0, ok: false, version: "" };
+let linkTokenKnown = false;
+const linkJobsById = new Map();
+const linkJobSamples = new Map();
+let linkJobsBroadcastTimer = null;
+let linkJobsRefreshTimer = null;
+const linkClient = ThunderLink ? ThunderLink.createLinkClient({
+  fetchFn: (...args) => fetch(...args),
+  WebSocketCtor: typeof WebSocket === "function" ? WebSocket : null,
+  storage: linkStorage,
+  browserLabel: linkBrowserLabel,
+  extensionVersion: () => {
+    try { return api.runtime.getManifest?.().version || ""; } catch (_) { return ""; }
+  },
+  onEvent: (event) => handleLinkEvent(event),
+  onResync: () => { void refreshLinkJobs(); },
+  onAuthLost: () => {
+    linkTokenKnown = false;
+    linkJobsById.clear();
+    void refreshLinkStatus({ force: true });
+  },
+  onSocketState: (connected) => {
+    if (!connected) return;
+    // The stream is up: fill any gap from while the worker was
+    // asleep, and retry intercepted downloads that were waiting
+    // for the app.
+    void refreshLinkJobs();
+    flushInterceptQueue();
+  }
+}) : null;
+
+function linkJobsList() {
+  // Bounded before it is broadcast or handed to the popup:
+  // active jobs plus failures from the last day, capped, so a
+  // long app history never rides every progress tick. The full
+  // map stays here for event folding.
+  return ThunderLink.visibleLinkJobs(Array.from(linkJobsById.values()), Date.now());
+}
+function broadcastLinkJobs() {
+  if (linkJobsBroadcastTimer) return;
+  linkJobsBroadcastTimer = setTimeout(() => {
+    linkJobsBroadcastTimer = null;
+    api.runtime.sendMessage({ type: "LINK_JOBS", jobs: linkJobsList(), status: linkStatusCache }).catch(() => {});
+  }, 400);
+}
+function broadcastLinkStatus() {
+  const message = { type: "LINK_STATUS_CHANGED", status: linkStatusCache, jobs: linkJobsList() };
+  api.runtime.sendMessage(message).catch(() => {});
+  // The panel lives in content scripts, which runtime.sendMessage
+  // never reaches; tell every tab directly, the same way the
+  // native disconnect broadcast does.
+  if (typeof api.tabs?.query === "function") {
+    api.tabs.query({}).then((tabs) => {
+      for (const tab of tabs || []) {
+        if (typeof tab?.id === "number") api.tabs?.sendMessage?.(tab.id, message)?.catch?.(() => {});
+      }
+    }).catch(() => {});
+  }
+}
+async function refreshLinkHealth(force = false) {
+  if (!linkClient) return { ok: false, version: "" };
+  if (!force && Date.now() - linkHealthCache.at < 1500) return linkHealthCache;
+  const health = await linkClient.health();
+  linkHealthCache = { at: Date.now(), ok: health.ok, version: health.version || "" };
+  return linkHealthCache;
+}
+// Recomputes the status the popup and panel show. nativeOk is
+// only known to callers that pinged the native host; without it a
+// silent app reads as app-not-running and the popup upgrades the
+// line to the native-fallback wording when its own ping answers.
+async function refreshLinkStatus({ force = false, nativeOk = false } = {}) {
+  if (!linkClient) return linkStatusCache;
+  const health = await refreshLinkHealth(force);
+  const hasToken = await linkClient.hasToken();
+  linkTokenKnown = hasToken;
+  const next = ThunderLink.linkStatusFrom({
+    healthOk: health.ok,
+    hasToken,
+    pairing: linkClient.isPairing(),
+    nativeOk
+  });
+  const changed = next.state !== linkStatusCache.state || next.path !== linkStatusCache.path;
+  linkStatusCache = { ...next, appVersion: health.version || "", text: ThunderLink.LINK_STATUS_TEXT[next.state] };
+  if (linkStatusCache.state === "connected") void linkClient.connectEvents();
+  if (changed) broadcastLinkStatus();
+  return linkStatusCache;
+}
+async function refreshLinkJobs() {
+  if (!linkClient || !(await linkClient.hasToken())) return;
+  const result = await linkClient.listJobs();
+  if (!result.ok) {
+    if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
+    return;
+  }
+  const seen = new Set();
+  for (const job of result.jobs) {
+    if (!job || typeof job.id !== "string") continue;
+    seen.add(job.id);
+    const previous = linkJobsById.get(job.id);
+    linkJobsById.set(job.id, { ...job, speedBps: previous?.speedBps ?? null });
+  }
+  for (const jobId of Array.from(linkJobsById.keys())) {
+    if (!seen.has(jobId)) { linkJobsById.delete(jobId); linkJobSamples.delete(jobId); }
+  }
+  broadcastLinkJobs();
+}
+function scheduleLinkJobsRefresh() {
+  if (linkJobsRefreshTimer) return;
+  linkJobsRefreshTimer = setTimeout(() => {
+    linkJobsRefreshTimer = null;
+    void refreshLinkJobs();
+  }, 1000);
+}
+// One event off the link stream. The job list folds it in for the
+// popup; the panel and the stored-notice logic only hear about
+// jobs this extension started (tracked in jobTabById/jobUrlById),
+// through the same handleEngineEvent the native port uses.
+function handleLinkEvent(event) {
+  if (!event?.jobId) return;
+  if (event.event === "download.progress" && event.progress && typeof event.progress.downloaded === "number") {
+    const now = Date.now();
+    const previous = linkJobSamples.get(event.jobId);
+    const speed = ThunderLink.speedFromSamples(previous, { downloaded: event.progress.downloaded, at: now });
+    if (speed !== null) {
+      event.progress.speedBps = speed;
+      if (typeof event.progress.total === "number") {
+        event.progress.etaSecs = speed > 0 ? Math.max(0, (event.progress.total - event.progress.downloaded) / speed) : null;
+      }
+      linkJobSamples.set(event.jobId, { downloaded: event.progress.downloaded, at: now });
+    } else if (!previous) {
+      linkJobSamples.set(event.jobId, { downloaded: event.progress.downloaded, at: now });
+    }
+  }
+  const known = linkJobsById.get(event.jobId);
+  if (known) {
+    const updated = ThunderLink.applyEventToJob(known, event);
+    updated.updatedAtMs = Date.now();
+    if (typeof event.progress?.speedBps === "number") updated.speedBps = event.progress.speedBps;
+    if (event.event !== "download.progress") updated.speedBps = null;
+    linkJobsById.set(event.jobId, updated);
+    broadcastLinkJobs();
+  } else if (event.event === "download.progress") {
+    // A job this worker has not listed yet (started in the app,
+    // or before a worker restart): read the list to name it.
+    scheduleLinkJobsRefresh();
+  }
+  if (event.event === "download.complete" || event.event === "download.error" || event.event === "download.cancelled") {
+    linkJobSamples.delete(event.jobId);
+    scheduleLinkJobsRefresh();
+  }
+  if (jobTabById.has(event.jobId) || jobUrlById.has(event.jobId)) handleEngineEvent(event);
+}
+// The Connect button and the pairing step inside a download.
+// Broadcasts the waiting state first so the popup and panel can
+// say "Check the ThunderLoad app and tap Allow" while the prompt
+// is up, then the settled status either way.
+async function pairLink() {
+  if (!linkClient) return { ok: false, error: "The direct connection is unavailable in this build." };
+  linkStatusCache = { state: "pairing", path: "link", appVersion: linkStatusCache.appVersion, text: ThunderLink.LINK_STATUS_TEXT.pairing };
+  broadcastLinkStatus();
+  const result = await linkClient.pair();
+  linkHealthCache.at = 0;
+  if (result.ok) {
+    linkTokenKnown = true;
+    await refreshLinkStatus({ force: true });
+    void linkClient.connectEvents();
+    void refreshLinkJobs();
+    flushInterceptQueue();
+  } else {
+    await refreshLinkStatus({ force: true });
+  }
+  return { ...result, status: linkStatusCache };
+}
+// A declined, timed-out or cooling-down pairing must not block
+// a download the old native host could still do: that one action
+// runs on the native host, the status stays pairing-needed, and
+// the next user tap offers pairing again. If the native host
+// fails too, the reply names both causes.
+async function nativeAfterPairingRefusal(paired, action, payload, timeoutMs) {
+  const native = await requestNative(action, payload, timeoutMs);
+  const plain = native?.ok ? native : {
+    ...native,
+    error: nativeErrorMessage(native?.error || "The old native connection did not answer."),
+    cause: isNativeConnectionError(native?.error) ? "native-unavailable" : native?.cause
+  };
+  return ThunderLink.pairingFallbackReply(paired, plain);
+}
+// One engine action on whichever transport the choice rules
+// pick. The reply keeps the native host's shape plus a path
+// field naming the transport that carried it.
+async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInitiated = false } = {}) {
+  const mappedProbe = ThunderLink ? ThunderLink.mapNativeActionToLink(action, payload) : null;
+  if (!linkClient || !mappedProbe) {
+    const native = await requestNative(action, payload, timeoutMs);
+    return { ...native, path: "native" };
+  }
+  const health = await refreshLinkHealth();
+  const hasToken = await linkClient.hasToken();
+  linkTokenKnown = hasToken;
+  const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true });
+  if (path === "native") {
+    const native = await requestNative(action, payload, timeoutMs);
+    return { ...native, path: "native" };
+  }
+  if (path === "pair-then-link") {
+    const paired = await pairLink();
+    if (!paired.ok) {
+      if (ThunderLink.isPairingRefusal(paired.cause)) {
+        return nativeAfterPairingRefusal(paired, action, payload, timeoutMs);
+      }
+      return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
+    }
+  }
+  const runLink = async () => {
+    // The session bundle is captured for the URL the app will
+    // fetch first: the master playlist for HLS/DASH (the native
+    // host tried the variant URL, then the master; the link
+    // request carries one bundle, validated against its url).
+    const sessionUrl = payload.masterUrl || payload.url;
+    const withSession = sessionUrl ? { ...payload, session: await sessionForUrl(sessionUrl) } : payload;
+    const mapped = ThunderLink.mapNativeActionToLink(action, withSession);
+    return linkClient.requestMapped(action, mapped, timeoutMs);
+  };
+  let reply = await runLink();
+  if (!reply.ok && reply.cause === "unauthorized") {
+    // The token was revoked or replaced. A user action pairs
+    // again and retries once; an automatic action falls back to
+    // the native host so an intercepted download is not lost
+    // while the status line asks for pairing.
+    if (userInitiated) {
+      const paired = await pairLink();
+      if (!paired.ok) {
+        if (ThunderLink.isPairingRefusal(paired.cause)) {
+          return nativeAfterPairingRefusal(paired, action, payload, timeoutMs);
+        }
+        return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
+      }
+      reply = await runLink();
+    } else {
+      const native = await requestNative(action, payload, timeoutMs);
+      return { ...native, path: "native" };
+    }
+  }
+  if (!reply.ok && (reply.cause === "app-not-running" || reply.cause === "outcome-unknown")) {
+    // The app answered health, then stopped. No native retry: a
+    // download start may already have been accepted before the
+    // connection dropped, and starting it again on the native
+    // host would download the file twice.
+    linkHealthCache.at = 0;
+    void refreshLinkStatus({ force: true });
+  }
+  if (reply.ok && reply.data?.jobId) {
+    void linkClient.connectEvents();
+    scheduleLinkJobsRefresh();
+  }
+  return { ...reply, path: "link" };
+}
+// Worker startup: a stored token means the event stream should
+// come back with the worker, so progress reaches the panel after
+// a restart without waiting for the next download.
+if (linkClient) {
+  linkClient.hasToken().then((hasToken) => {
+    linkTokenKnown = hasToken;
+    if (hasToken) void linkClient.connectEvents();
+  }).catch(() => {});
+}
+
 function safeFilenameFromUrl(url, fallback = "download.bin") {
   try {
     const raw = decodeURIComponent(new URL(url).pathname.split("/").pop() || fallback);
@@ -537,13 +901,19 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   // Settings → Browser connection. There is no explicit "Download in browser" action
   // in the overlay; the only browser-download path left is the PR 2
   // standalone fallback for a direct single file, above.
-  if (!(await hasNativePermission())) {
+  if (!(await hasNativePermission()) && !(linkClient && await linkClient.hasToken())) {
     // PR 2: the one exception to Fix 3. A direct single file is
     // the whole download, not a segment, so the browser may take
     // it while the app is not connected. Anything else keeps the
-    // not-connected error.
-    if (mayBrowserFallback(url)) return browserFallbackDownload(url, name);
-    return { ok: false, error: NATIVE_CONNECTION_MESSAGES.permission };
+    // not-connected error. A paired link needs no native
+    // permission at all, so this gate only fires when neither
+    // transport is available; pairing itself is offered by
+    // requestEngine below when the app answers.
+    const health = await refreshLinkHealth();
+    if (!health.ok) {
+      if (mayBrowserFallback(url)) return browserFallbackDownload(url, name);
+      return { ok: false, error: NATIVE_CONNECTION_MESSAGES.permission };
+    }
   }
   // Slice 3 (PR-3): the inspect is skipped only when a variant is
   // already chosen, or on an explicit "Download anyway"
@@ -558,14 +928,21 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     selected = { url, kind: inferredKind, downloadable: true };
   }
   if (!selected) {
-    const inspected = await requestNative("video.inspect", { url, referer: pageUrl || "" });
+    // A Download tap is a user action: if the app is running but
+    // this browser is not paired yet, requestEngine pairs first
+    // (the Allow prompt in the app) and then inspects.
+    const inspected = await requestEngine("video.inspect", { url, referer: pageUrl || "" }, 30000, { userInitiated: true });
     if (!inspected?.ok) {
-      // PR 2: the inspect failed because the host is not reachable,
-      // not because the media is bad. A direct single file may
-      // fall back to the browser; any other failure keeps the
-      // error, so a manifest never falls back.
-      if (isNativeConnectionError(inspected?.error) && mayBrowserFallback(url)) return browserFallbackDownload(url, name);
-      return { ok: false, error: nativeErrorMessage(inspected?.error || "Could not inspect this media source.") };
+      // PR 2: the inspect failed because the app/host is not
+      // reachable, not because the media is bad. A direct single
+      // file may fall back to the browser; any other failure
+      // keeps the error, so a manifest never falls back. A
+      // declined pairing already fell back to the native host
+      // inside requestEngine; native-unavailable means that host
+      // is dead too, so the browser fallback is the last resort
+      // it was before the link existed.
+      if ((inspected?.cause === "app-not-running" || inspected?.cause === "native-unavailable" || isNativeConnectionError(inspected?.error)) && mayBrowserFallback(url)) return browserFallbackDownload(url, name);
+      return { ok: false, error: nativeErrorMessage(inspected?.error || "Could not inspect this media source."), detail: inspected?.detail || null };
     }
     variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
     const downloadable = variants.filter((item) => item?.downloadable && item?.url);
@@ -576,7 +953,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     }
   }
   const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
-  const result = await requestNative(action, {
+  const result = await requestEngine(action, {
     url: selected.url,
     // Slice 4: the master playlist URL, so the engine can re-resolve it
     // with the selected variant + audio instead of downloading the child
@@ -590,12 +967,12 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // downloading a finished file — the host routes it to the live
     // recorder, which keeps the partial as the recording.
     live: !!(selected.isLive || selected.is_live)
-  });
+  }, 30000, { userInitiated: true });
   if (result?.ok) {
     // jobId lets the panel show live progress for this download
     // (Slice 5): the native host reports download.progress events
     // with the same jobId, and the panel matches them to this start.
-    return { ok: true, jobId: result.data?.jobId || null, message: selected.quality && variants.length > 1
+    return { ok: true, jobId: result.data?.jobId || null, path: result.path || "native", message: selected.quality && variants.length > 1
       ? "Downloading " + selected.quality + " in ThunderLoad."
       : "Download started in ThunderLoad." };
   }
@@ -603,7 +980,10 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   // single-file start (download.start, never an HLS/DASH action,
   // kind Direct media, no selected variant) may fall back to the
   // browser; anything else keeps the error.
-  if (isNativeConnectionError(result?.error) && action === "download.start" && mayBrowserFallback(selected.url)) {
+  // An outcome-unknown start is never in this branch: the app
+  // may already be downloading the file, and a browser copy
+  // would duplicate it.
+  if ((result?.cause === "app-not-running" || result?.cause === "native-unavailable" || isNativeConnectionError(result?.error)) && action === "download.start" && mayBrowserFallback(selected.url)) {
     return browserFallbackDownload(selected.url, safeFilenameFromUrl(selected.url, name));
   }
   return { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download.") };
@@ -654,7 +1034,7 @@ async function interceptDownload(downloadItem) {
   if (!/^https?:\/\//i.test(downloadItem.url || "")) return;
   if (downloadItem.state === "complete") return;
   if (downloadItem.incognito) return;
-  if (!(await hasNativePermission())) return;
+  if (!(await hasNativePermission()) && !(linkClient && await linkClient.hasToken())) return;
   const fromItem = String(downloadItem.filename || "").split(/[\\/]/).pop() || "";
   const filename = cleanDownloadFilename(fromItem, safeFilenameFromUrl(downloadItem.url, "download.bin"));
   try { await downloadsCancel(downloadItem.id); } catch (_) { /* Already finished or gone. */ }
@@ -743,7 +1123,10 @@ async function tryIntercept(entry) {
   if (!interceptQueue.has(entry.url)) return;
   if (entry.inFlight) return;
   entry.inFlight = true;
-  const native = await requestNative("download.start", { url: entry.url, filename: entry.filename, referer: entry.referer });
+  // Automatic action: requestEngine uses the link when paired,
+  // the native host otherwise, and never pops the Allow dialog
+  // for a download the user did not start from the extension.
+  const native = await requestEngine("download.start", { url: entry.url, filename: entry.filename, referer: entry.referer }, 30000, { userInitiated: false });
   entry.inFlight = false;
   if (native?.ok) {
     // F3: an intercepted download is an engine download like any
@@ -755,11 +1138,23 @@ async function tryIntercept(entry) {
     const jobId = native.data?.jobId || null;
     if (jobId) {
       jobUrlById.set(jobId, entry.url);
+      jobPathById.set(jobId, native.path || "native");
       clearDownloadNotice();
     }
     clearTimeout(entry.timer);
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
+    return;
+  }
+  if (native?.cause === "outcome-unknown") {
+    // The app may have accepted this start before the answer
+    // was lost. Retrying or falling back to the browser could
+    // download the file twice, so the entry stops here and the
+    // stored notice says to check the app.
+    clearTimeout(entry.timer);
+    interceptQueue.delete(entry.url);
+    persistInterceptQueue();
+    recordDownloadNotice({ kind: "intercept-unknown", url: entry.url, filename: entry.filename, ok: false, error: native.error });
     return;
   }
   entry.attempts += 1;
@@ -801,7 +1196,14 @@ function queueIntercept(url, filename, referer) {
 const INTERCEPT_FLUSH_ALARM = "thunderload-intercept-flush";
 if (typeof api.alarms?.create === "function" && typeof api.alarms?.onAlarm?.addListener === "function") {
   api.alarms.create(INTERCEPT_FLUSH_ALARM, { periodInMinutes: 0.5 });
-  api.alarms.onAlarm.addListener((alarm) => { if (alarm?.name === INTERCEPT_FLUSH_ALARM) flushInterceptQueue(); });
+  api.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name !== INTERCEPT_FLUSH_ALARM) return;
+    flushInterceptQueue();
+    // The worker may have slept through the socket's death; the
+    // 30 s alarm is the heartbeat that reconnects it while a
+    // pairing exists.
+    if (linkClient && linkTokenKnown) void linkClient.connectEvents();
+  });
 } else {
   setInterval(() => { flushInterceptQueue(); }, 30000);
 }
@@ -840,7 +1242,7 @@ const MEDIA_FILE_NAV_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|op
 if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
   try {
     api.webRequest.onBeforeRequest.addListener((details) => {
-      if (!interceptEnabled || !nativePermissionKnown) return {};
+      if (!interceptEnabled || (!nativePermissionKnown && !linkTokenKnown)) return {};
       if (!/^https?:\/\//i.test(details.url || "")) return {};
       if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
       queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
@@ -966,7 +1368,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Slice 6: downloads intercepted while the desktop app was
           // down, still waiting for the handoff — the popup shows them
           // so the user knows the file is not lost.
-          pendingIntercepts: pendingIntercepts(), lastDownloadNotice: scopedNotice });
+          pendingIntercepts: pendingIntercepts(), lastDownloadNotice: scopedNotice,
+          linkStatus: linkStatusCache, linkJobs: linkJobsList() });
       } catch (error) {
         sendResponse({ ok: false, error: error?.message || "This page does not allow extension scanning" });
       }
@@ -975,14 +1378,55 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === "NATIVE_REQUEST") {
     const senderTabId = sender.tab?.id;
-    requestNative(message.action, message.payload || {}).then((result) => {
-      if (result?.ok && result.data?.jobId && typeof senderTabId === "number") {
-        jobTabById.set(result.data.jobId, senderTabId);
+    requestEngine(message.action, message.payload || {}, 30000, { userInitiated: message.userInitiated === true }).then((result) => {
+      if (result?.ok && result.data?.jobId) {
+        // Tracked by URL even without a tab (the popup): link
+        // events forward only for tracked jobs, and the popup
+        // still gets its complete/error toast.
+        if (typeof senderTabId === "number") jobTabById.set(result.data.jobId, senderTabId);
         jobUrlById.set(result.data.jobId, message.payload?.masterUrl || message.payload?.url || "");
+        jobPathById.set(result.data.jobId, result.path || "native");
         clearDownloadNotice();
       }
       sendResponse(result);
     });
+    return true;
+  }
+  // ThunderLink status for the popup and panel: health, pairing
+  // state and the live job list in one answer. Opening the popup
+  // or panel is also the moment the event stream reconnects
+  // after a worker restart.
+  if (message?.type === "LINK_STATUS") {
+    (async () => {
+      const status = await refreshLinkStatus({ force: message.force === true });
+      if (status.state === "connected") {
+        void linkClient?.connectEvents();
+        void refreshLinkJobs();
+      }
+      sendResponse({ ok: true, status, jobs: linkJobsList() });
+    })();
+    return true;
+  }
+  // The Connect button. Pairing runs in the background, so it
+  // completes even if the popup closes when the app window comes
+  // forward for the Allow prompt; the token is stored either way
+  // and the next open shows connected.
+  if (message?.type === "LINK_PAIR") {
+    pairLink().then((result) => {
+      sendResponse({ ok: result.ok, error: result.error || null, cause: result.cause || null, status: result.status, jobs: linkJobsList() });
+    }).catch((error) => sendResponse({ ok: false, error: error?.message || String(error), status: linkStatusCache }));
+    return true;
+  }
+  if (message?.type === "LINK_JOB_CONTROL") {
+    (async () => {
+      if (!linkClient || !(await linkClient.hasToken())) {
+        return sendResponse({ ok: false, error: "This browser is not paired with ThunderLoad yet. Tap Connect first." });
+      }
+      const result = await linkClient.controlJob(String(message.jobId || ""), String(message.action || ""));
+      if (result.ok) void refreshLinkJobs();
+      else if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
+      sendResponse(result);
+    })();
     return true;
   }
   // H7: host-permission status check and re-grant prompt. The
@@ -1012,7 +1456,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === "INSPECT_MEDIA") {
-    requestNative("video.inspect", { url: message.url, referer: message.pageUrl || "" }).then((result) => {
+    requestEngine("video.inspect", { url: message.url, referer: message.pageUrl || "" }, 30000, { userInitiated: false }).then((result) => {
       sendResponse(result?.ok
         ? { ok: true, variants: Array.isArray(result.data?.variants) ? result.data.variants : [] }
         : { ok: false, error: nativeErrorMessage(result?.error || "The desktop engine could not inspect this stream."), detail: result?.detail || null });
@@ -1051,7 +1495,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // to the site, so a login-walled video inspects with the session
       // instead of 403ing. (Cookies + UA were already attached by
       // requestNative; only the referer was missing here.)
-      const result = await requestNative("ytdlp.inspect", { url: pageUrl, referer: pageUrl }, 90000);
+      const result = await requestEngine("ytdlp.inspect", { url: pageUrl, referer: pageUrl }, 90000, { userInitiated: false });
       if (!result?.ok) {
         sendResponse({ ok: false, error: nativeErrorMessage(result?.error || "yt-dlp could not inspect this page."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
         return;
@@ -1084,7 +1528,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, variants: cached.variants, title: cached.title, cached: true, generic: true });
         return;
       }
-      const result = await requestNative("ytdlp.inspect", { url: pageUrl, referer: pageUrl, generic: true }, 90000);
+      const result = await requestEngine("ytdlp.inspect", { url: pageUrl, referer: pageUrl, generic: true }, 90000, { userInitiated: false });
       if (!result?.ok) {
         sendResponse({ ok: false, error: nativeErrorMessage(result?.error || "yt-dlp could not inspect this page."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
         return;
@@ -1102,8 +1546,28 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // is empty, so a panel still waiting on a jobId from before the
   // restart learns the worker lost the job and can stop waiting.
   if (message?.type === "GET_DOWNLOAD_STATUS") {
-    sendResponse({ ok: true, tracked: typeof message.jobId === "string" && jobTabById.has(message.jobId) });
-    return false;
+    (async () => {
+      const jobId = typeof message.jobId === "string" ? message.jobId : "";
+      if (jobId && (jobTabById.has(jobId) || jobUrlById.has(jobId))) {
+        return sendResponse({ ok: true, tracked: true });
+      }
+      // A link job outlives this worker in the app's queue. If
+      // the app still lists it as active, re-attach this tab so
+      // its events forward again instead of erroring the panel.
+      if (jobId && linkClient && await linkClient.hasToken()) {
+        const listed = await linkClient.listJobs();
+        const job = listed.ok ? listed.jobs.find((item) => item?.id === jobId) : null;
+        if (job && ThunderLink.isActiveJob(job)) {
+          if (typeof sender.tab?.id === "number") jobTabById.set(jobId, sender.tab.id);
+          jobUrlById.set(jobId, job.url || "");
+          jobPathById.set(jobId, "link");
+          void linkClient.connectEvents();
+          return sendResponse({ ok: true, tracked: true });
+        }
+      }
+      sendResponse({ ok: true, tracked: false });
+    })();
+    return true;
   }
   // Slice 6: the panel's live view of the intercept queue — how many
   // downloads are waiting for the desktop app right now.
@@ -1129,15 +1593,16 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // succeeded. jobId is passed through so the panel can show live
     // progress for this download.
     const senderTabId = sender.tab?.id;
-    requestNative("ytdlp.download", { url: message.pageUrl, formatSelector: message.formatSelector, filename: message.filename, referer: message.pageUrl }).then((result) => {
+    requestEngine("ytdlp.download", { url: message.pageUrl, formatSelector: message.formatSelector, filename: message.filename, referer: message.pageUrl }, 30000, { userInitiated: true }).then((result) => {
       const jobId = result?.ok ? (result.data?.jobId || null) : null;
-      if (jobId && typeof senderTabId === "number") {
-        jobTabById.set(jobId, senderTabId);
+      if (jobId) {
+        if (typeof senderTabId === "number") jobTabById.set(jobId, senderTabId);
         jobUrlById.set(jobId, message.pageUrl || "");
+        jobPathById.set(jobId, result.path || "native");
         clearDownloadNotice();
       }
       sendResponse(result?.ok
-        ? { ok: true, jobId, message: result.message || "Download started in ThunderLoad." }
+        ? { ok: true, jobId, path: result.path || "native", message: result.message || "Download started in ThunderLoad." }
         : { ok: false, error: nativeErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null });
     });
     return true;
@@ -1182,9 +1647,10 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "QUICK_DOWNLOAD_MEDIA") {
     const senderTabId = sender.tab?.id;
     quickDownloadMedia(message).then((result) => {
-      if (result?.ok && result.jobId && typeof senderTabId === "number") {
-        jobTabById.set(result.jobId, senderTabId);
+      if (result?.ok && result.jobId) {
+        if (typeof senderTabId === "number") jobTabById.set(result.jobId, senderTabId);
         jobUrlById.set(result.jobId, message.url || "");
+        jobPathById.set(result.jobId, result.path || "native");
         clearDownloadNotice();
       }
       sendResponse(result);
@@ -1206,7 +1672,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
+api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); jobPathById.delete(jobId); } } removePersistedTabSources(tabId); });
 
 // IDM-style network backstop: catch media the DOM scan cannot see
 // (fetch/XHR-loaded streams, cross-origin iframes). Observation only —
@@ -1609,7 +2075,7 @@ api.runtime.onInstalled?.addListener(() => {
 api.contextMenus?.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "thunderload-download-link" || !info.linkUrl) return;
   const filename = safeFilenameFromUrl(info.linkUrl);
-  const native = await requestNative("download.start", { url: info.linkUrl, filename, referer: info.pageUrl || "" });
+  const native = await requestEngine("download.start", { url: info.linkUrl, filename, referer: info.pageUrl || "" }, 30000, { userInitiated: true });
   if (native?.ok) {
     // F3: same as the three message handlers: a successful engine
     // download supersedes a stored failure and is tracked, so a
@@ -1618,6 +2084,7 @@ api.contextMenus?.onClicked.addListener(async (info, tab) => {
     if (jobId) {
       if (typeof tab?.id === "number") jobTabById.set(jobId, tab.id);
       jobUrlById.set(jobId, info.linkUrl);
+      jobPathById.set(jobId, native.path || "native");
       clearDownloadNotice();
     }
     return;
@@ -1632,7 +2099,12 @@ api.contextMenus?.onClicked.addListener(async (info, tab) => {
   // same one the panel path returns for the same case
   // (nativeErrorMessage: the not-connected message when the host is
   // down), so the user is told the desktop app is needed.
-  if (!isSingleFileUrl(info.linkUrl)) {
+  const pairingRefused = typeof native?.cause === "string" && native.cause.startsWith("pairing");
+  // An outcome-unknown start may already be downloading in the
+  // app; a browser copy would duplicate it. A pairing refusal
+  // no longer reaches here as a pairing cause: requestEngine
+  // already tried the native host for that tap.
+  if (pairingRefused || native?.cause === "outcome-unknown" || !isSingleFileUrl(info.linkUrl)) {
     const error = nativeErrorMessage(native?.error) || NATIVE_NOT_CONNECTED_ERROR;
     recordDownloadNotice({ kind: "context-fallback", url: info.linkUrl, filename, ok: false, error });
     api.runtime.sendMessage({ type: "CONTEXT_DOWNLOAD_RESULT", result: { ok: false, error } }).catch(() => {});

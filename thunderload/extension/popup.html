@@ -12,12 +12,15 @@
       <div class="brand"><span class="brand-mark">↯</span><strong>ThunderLoad</strong></div>
       <button class="secondary" id="rescanBtn">Rescan</button>
     </header>
+    <div id="linkStatus" class="link-status" role="status"></div>
+    <section id="linkJobs" class="link-jobs" hidden></section>
     <div id="sourceList" class="source-list"><div class="empty">Looking for media…</div></div>
     <footer class="footer">
       <label class="toggle-row" id="interceptRow" for="interceptToggle" hidden><span>Browser downloads</span><span class="switch"><input type="checkbox" id="interceptToggle" disabled /><span class="slider" aria-hidden="true"></span></span></label>
     </footer>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
+  <script src="link.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

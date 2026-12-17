@@ -23,6 +23,7 @@ $CommonFiles = @(
   "background.js",
   "content.js",
   "hook.js",
+  "link.js",
   "popup.css",
   "popup.html",
   "popup.js",

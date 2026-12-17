@@ -22,6 +22,11 @@ let nativePermissionGranted = true;
 // is the reconnecting state, not a missing permission: the note says
 // reconnecting (with a retry) while the worker reloads.
 let nativeReconnecting = false;
+// True only once a native ping has actually answered in this
+// popup session. The status line may claim the old native
+// connection only then; before that, a silent app is just
+// app-not-running.
+let nativePingOk = false;
 let scanRun = 0;
 // Slice 7c (Gemini claim 8): the background caps the list at
 // MAX_SOURCES_PER_TAB and reports it as `truncated` — the popup must
@@ -153,14 +158,20 @@ function showToast(text) {
   window.clearTimeout(showToast.timer);
   showToast.timer = window.setTimeout(() => toast.classList.remove("show"), 4200);
 }
-async function requestNative(action, payload) {
+async function requestNative(action, payload, userInitiated = false) {
   // No permission prompt here: nativeMessaging is a required
   // permission, so there is no grant step to offer. A missing
   // permission fails in the background with the permission error,
   // which the caller maps to the re-enable message.
   // X7: the background waits 30 s for a native call; 45 s here so
-  // its own answer normally wins.
-  return sendMessageTimeout({ type: "NATIVE_REQUEST", action, payload }, 45000);
+  // its own answer normally wins. A user-initiated download may
+  // pair first (the Allow prompt waits up to 60 s in the app), so
+  // those calls get 120 s; the download itself starts in the
+  // background either way, even if this popup closes meanwhile.
+  return sendMessageTimeout(
+    { type: "NATIVE_REQUEST", action, payload, userInitiated },
+    userInitiated ? 120000 : 45000
+  );
 }
 // The ping may never settle (a slow host, a stuck worker), so race it and show the reconnecting state instead of hanging on "Scanning this tab…" or a disabled button.
 // The race result is { ok, timedOut }: timedOut is true only when
@@ -207,6 +218,8 @@ function pingNative() {
           nativeReconnecting = false;
           nativeFailureCause = null;
           nativePermissionGranted = true;
+          nativePingOk = true;
+          renderLinkStatus();
           render();
         }
       } else {
@@ -257,6 +270,7 @@ function notePingWaiting() {
     // 1b m-1: unless the ping settled late with a real cause (the
     // host died while waiting), which names the failure instead.
     nativeFailureCause = settledPingCause || "timeout";
+    renderLinkStatus();
     render();
   }, remaining);
 }
@@ -318,6 +332,139 @@ function variantSizeLabel(variant) {
   if (variant?.sizeBytes) return (variant.sizeEstimated ? "~" : "") + bytes(variant.sizeBytes);
   if (variant?.bandwidth) return Math.round(variant.bandwidth / 1000) + " kbps";
   return "";
+}
+
+// ThunderLink status and live downloads. The background owns the
+// connection; the popup renders what it reports: connected, app
+// not running, pairing needed, or the old native connection when
+// the app does not answer but the native host does. The Connect
+// button starts pairing in the background, so it completes even
+// if this popup closes when the app window comes forward for the
+// Allow prompt.
+const linkStatusEl = document.getElementById("linkStatus");
+const linkJobsEl = document.getElementById("linkJobs");
+let linkStatus = null;
+let linkJobs = [];
+let linkPairError = null;
+function renderLinkStatus() {
+  if (!linkStatusEl) return;
+  linkStatusEl.replaceChildren();
+  if (!linkStatus) return;
+  // The background cannot tell "app closed, native host fine"
+  // from "nothing there" without pinging the host; the popup's
+  // own ping result makes that call here, so the line always
+  // names the path downloads will actually take.
+  let state = linkStatus.state;
+  if (state === "app-not-running" && nativePingOk && !nativeReconnecting && !nativeWaiting) {
+    state = "native-fallback";
+  }
+  linkStatusEl.className = "link-status " + state;
+  linkStatusEl.append(el("span", "link-dot"));
+  const text = linkPairError && state === "pairing-needed"
+    ? linkPairError
+    : (globalThis.ThunderLink?.LINK_STATUS_TEXT[state] || linkStatus.text || "");
+  linkStatusEl.append(el("span", "link-text", text));
+  if (state === "pairing-needed") {
+    const button = el("button", "download-btn", "Connect");
+    button.addEventListener("click", () => { void connectLink(button); });
+    linkStatusEl.append(button);
+  } else if (state === "app-not-running" || state === "native-fallback") {
+    const button = el("button", "download-btn", "Check again");
+    button.addEventListener("click", () => { void scanActiveTab(); });
+    linkStatusEl.append(button);
+  }
+}
+async function connectLink(button) {
+  if (button) button.disabled = true;
+  linkPairError = null;
+  linkStatus = { state: "pairing", path: "link" };
+  renderLinkStatus();
+  try {
+    // The app waits 60 s for the Allow tap; 80 s here so its own
+    // answer wins. If the popup closes meanwhile, pairing still
+    // completes in the background and the next open shows it.
+    const result = await sendMessageTimeout({ type: "LINK_PAIR" }, 80000);
+    if (result?.status) linkStatus = result.status;
+    if (Array.isArray(result?.jobs)) { linkJobs = result.jobs; renderLinkJobs(); }
+    if (result?.ok) {
+      linkPairError = null;
+      renderLinkStatus();
+      // Formats that failed for lack of pairing load now.
+      void scanActiveTab();
+      return;
+    }
+    linkPairError = result?.error || "Could not connect to the ThunderLoad app.";
+  } catch (error) {
+    linkPairError = nativeErrorMessage(error);
+  }
+  renderLinkStatus();
+}
+async function refreshLinkStatus() {
+  try {
+    const result = await sendMessageTimeout({ type: "LINK_STATUS" }, 10000);
+    if (result?.status) linkStatus = result.status;
+    if (Array.isArray(result?.jobs)) linkJobs = result.jobs;
+  } catch (_) { /* The native note below still reports honestly. */ }
+  renderLinkStatus();
+  renderLinkJobs();
+  return linkStatus;
+}
+// Active downloads from the app, with live progress, speed, time
+// left and working pause/cancel. Rendered into its own section
+// so a progress tick never rebuilds the source list under it.
+function renderLinkJobs() {
+  if (!linkJobsEl) return;
+  // Bounded the same way the background bounds its broadcast:
+  // active jobs plus failures from the last day, capped, so a
+  // long app history never renders row after row here.
+  const shown = globalThis.ThunderLink?.visibleLinkJobs
+    ? ThunderLink.visibleLinkJobs(linkJobs || [], Date.now())
+    : (linkJobs || []).filter((job) =>
+      job && (job.state === "Downloading" || job.state === "Paused" || job.state === "Queued")).slice(0, 8);
+  linkJobsEl.hidden = !shown.length;
+  linkJobsEl.replaceChildren();
+  for (const job of shown) {
+    const row = el("div", "link-job");
+    row.append(el("div", "link-job-name", job.name || "Download"));
+    const percent = typeof job.percent === "number"
+      ? job.percent
+      : (typeof job.total === "number" && job.total > 0 && typeof job.downloaded === "number"
+        ? (job.downloaded * 100) / job.total
+        : null);
+    if (percent !== null && Number.isFinite(percent)) {
+      const bar = el("div", "link-job-bar");
+      const fill = el("div", "link-job-fill");
+      fill.style.width = Math.max(0, Math.min(100, Math.round(percent))) + "%";
+      bar.append(fill);
+      row.append(bar);
+    }
+    const meta = el("div", "link-job-meta");
+    meta.append(el("span", "link-job-text",
+      globalThis.ThunderLink ? ThunderLink.jobProgressText(job, job.speedBps) : (job.state || "")));
+    if (job.state === "Downloading" || job.state === "Paused" || job.state === "Queued") {
+      const actions = el("span", "link-job-actions");
+      const toggle = el("button", "download-btn", job.state === "Paused" ? "Resume" : "Pause");
+      toggle.addEventListener("click", () => { void controlLinkJob(job.id, job.state === "Paused" ? "resume" : "pause", toggle); });
+      const cancel = el("button", "download-btn", "Cancel");
+      cancel.addEventListener("click", () => { void controlLinkJob(job.id, "cancel", cancel); });
+      actions.append(toggle, cancel);
+      meta.append(actions);
+    }
+    row.append(meta);
+    linkJobsEl.append(row);
+  }
+}
+async function controlLinkJob(jobId, action, button) {
+  if (button) button.disabled = true;
+  try {
+    const result = await sendMessageTimeout({ type: "LINK_JOB_CONTROL", jobId, action }, 20000);
+    if (!result?.ok) showToast(result?.error || "The ThunderLoad app could not do that.");
+  } catch (error) {
+    showToast(nativeErrorMessage(error));
+  } finally {
+    if (button) button.disabled = false;
+    void refreshLinkStatus();
+  }
 }
 
 // Slice 6: subtitle tracks the engine surfaced for the first variant
@@ -721,8 +868,9 @@ async function startYtDlpVariant(variant) {
       ? variant.representationId + "+" + variant.audioRepresentationId
       : variant.representationId);
   const filename = ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4";
-  // X7: background waits 30 s for a native call; 45 s here.
-  const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 45000);
+  // X7: background waits 30 s for the start call; 120 s here
+  // because a first download may pair first (Allow prompt, 60 s).
+  const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 120000);
   if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start this download."));
   return { ok: true, message: result.message || "Download started in ThunderLoad." };
 }
@@ -849,7 +997,7 @@ async function downloadOne(source) {
   // host returns the clear "app not connected" error pointing at
   // the desktop app's Settings → Browser connection step.
   try {
-    const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl });
+    const inspected = await requestNative("video.inspect", { url: source.url, referer: pageUrl }, true);
     if (!inspected?.ok) throw new Error(nativeErrorMessage(inspected?.error || "Could not inspect this media source."));
     const variants = (inspected.data?.variants || []).filter((item) => item?.downloadable && item?.url);
     variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
@@ -1059,7 +1207,7 @@ async function startVariant(variant, source, action) {
     audioRepresentationId: variant.audioRepresentationId || "",
     // Slice 6: a live row records the stream as it arrives.
     live: !!(variant.isLive || variant.is_live)
-  });
+  }, true);
   if (!result?.ok) throw new Error(nativeErrorMessage(result?.error || "Could not start the selected quality."));
   return { ok: true, message: "Downloading " + (variant.quality || "media") + " in ThunderLoad." };
 }
@@ -1088,6 +1236,18 @@ async function scanActiveTab() {
   rescanBtn.disabled = true;
   sourceList.replaceChildren(el("div", "empty", "Scanning this tab…"));
   try {
+    // ThunderLink first: when the app answers, its status line
+    // is the truth and the native ping (and its note) would only
+    // describe the fallback that is not in use.
+    const link = await refreshLinkStatus();
+    if (run !== scanRun) return;
+    const linkAnswers = link && (link.state === "connected" || link.state === "pairing-needed" || link.state === "pairing");
+    if (linkAnswers) {
+      clearPingWaiting();
+      nativePermissionGranted = true;
+      nativeReconnecting = false;
+      nativeFailureCause = null;
+    } else {
     // The desktop connection is the permission AND a host that
     // answers: the permission alone does not prove the app is
     // reachable, so a failed ping keeps the note up and the user
@@ -1103,7 +1263,7 @@ async function scanActiveTab() {
     if (nativePermissionGranted) {
       try {
         const ping = await pingNative();
-        if (ping?.ok) { nativeReconnecting = false; nativeFailureCause = null; }
+        if (ping?.ok) { nativeReconnecting = false; nativeFailureCause = null; nativePingOk = true; }
         else if (ping?.timedOut) notePingWaiting();
         else { clearPingWaiting(); nativePermissionGranted = false; nativeReconnecting = true; nativeFailureCause = ping?.cause || null; }
       } catch (error) {
@@ -1116,6 +1276,8 @@ async function scanActiveTab() {
       clearPingWaiting();
       nativeReconnecting = false;
       nativeFailureCause = null;
+    }
+    renderLinkStatus();
     }
     if (run !== scanRun) return;
     // X7: the scan injects a script, waits 250 ms, then pulls
@@ -1284,7 +1446,16 @@ api.runtime.onMessage.addListener((message) => {
       }
     }
   }
-  if (message?.type === "NATIVE_DISCONNECTED") showToast("Engine disconnected");
+  if (message?.type === "LINK_STATUS_CHANGED" || message?.type === "LINK_JOBS") {
+    if (message.status) linkStatus = message.status;
+    if (Array.isArray(message.jobs)) linkJobs = message.jobs;
+    if (linkStatus?.state === "connected") linkPairError = null;
+    renderLinkStatus();
+    renderLinkJobs();
+  }
+  // The native host dying only matters when a native job died
+  // with it; link downloads keep running in the app.
+  if (message?.type === "NATIVE_DISCONNECTED" && message.hasNativeJobs) showToast("Engine disconnected");
   if (message?.type === "CONTEXT_DOWNLOAD_RESULT" && !message.result?.ok) showToast(message.result?.error || "Download failed");
 });
 loadInterceptToggle();
