@@ -229,5 +229,133 @@ const refusedStart = await stubClient(async () => { throw new TypeError("Failed 
   .requestMapped("download.start", ThunderLink.mapNativeActionToLink("download.start", { url: "https://x.test/f.mp4" }), 1000);
 check("refused start stays app-not-running", refusedStart.cause, "app-not-running");
 
+// Slice 3: the Open ThunderLoad button and its bounded poll.
+// The button shows only when nothing is answering; every other
+// state already has its own next step (Connect, the connected
+// line, or downloads working through the old native host).
+check("open app url is the bare open URL", ThunderLink.OPEN_APP_URL, "thunderload://open");
+for (const state of ["connected", "pairing", "pairing-needed", "native-fallback", "checking", "", null, undefined]) {
+  check("open button hidden for " + String(state), ThunderLink.shouldShowOpenAppButton(state), false);
+}
+check("open button shown when nothing answers", ThunderLink.shouldShowOpenAppButton("app-not-running"), true);
+// The native-answering case end to end: health silent, native
+// host answering is native-fallback, and the button stays hidden.
+check("native answering hides open button",
+  ThunderLink.shouldShowOpenAppButton(
+    ThunderLink.linkStatusFrom({ healthOk: false, hasToken: false, pairing: false, nativeOk: true }).state),
+  false);
+check("nothing answering shows open button",
+  ThunderLink.shouldShowOpenAppButton(
+    ThunderLink.linkStatusFrom({ healthOk: false, hasToken: false, pairing: false, nativeOk: false }).state),
+  true);
+for (const state of ["connected", "pairing-needed", "pairing", "native-fallback"]) {
+  check("answering state " + state, ThunderLink.isAppAnsweringState(state), true);
+}
+for (const state of ["app-not-running", "checking", "", null]) {
+  check("silent state " + String(state), ThunderLink.isAppAnsweringState(state), false);
+}
+
+// Polling with a hand-run clock: no real waiting, exact bounds.
+function fakeClock() {
+  let at = 0;
+  return {
+    now: () => at,
+    sleep: async (ms) => { at += ms; },
+    elapsed: () => at
+  };
+}
+// The app answers on the third poll: the poll stops there and
+// reports the flipped status, well inside the bound.
+{
+  const clock = fakeClock();
+  const answers = ["app-not-running", "app-not-running", "pairing-needed"];
+  let calls = 0;
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => ({ state: answers[Math.min(calls++, answers.length - 1)] }),
+    now: clock.now, sleep: clock.sleep
+  });
+  check("poll flips to pairing-needed", [result.found, result.status.state, result.polls], [true, "pairing-needed", 3]);
+  check("poll flip wait is two intervals", clock.elapsed(), 2 * ThunderLink.OPEN_APP_POLL_INTERVAL_MS);
+}
+// Already connected (token stored) flips on the first poll.
+{
+  const clock = fakeClock();
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => ({ state: "connected" }),
+    now: clock.now, sleep: clock.sleep
+  });
+  check("poll flips to connected at once", [result.found, result.status.state, result.polls, clock.elapsed()],
+    [true, "connected", 1, 0]);
+}
+// The native host answering mid-poll also stops it: something is
+// answering, so the button's job is done either way.
+{
+  const clock = fakeClock();
+  const answers = ["app-not-running", "native-fallback"];
+  let calls = 0;
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => ({ state: answers[Math.min(calls++, answers.length - 1)] }),
+    now: clock.now, sleep: clock.sleep
+  });
+  check("poll stops on native fallback", [result.found, result.status.state, result.polls], [true, "native-fallback", 2]);
+}
+// Nothing ever answers: the poll gives up at the timeout bound,
+// never loops forever, and the last status is still
+// app-not-running so the UI returns to the Open button.
+{
+  const clock = fakeClock();
+  let calls = 0;
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => { calls += 1; return { state: "app-not-running" }; },
+    now: clock.now, sleep: clock.sleep
+  });
+  check("poll timeout not found", [result.found, result.status.state], [false, "app-not-running"]);
+  check("poll timeout waits exactly the bound", clock.elapsed(), ThunderLink.OPEN_APP_POLL_TIMEOUT_MS);
+  check("poll timeout count is bounded",
+    result.polls, ThunderLink.OPEN_APP_POLL_TIMEOUT_MS / ThunderLink.OPEN_APP_POLL_INTERVAL_MS + 1);
+  check("poll timeout calls match polls", calls, result.polls);
+}
+// A slow check cannot stretch the bound: each check eating 10 s
+// of the 30 s budget still ends the poll at the deadline.
+{
+  const clock = fakeClock();
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => { await clock.sleep(10000); return { state: "app-not-running" }; },
+    now: clock.now, sleep: clock.sleep
+  });
+  check("slow checks stay bounded", [result.found, result.polls], [false, 3]);
+  check("slow checks end at the deadline", clock.elapsed() <= ThunderLink.OPEN_APP_POLL_TIMEOUT_MS + 10000, true);
+}
+// No auto-pair: the poll only ever calls the status read it was
+// given. Wired the way the background wires it (status refresh
+// only), a pairing call is impossible; this pins that contract by
+// counting every transport call the poll can reach.
+{
+  const clock = fakeClock();
+  const transportCalls = [];
+  const client = ThunderLink.createLinkClient({
+    fetchFn: async (url) => {
+      transportCalls.push(url);
+      return { status: 200, json: async () => ({ app: "ThunderLoad", version: "1", protocol: 1, pairedBrowsers: 0, pairingRequired: true }) };
+    },
+    WebSocketCtor: null, storage: memStorage,
+    browserLabel: async () => "Chrome", extensionVersion: () => "0.0.0"
+  });
+  const result = await ThunderLink.pollForApp({
+    checkStatus: async () => {
+      const health = await client.health();
+      return ThunderLink.linkStatusFrom({
+        healthOk: health.ok, hasToken: await client.hasToken(),
+        pairing: client.isPairing(), nativeOk: false
+      });
+    },
+    now: clock.now, sleep: clock.sleep
+  });
+  check("poll reaches pairing-needed without pairing", [result.found, result.status.state], [true, "pairing-needed"]);
+  check("poll only read health, never paired",
+    transportCalls.every((url) => url.endsWith("/v1/health")), true);
+  check("poll made at least one health read", transportCalls.length >= 1, true);
+}
+
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

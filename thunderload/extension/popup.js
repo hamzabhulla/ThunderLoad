@@ -346,33 +346,101 @@ const linkJobsEl = document.getElementById("linkJobs");
 let linkStatus = null;
 let linkJobs = [];
 let linkPairError = null;
+// Slice 3: the Open ThunderLoad tap. linkOpening covers the
+// bounded poll after the protocol attempt; linkOpenError is the
+// plain failure line when the app never answered.
+let linkOpening = false;
+let linkOpenError = null;
 function renderLinkStatus() {
   if (!linkStatusEl) return;
   linkStatusEl.replaceChildren();
   if (!linkStatus) return;
-  // The background cannot tell "app closed, native host fine"
-  // from "nothing there" without pinging the host; the popup's
-  // own ping result makes that call here, so the line always
-  // names the path downloads will actually take.
+  // The background already pings the native host (cached) when
+  // the app is silent, so its status normally says
+  // native-fallback itself; the popup's own ping result is the
+  // second proof here, so the line always names the path
+  // downloads will actually take.
   let state = linkStatus.state;
   if (state === "app-not-running" && nativePingOk && !nativeReconnecting && !nativeWaiting) {
     state = "native-fallback";
   }
+  // Something answering ends the opening state: the flip the
+  // poll was waiting for has landed.
+  if (state !== "app-not-running") {
+    linkOpening = false;
+    linkOpenError = null;
+  }
   linkStatusEl.className = "link-status " + state;
   linkStatusEl.append(el("span", "link-dot"));
-  const text = linkPairError && state === "pairing-needed"
+  let text = linkPairError && state === "pairing-needed"
     ? linkPairError
     : (globalThis.ThunderLink?.LINK_STATUS_TEXT[state] || linkStatus.text || "");
+  if (state === "app-not-running" && linkOpening) {
+    text = globalThis.ThunderLink?.OPEN_APP_OPENING_TEXT || "Opening ThunderLoad…";
+  } else if (state === "app-not-running" && linkOpenError) {
+    text = linkOpenError;
+  }
   linkStatusEl.append(el("span", "link-text", text));
   if (state === "pairing-needed") {
     const button = el("button", "download-btn", "Connect");
     button.addEventListener("click", () => { void connectLink(button); });
     linkStatusEl.append(button);
-  } else if (state === "app-not-running" || state === "native-fallback") {
+  } else if (globalThis.ThunderLink?.shouldShowOpenAppButton(state)) {
+    // Nothing is answering: one tap fires thunderload://open and
+    // the background polls until the app answers or the bound
+    // runs out. When the native host answers the state above is
+    // native-fallback instead, and this button never shows.
+    const button = el("button", "download-btn", "Open ThunderLoad");
+    button.disabled = linkOpening;
+    button.addEventListener("click", () => { void openLinkApp(button); });
+    linkStatusEl.append(button);
+  } else if (state === "native-fallback") {
     const button = el("button", "download-btn", "Check again");
     button.addEventListener("click", () => { void scanActiveTab(); });
     linkStatusEl.append(button);
   }
+}
+// Fires the registered thunderload:// protocol from this page
+// context. An anchor click is the attempt every browser treats
+// as a user-gesture external-protocol navigation: Chrome shows
+// its open-app confirmation, and with no handler registered the
+// popup simply stays. The URL is the bare open URL; it carries
+// no download and no arguments.
+function attemptOpenAppProtocol() {
+  const url = globalThis.ThunderLink?.OPEN_APP_URL || "thunderload://open";
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.style.display = "none";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+}
+async function openLinkApp(button) {
+  if (linkOpening) return;
+  linkOpening = true;
+  linkOpenError = null;
+  if (button) button.disabled = true;
+  renderLinkStatus();
+  attemptOpenAppProtocol();
+  try {
+    // The background poll is bounded at about 30 s; 40 s here so
+    // its settled answer wins. The status flip itself arrives
+    // earlier over LINK_STATUS_CHANGED, so this popup updates
+    // without reopening; pairing still needs the Connect tap.
+    const result = await sendMessageTimeout({ type: "LINK_OPEN_APP" }, 40000);
+    if (result?.status) linkStatus = result.status;
+    if (Array.isArray(result?.jobs)) { linkJobs = result.jobs; renderLinkJobs(); }
+    if (!result?.ok) {
+      linkOpenError = result?.error
+        || globalThis.ThunderLink?.OPEN_APP_FAILED_TEXT
+        || "ThunderLoad did not start. Open the app yourself, then check again.";
+    }
+  } catch (_) {
+    linkOpenError = globalThis.ThunderLink?.OPEN_APP_FAILED_TEXT
+      || "ThunderLoad did not start. Open the app yourself, then check again.";
+  }
+  linkOpening = false;
+  renderLinkStatus();
 }
 async function connectLink(button) {
   if (button) button.disabled = true;
