@@ -11,6 +11,15 @@ if (!globalThis.ThunderLink && typeof importScripts === "function") {
 }
 const ThunderLink = globalThis.ThunderLink || null;
 let nativePort = null;
+// Whether the old native host answered recently, for the status
+// line: app silent plus host answering is native-fallback, and
+// the Open ThunderLoad button only shows when neither answers.
+// Any ok reply from the host proves it; a disconnect clears it.
+// nativeHostAnswering below refreshes it with a bounded ping
+// when it is stale, cached so status checks and the open-app
+// poll never turn into a ping storm.
+let nativePingCache = { at: 0, ok: false };
+let nativePingInFlight = null;
 // nativeMessaging is a required permission (manifest.json), so a
 // worker always starts with it granted: there is no worker that
 // started before the permission was present, and no stale worker
@@ -302,6 +311,7 @@ function ensureNativePort() {
     // one — there is nothing in the frame to match on.
     if (message && message.id && pendingRequests.has(message.id)) {
       const resolve = pendingRequests.get(message.id);
+      if (message.ok) nativePingCache = { at: Date.now(), ok: true };
       pendingRequests.delete(message.id);
       clearTimeout(pendingRequestTimers.get(message.id));
       pendingRequestTimers.delete(message.id);
@@ -312,6 +322,7 @@ function ensureNativePort() {
   });
   nativePort.onDisconnect.addListener(() => {
     nativePort = null;
+    nativePingCache = { at: 0, ok: false };
     const disconnectError = api.runtime.lastError?.message || "Native host disconnected";
     // Only native jobs die with the host. A link job keeps
     // downloading in the app, so it keeps its tracking entries
@@ -610,13 +621,42 @@ async function refreshLinkHealth(force = false) {
   linkHealthCache = { at: Date.now(), ok: health.ok, version: health.version || "" };
   return linkHealthCache;
 }
-// Recomputes the status the popup and panel show. nativeOk is
-// only known to callers that pinged the native host; without it a
-// silent app reads as app-not-running and the popup upgrades the
-// line to the native-fallback wording when its own ping answers.
-async function refreshLinkStatus({ force = false, nativeOk = false } = {}) {
+// Whether the old native host is answering, from the cache
+// above. A stale cache earns one bounded ping (2 s: a missing
+// host disconnects at once, a present one answers fast, and a
+// hung one must not stall the status line); concurrent callers
+// share that ping, and the answer is cached for 5 s either
+// way. So the 1 s open-app poll pings the host at most once
+// per 5 s, and a panel that just opened learns native-fallback
+// from the background instead of having to prove it itself
+// before the Open button can stay hidden. The ping only reads:
+// it never pairs and never starts a download.
+async function nativeHostAnswering() {
+  if (Date.now() - nativePingCache.at < 5000) return nativePingCache.ok;
+  if (nativePingInFlight) return nativePingInFlight;
+  nativePingInFlight = requestNative("ping", {}, 2000)
+    .then((result) => {
+      nativePingCache = { at: Date.now(), ok: !!result?.ok };
+      return nativePingCache.ok;
+    })
+    .catch(() => {
+      nativePingCache = { at: Date.now(), ok: false };
+      return false;
+    })
+    .finally(() => { nativePingInFlight = null; });
+  return nativePingInFlight;
+}
+// Recomputes the status the popup and panel show. When the app
+// does not answer, the native host is asked (cached, above) so
+// a working old connection reads as native-fallback here, in
+// the one place both surfaces take their status from, instead
+// of app-not-running until a surface proves it locally. That
+// is also what lets the open-app poll stop on native-fallback:
+// something is already answering, so there is nothing to open.
+async function refreshLinkStatus({ force = false } = {}) {
   if (!linkClient) return linkStatusCache;
   const health = await refreshLinkHealth(force);
+  const nativeOk = health.ok ? false : await nativeHostAnswering();
   const hasToken = await linkClient.hasToken();
   linkTokenKnown = hasToken;
   const next = ThunderLink.linkStatusFrom({
@@ -716,6 +756,29 @@ async function pairLink() {
     await refreshLinkStatus({ force: true });
   }
   return { ...result, status: linkStatusCache };
+}
+// Slice 3: the Open ThunderLoad tap. The popup or panel fires
+// thunderload://open itself (only a page context can attempt an
+// external protocol; a service worker cannot), then asks here
+// for the bounded health poll. The poll lives in the background
+// so the status flip broadcasts to the popup and every panel
+// even if the popup closes while the app window comes forward,
+// and so a second tap joins the same poll instead of starting
+// another. It only reads status: pairing still needs the
+// Connect or Download tap, never this poll.
+let openAppPoll = null;
+function pollForOpenedApp() {
+  if (openAppPoll) return openAppPoll;
+  openAppPoll = ThunderLink.pollForApp({
+    checkStatus: () => refreshLinkStatus({ force: true })
+  }).then((result) => {
+    // The last word either way, even when the state never
+    // changed: a popup or panel waiting on the flip re-renders
+    // from this broadcast instead of sitting on "Opening".
+    broadcastLinkStatus();
+    return { ok: result.found, status: linkStatusCache, jobs: linkJobsList() };
+  }).finally(() => { openAppPoll = null; });
+  return openAppPoll;
 }
 // A declined, timed-out or cooling-down pairing must not block
 // a download the old native host could still do: that one action
@@ -1415,6 +1478,29 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     pairLink().then((result) => {
       sendResponse({ ok: result.ok, error: result.error || null, cause: result.cause || null, status: result.status, jobs: linkJobsList() });
     }).catch((error) => sendResponse({ ok: false, error: error?.message || String(error), status: linkStatusCache }));
+    return true;
+  }
+  // The Open ThunderLoad button: the caller already attempted
+  // thunderload://open from its page context; this runs the
+  // bounded poll and answers with the settled status. The held
+  // response also keeps the worker alive for the poll's life.
+  if (message?.type === "LINK_OPEN_APP") {
+    if (!linkClient || !ThunderLink) {
+      sendResponse({ ok: false, error: ThunderLink ? ThunderLink.OPEN_APP_FAILED_TEXT : "ThunderLoad did not start.", status: linkStatusCache });
+      return false;
+    }
+    pollForOpenedApp().then((result) => {
+      sendResponse({
+        ok: result.ok,
+        error: result.ok ? null : ThunderLink.OPEN_APP_FAILED_TEXT,
+        status: result.status,
+        jobs: result.jobs
+      });
+    }).catch((error) => sendResponse({
+      ok: false,
+      error: ThunderLink.OPEN_APP_FAILED_TEXT,
+      status: linkStatusCache
+    }));
     return true;
   }
   if (message?.type === "LINK_JOB_CONTROL") {

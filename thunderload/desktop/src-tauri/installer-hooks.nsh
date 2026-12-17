@@ -1,6 +1,6 @@
 ; ThunderLoad NSIS installer hooks (Tauri `bundle.windows.nsis.installerHooks`).
 ;
-; Two jobs live here:
+; Three jobs live here:
 ;
 ; 1. The uninstall choice page. When ThunderLoad is uninstalled from
 ;    Windows, the uninstaller asks what to remove: just the app, or the
@@ -11,7 +11,23 @@
 ;    update uninstalls never show the page at all, so an upgrade or a
 ;    scripted uninstall can never wipe the components by accident.
 ;
-; 2. NSIS_HOOK_PREUNINSTALL carries out the choice. It runs BEFORE any
+; 2. The thunderload:// protocol registration (Slice 3), so the
+;    browser extension can open the closed app with one click.
+;    NSIS_HOOK_POSTINSTALL writes the per-user HKCU classes key
+;    pointing at the installed exe; no admin rights are involved,
+;    matching the currentUser install mode. The deep-link
+;    config in tauri.conf.json also makes the bundler template
+;    register the protocol on Windows; POSTINSTALL runs after
+;    the template's own registry writes, so the values below
+;    are the ones that stand, and they must name the real
+;    installed exe. NSIS_HOOK_POSTUNINSTALL removes the key
+;    on a real uninstall (both options, silent included) but
+;    not on an update, where the new installer is about to
+;    rewrite it. Post, not pre: an uninstall that aborts
+;    before the files go must leave the registration in place
+;    with the app it points at.
+;
+; 3. NSIS_HOOK_PREUNINSTALL carries out the choice. It runs BEFORE any
 ;    files are removed, so the bundled unregister script is still on
 ;    disk. The hook never aborts the uninstall: a failing component
 ;    removal still lets the uninstall finish - a leftover file is
@@ -48,9 +64,10 @@
 ; before this hooks file, and it is the only way to read /P and /UPDATE
 ; off the command line without the template's $PassiveMode/$UpdateMode
 ; variables, which are declared after this file is included. The
-; NSIS_HOOK_PREUNINSTALL macro below is the exception in the other
-; direction: it is expanded inside Section Uninstall, after every
-; template variable is declared, so it may read $UpdateMode and
+; NSIS_HOOK_PREUNINSTALL and NSIS_HOOK_POSTUNINSTALL macros below
+; are the exception in the other direction: they are expanded
+; inside Section Uninstall, after every template variable is
+; declared, so they may read $UpdateMode and
 ; $DeleteAppDataCheckboxState.
 
 ; 0 = remove just the app (the safe default - pre-selected on the page,
@@ -106,6 +123,27 @@ Function un.LeaveThunderloadRemoveChoice
   StrCpy $ThunderloadRemoveAll 1
 FunctionEnd
 
+!macro NSIS_HOOK_POSTINSTALL
+  ; thunderload:// for this user only. The command passes the
+  ; whole URL as one quoted argument; the app accepts only the
+  ; bare URL and thunderload://open, and ignores everything
+  ; else, so a crafted link cannot start a download or pass
+  ; shell arguments. The installed exe is
+  ; thunderload-desktop.exe: that is the Cargo package name in
+  ; src-tauri/Cargo.toml, with no [[bin]] rename and no
+  ; mainBinaryName in tauri.conf.json, so Tauri installs the
+  ; cargo output binary under its own name. productName
+  ; (ThunderLoad) names the installer and the install folder,
+  ; not the exe. The deep-link config makes the template
+  ; register this same protocol; POSTINSTALL runs after the
+  ; template's registry writes, so these values overwrite
+  ; the template's and are the ones that stand.
+  WriteRegStr HKCU "Software\Classes\thunderload" "" "URL:ThunderLoad Protocol"
+  WriteRegStr HKCU "Software\Classes\thunderload" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\thunderload\DefaultIcon" "" '"$INSTDIR\thunderload-desktop.exe",0'
+  WriteRegStr HKCU "Software\Classes\thunderload\shell\open\command" "" '"$INSTDIR\thunderload-desktop.exe" "%1"'
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   ; Update and silent uninstalls never remove components (belt and
   ; braces on top of the page never showing for them).
@@ -153,4 +191,21 @@ FunctionEnd
   ; app data stay exactly as they are. The template's own uninstall
   ; still removes the app files, shortcuts and registry entries.
   thunderload_hook_done:
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; The protocol registration goes with the app on a real
+  ; uninstall, whichever option was chosen, silent included: a
+  ; leftover handler would point at a deleted exe. This runs
+  ; after the template has removed the files, registry keys
+  ; and shortcuts, so an uninstall that aborts earlier leaves
+  ; the app and its registration together instead of stranding
+  ; a working app with no handler. An update keeps the key,
+  ; because the new installer's POSTINSTALL rewrites the same
+  ; values moments later, so it is never missing in between.
+  ; DeleteRegKey on a missing key is a no-op and never aborts
+  ; the uninstall.
+  StrCmp $UpdateMode "1" thunderload_hook_keep_protocol
+  DeleteRegKey HKCU "Software\Classes\thunderload"
+  thunderload_hook_keep_protocol:
 !macroend

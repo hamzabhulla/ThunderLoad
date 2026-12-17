@@ -24,6 +24,13 @@
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["thunderload"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis", "deb", "appimage", "dmg"],

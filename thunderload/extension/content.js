@@ -233,6 +233,8 @@
       '.p-progress-text{margin-top:6px;color:#aebdce;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
       '.p-progress-actions{display:flex;gap:6px;margin-top:8px}',
       '.p-link-status{flex:none;margin-bottom:10px;color:#aebdce;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
+      '.p-open-app{pointer-events:auto;display:block;width:100%;min-height:30px;margin-top:8px;padding:0 12px;border:1px solid #30d158;border-radius:8px;background:transparent;color:#7ee2a0;font:600 12px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer}',
+      '.p-open-app:disabled{opacity:.5;cursor:wait}',
       '.p-empty{padding:8px;color:#8b9eb2;font:10px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}',
       '.p-other{margin-top:10px;border-top:1px solid #1e293b;padding-top:8px}',
       '.p-other summary{list-style:none;color:#aebdce;font:600 11px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer}',
@@ -362,14 +364,34 @@
     }
     return panelLinkStatus;
   }
+  // Slice 3: the Open ThunderLoad tap in the panel. The opening
+  // flag covers the background's bounded poll after the protocol
+  // attempt; the error is the plain failure line when the app
+  // never answered. link.js owns the same strings for the popup;
+  // the panel cannot load link.js, so they are mirrored here.
+  let panelLinkOpening = false;
+  let panelLinkOpenError = "";
+  // The state the line shows: when the app does not answer but
+  // the old host does, the state is native-fallback and the
+  // Open button stays hidden because downloads already work
+  // the old way. The background's cached native ping normally
+  // reports that itself; a native inspect in this tab proving
+  // the host works is the second proof.
+  function panelLinkEffectiveState() {
+    if (!panelLinkStatus) return "";
+    let state = panelLinkStatus.state;
+    if (state === "app-not-running" && nativeEverConnected && !nativeDisconnected) state = "native-fallback";
+    return state;
+  }
   // The line itself: one plain sentence naming the connection
   // state. When the app does not answer but a native inspect
   // already proved the old host works, the line says so instead
   // of claiming nothing is connected.
   function panelLinkStatusText() {
     if (!panelLinkStatus) return "";
-    let state = panelLinkStatus.state;
-    if (state === "app-not-running" && nativeEverConnected && !nativeDisconnected) state = "native-fallback";
+    const state = panelLinkEffectiveState();
+    if (state === "app-not-running" && panelLinkOpening) return "Opening ThunderLoad…";
+    if (state === "app-not-running" && panelLinkOpenError) return panelLinkOpenError;
     const lines = {
       connected: "Connected to the ThunderLoad app.",
       pairing: "Check the ThunderLoad app and tap Allow.",
@@ -379,6 +401,56 @@
       checking: "Checking the ThunderLoad app…"
     };
     return lines[state] || panelLinkStatus.text || "";
+  }
+  // Fires the registered thunderload:// protocol from the page
+  // context. An anchor click is the attempt every browser treats
+  // as a user-gesture external-protocol navigation: Chrome shows
+  // its open-app confirmation, and with no handler registered
+  // the page simply stays. The URL is the bare open URL; it
+  // carries no download and no arguments.
+  function attemptOpenAppProtocol(container) {
+    const anchor = document.createElement("a");
+    anchor.href = "thunderload://open";
+    anchor.style.display = "none";
+    (container || document.body).append(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+  async function openPanelApp(button) {
+    if (panelLinkOpening) return;
+    panelLinkOpening = true;
+    panelLinkOpenError = "";
+    if (button) button.disabled = true;
+    updatePanelLinkStatus();
+    attemptOpenAppProtocol(panelEl());
+    try {
+      // The background poll is bounded at about 30 s; 40 s here
+      // so its settled answer wins. The status flip itself
+      // arrives earlier over LINK_STATUS_CHANGED, so this panel
+      // updates without reopening; pairing still needs the
+      // Connect tap.
+      const result = await sendMessageTimeout({ type: "LINK_OPEN_APP" }, 40000);
+      if (result?.status) {
+        panelLinkStatus = result.status;
+        panelLinkStatusAt = Date.now();
+      }
+      if (!result?.ok) {
+        panelLinkOpenError = result?.error
+          || "ThunderLoad did not start. Open the app yourself, then check again.";
+      }
+    } catch (_) {
+      panelLinkOpenError = "ThunderLoad did not start. Open the app yourself, then check again.";
+    }
+    panelLinkOpening = false;
+    updatePanelLinkStatus();
+    // The Connect button's presence follows the status: re-render
+    // the open panel so a flipped pairing-needed state gains it
+    // without reopening, the same as a status broadcast does.
+    if (isPanelOpen()) {
+      if (panelKind === "direct") renderPanel();
+      else if (panelKind === "ytdlp") renderYtDlpPanel();
+      else if (panelKind === "empty") renderEmptyPanel();
+    }
   }
   function updatePanelLinkStatus() {
     const panel = panelEl();
@@ -396,7 +468,30 @@
       else if (anchor) panel.append(line);
       else panel.prepend(line);
     }
-    line.textContent = text;
+    // Something answering ends the opening state: the flip the
+    // poll was waiting for has landed.
+    const state = panelLinkEffectiveState();
+    if (state !== "app-not-running") {
+      panelLinkOpening = false;
+      panelLinkOpenError = "";
+    }
+    line.replaceChildren();
+    const span = document.createElement("span");
+    span.textContent = text;
+    line.append(span);
+    // Nothing is answering: one tap opens the app. When the
+    // native host answers the state is native-fallback and this
+    // button never shows; connected and pairing-needed have
+    // their own next steps.
+    if (state === "app-not-running") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "p-open-app";
+      button.textContent = "Open ThunderLoad";
+      button.disabled = panelLinkOpening;
+      button.addEventListener("click", () => { void openPanelApp(button); });
+      line.append(button);
+    }
   }
 
   // M3: the connect button is only for a disconnected panel. The

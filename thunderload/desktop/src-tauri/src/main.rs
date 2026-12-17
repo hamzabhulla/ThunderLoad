@@ -4844,8 +4844,57 @@ async fn link_pairing_decision(id: String, allow: bool) -> Result<(), String> {
     }
 }
 
+/// Slice 3: the thunderload:// protocol. The installer registers
+/// it so the browser extension can open the closed app with one
+/// click. Only the bare URL and thunderload://open mean
+/// anything, and all they mean is "come forward": no download
+/// URL, no arguments, no shell text is ever read from a protocol
+/// launch, so a crafted link from any web page can do nothing
+/// beyond showing the window. Scheme and host are matched
+/// case-insensitively, the way browsers normalize them.
+fn is_open_protocol_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "thunderload://" | "thunderload://open" | "thunderload://open/"
+    )
+}
+
+fn is_protocol_url(value: &str) -> bool {
+    value.trim().to_ascii_lowercase().starts_with("thunderload:")
+}
+
+/// Whether a second launch should bring the running window
+/// forward. A bare or open protocol URL does. A launch with no
+/// protocol URL at all (shortcut, scheduled wake) keeps the
+/// long-standing focus behavior. A protocol URL with any other
+/// path, query or payload is ignored completely: it does not
+/// focus, start a download, or reach any other code. On a fresh
+/// launch the window simply opens as usual and the argument is
+/// never read, so an unknown protocol path is equally inert.
+fn protocol_launch_focuses(argv: &[String]) -> bool {
+    let mut saw_protocol = false;
+    for arg in argv.iter().skip(1) {
+        if is_open_protocol_url(arg) {
+            return true;
+        }
+        if is_protocol_url(arg) {
+            saw_protocol = true;
+        }
+    }
+    !saw_protocol
+}
+
+fn bring_main_window_forward(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         // C7: one running instance. A second launch (scheduled wake,
@@ -4853,10 +4902,13 @@ fn main() {
         // off to the instance already running instead of opening a
         // second window with its own queue — the running window is
         // shown and focused.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Slice 3: a thunderload://open launch lands here
+            // when the app is already running; it focuses this
+            // instance and never starts a second window or link
+            // server. Unknown protocol paths are ignored.
+            if protocol_launch_focuses(&argv) {
+                bring_main_window_forward(app);
             }
         }))
         .setup(|app| {
@@ -4958,8 +5010,88 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, get_native_downloads, control_native_download, dismiss_native_download, handover_native_download, handover_silent_native_download, register_native_host, check_native_host, discover_native_host_ids, unregister_native_host, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, get_link_status, revoke_link_browser, link_pairing_decision])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
+    app.run(|_app_handle, _event| {
+        // Slice 3, macOS: protocol URLs arrive as an Opened
+        // event, not as a launch argument. Only the bare and
+        // open URLs bring the window forward; anything else is
+        // ignored, exactly as on Windows and Linux.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            if urls.iter().any(|url| is_open_protocol_url(url.as_str())) {
+                bring_main_window_forward(_app_handle);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::{is_open_protocol_url, is_protocol_url, protocol_launch_focuses};
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn bare_and_open_urls_are_the_only_open_urls() {
+        assert!(is_open_protocol_url("thunderload://"));
+        assert!(is_open_protocol_url("thunderload://open"));
+        assert!(is_open_protocol_url("thunderload://open/"));
+        assert!(is_open_protocol_url("ThunderLoad://OPEN"));
+        assert!(is_open_protocol_url("  thunderload://open  "));
+    }
+
+    #[test]
+    fn every_other_protocol_shape_is_not_an_open_url() {
+        for value in [
+            "thunderload://download?url=https://example.com/file.mp4",
+            "thunderload://open?url=https://example.com/file.mp4",
+            "thunderload://open/extra",
+            "thunderload://openx",
+            "thunderload:open",
+            "thunderload:",
+            "thunderload://open --shell-arg",
+            "https://example.com/",
+            "",
+        ] {
+            assert!(!is_open_protocol_url(value), "{value}");
+        }
+        assert!(is_protocol_url("thunderload://download?url=x"));
+        assert!(!is_protocol_url("https://example.com/"));
+    }
+
+    #[test]
+    fn second_launch_focus_rules() {
+        // No protocol URL: the long-standing relaunch focus.
+        assert!(protocol_launch_focuses(&argv(&["ThunderLoad.exe"])));
+        assert!(protocol_launch_focuses(&argv(&[])));
+        // The extension's open click focuses the running app.
+        assert!(protocol_launch_focuses(&argv(&[
+            "ThunderLoad.exe",
+            "thunderload://open"
+        ])));
+        assert!(protocol_launch_focuses(&argv(&[
+            "ThunderLoad.exe",
+            "thunderload://"
+        ])));
+        // Unknown protocol paths are ignored, payload and all.
+        assert!(!protocol_launch_focuses(&argv(&[
+            "ThunderLoad.exe",
+            "thunderload://download?url=https://example.com/file.mp4"
+        ])));
+        assert!(!protocol_launch_focuses(&argv(&[
+            "ThunderLoad.exe",
+            "thunderload://open?next=calc.exe"
+        ])));
+        // A genuine open URL beside junk still only focuses.
+        assert!(protocol_launch_focuses(&argv(&[
+            "ThunderLoad.exe",
+            "thunderload://download?url=x",
+            "thunderload://open"
+        ])));
+    }
 }
 
 #[cfg(test)]

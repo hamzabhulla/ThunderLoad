@@ -98,6 +98,62 @@
     return { state: "app-not-running", path: "none" };
   }
 
+  // Slice 3: opening the closed app from the extension. The
+  // installer registers thunderload:// for the app, and the bare
+  // open URL is the only one this extension ever fires: it carries
+  // no download, no arguments, nothing for the app to act on
+  // beyond coming forward. The button shows only when nothing is
+  // answering (app-not-running). When the old native host answers,
+  // downloads already work the old way and the button stays
+  // hidden; when the app answers, Connect or the connected line
+  // is the next step, not Open.
+  const OPEN_APP_URL = "thunderload://open";
+  const OPEN_APP_POLL_INTERVAL_MS = 1000;
+  const OPEN_APP_POLL_TIMEOUT_MS = 30000;
+  const OPEN_APP_FAILED_TEXT = "ThunderLoad did not start. Open the app yourself, then check again.";
+  const OPEN_APP_OPENING_TEXT = "Opening ThunderLoad…";
+  function shouldShowOpenAppButton(state) {
+    return state === "app-not-running";
+  }
+  // A status that proves something is answering, so the open-app
+  // poll can stop: the app itself (connected, pairing-needed, or
+  // a pairing already in flight) or the old native host.
+  function isAppAnsweringState(state) {
+    return state === "connected" || state === "pairing-needed"
+      || state === "pairing" || state === "native-fallback";
+  }
+  // Bounded health polling after the Open tap. checkStatus is the
+  // caller's status read (the background's refresh, which reads
+  // health, the stored token, and a cached native-host ping; it
+  // never pairs, so opening the app cannot trigger an Allow
+  // prompt nobody asked for).
+  // Polls once at once, then every intervalMs, and gives up at
+  // timeoutMs: the deadline is checked before every sleep, so the
+  // total wait stays bounded even if a check itself is slow.
+  // now and sleep are injected so tests run the clock by hand.
+  async function pollForApp({
+    checkStatus,
+    intervalMs = OPEN_APP_POLL_INTERVAL_MS,
+    timeoutMs = OPEN_APP_POLL_TIMEOUT_MS,
+    now = () => Date.now(),
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  } = {}) {
+    const startedAt = now();
+    let polls = 0;
+    let status = null;
+    for (;;) {
+      status = await checkStatus();
+      polls += 1;
+      if (status && isAppAnsweringState(status.state)) {
+        return { found: true, status, polls };
+      }
+      const elapsed = now() - startedAt;
+      if (elapsed >= timeoutMs) break;
+      await sleep(Math.min(intervalMs, timeoutMs - elapsed));
+    }
+    return { found: false, status, polls };
+  }
+
   function cleanOptional(value) {
     return typeof value === "string" && value.trim() ? value : undefined;
   }
@@ -724,6 +780,14 @@
     detectBrowserLabel,
     choosePath,
     linkStatusFrom,
+    OPEN_APP_URL,
+    OPEN_APP_POLL_INTERVAL_MS,
+    OPEN_APP_POLL_TIMEOUT_MS,
+    OPEN_APP_FAILED_TEXT,
+    OPEN_APP_OPENING_TEXT,
+    shouldShowOpenAppButton,
+    isAppAnsweringState,
+    pollForApp,
     mapNativeActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,
