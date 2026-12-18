@@ -46,9 +46,6 @@ jobs:
         # packager only needs the extension sources, so it can run first.
         shell: pwsh
         run: .\thunderload\scripts\package-extensions.ps1
-      - name: Build native host required by Tauri resources
-        working-directory: thunderload
-        run: cargo build --release -p thunderload-host
       - name: Check Rust workspace
         working-directory: thunderload
         run: cargo check --workspace
@@ -70,7 +67,6 @@ jobs:
           name: ThunderLoad-preview-${{ github.sha }}
           path: |
             thunderload/target/release/bundle/nsis/*.exe
-            thunderload/target/release/thunderload-host.exe
             thunderload/dist/extensions/*.zip
             thunderload/dist/extensions/*.xpi
           if-no-files-found: error
@@ -102,10 +98,6 @@ jobs:
         # Same packages as the Windows PowerShell step, via the
         # cross-platform Node packager (same contents and layout).
         run: node thunderload/scripts/package-extensions.mjs
-      - name: Build native host required by Tauri resources
-        working-directory: thunderload
-        run: |
-          cargo build --release -p thunderload-host
       - name: Check Rust workspace
         working-directory: thunderload
         run: cargo check --workspace
@@ -128,7 +120,6 @@ jobs:
           path: |
             thunderload/target/release/bundle/deb/*.deb
             thunderload/target/release/bundle/appimage/*.AppImage
-            thunderload/target/release/thunderload-host
             thunderload/dist/extensions/*.zip
             thunderload/dist/extensions/*.xpi
           if-no-files-found: error
@@ -154,10 +145,6 @@ jobs:
           node thunderload/scripts/validate-extension.mjs
       - name: Package browser extensions
         run: node thunderload/scripts/package-extensions.mjs
-      - name: Build native host required by Tauri resources
-        working-directory: thunderload
-        run: |
-          cargo build --release -p thunderload-host
       - name: Check Rust workspace
         working-directory: thunderload
         run: cargo check --workspace
@@ -179,7 +166,6 @@ jobs:
           name: ThunderLoad-preview-macos-${{ github.sha }}
           path: |
             thunderload/target/release/bundle/dmg/*.dmg
-            thunderload/target/release/thunderload-host
             thunderload/dist/extensions/*.zip
             thunderload/dist/extensions/*.xpi
           if-no-files-found: error
