@@ -2989,8 +2989,8 @@ pub async fn download_url_resumable(
 /// segment fetchers use it too (Slice 4), so direct files and media
 /// segments all run at the same concurrency unless the caller passes an
 /// explicit count. The desktop Settings value (Slice 7b) overrides it
-/// for desktop downloads; the native host passes this default (it has
-/// no settings channel). Do not add a second setting here.
+/// for desktop downloads; browser-started downloads use this
+/// default. Do not add a second setting here.
 pub const DEFAULT_RESUMABLE_CONNECTIONS: usize = 8;
 
 /// Minimum object size for the segmented checkpointed path, mirroring the

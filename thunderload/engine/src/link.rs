@@ -3,12 +3,9 @@
 //!
 //! The desktop app runs this server bound to 127.0.0.1 only. The
 //! extension talks to it directly over HTTP and WebSocket, so there
-//! is no native messaging host, no per-browser registry manifest and
-//! no extension ID to copy: an unpacked extension in any Chromium
-//! browser or Firefox connects the same way. This replaces the old
-//! extension -> native host -> .native-jobs files -> 1.5s polling
-//! path, whose file handoff caused the handover, dismiss and
-//! staleness bug class.
+//! is no per-browser registry manifest and no extension ID to copy:
+//! an unpacked extension in any Chromium browser or Firefox
+//! connects the same way.
 //!
 //! Pairing is one click: the first time an extension asks to pair,
 //! the desktop app shows an Allow prompt naming the browser. Allow
@@ -100,12 +97,11 @@ pub struct PairingRequest {
     pub extension_version: String,
 }
 
-/// Inspect request, mirroring the native host's two inspect
-/// actions: kind "video" lists adaptive variants for a media URL,
-/// kind "ytdlp" lists yt-dlp formats for a page URL. The session
-/// bundle (browser cookies) is passed through untouched; the host
-/// validates it against the URL exactly like the native host did.
-/// It is never logged.
+/// Inspect request: kind "video" lists adaptive variants for a
+/// media URL, kind "ytdlp" lists yt-dlp formats for a page URL.
+/// The session bundle (browser cookies) is passed through
+/// untouched; the host validates it against the URL. It is never
+/// logged.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectRequest {
@@ -155,8 +151,107 @@ pub struct DownloadRequest {
     pub audio_representation_id: Option<String>,
     #[serde(default)]
     pub connections: Option<usize>,
+    /// HLS master playlist URL when `url` is the picked variant's
+    /// media playlist. The host resolves the master with the
+    /// selection so the picked audio rendition is kept.
+    #[serde(default)]
+    pub master_url: Option<String>,
+    /// Live HLS recording. Only valid for kind "hls": the engine
+    /// polls the live playlist and appends segments as they arrive.
+    #[serde(default)]
+    pub live: bool,
     #[serde(default)]
     pub session: Option<Value>,
+}
+
+/// HLS subtitle playlist download: a one-shot that assembles the
+/// subtitle segments into one .vtt file and returns its path.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitlesRequest {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub playlist_url: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub session: Option<Value>,
+}
+
+impl SubtitlesRequest {
+    pub fn target_url(&self) -> &str {
+        match self.playlist_url.as_deref() {
+            Some(playlist) if !playlist.trim().is_empty() => playlist,
+            _ => &self.url,
+        }
+    }
+}
+
+impl std::fmt::Debug for SubtitlesRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitlesRequest")
+            .field("url", &self.target_url())
+            .field("session", &self.session.as_ref().map(|_| "[redacted]"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One yt-dlp tool action. `tool` is the wire id ("ytdlp" or
+/// "deno") for ensure; the status and update actions ignore it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRequest {
+    #[serde(default)]
+    pub tool: String,
+}
+
+/// A host failure in the shape the extension renders: `error` is
+/// the plain label, `detail` (when present) is the raw underlying
+/// cause capped by the engine, and `tools_missing` names the
+/// yt-dlp tools the user still has to download, when that is the
+/// cause. Mirrors the error shape the extension already handles.
+#[derive(Debug, Clone, Default)]
+pub struct LinkError {
+    pub error: String,
+    pub detail: Option<String>,
+    pub tools_missing: Vec<String>,
+}
+
+impl LinkError {
+    pub fn new(error: impl Into<String>) -> Self {
+        Self { error: error.into(), detail: None, tools_missing: Vec::new() }
+    }
+
+    /// One engine failure in this shape: the plain label, the raw
+    /// cause in detail, and the missing tool names when a yt-dlp
+    /// tool still has to be downloaded.
+    pub fn from_engine_error(error: &anyhow::Error) -> Self {
+        Self {
+            error: crate::session::error_text(error),
+            detail: crate::session::error_detail(error),
+            tools_missing: error
+                .downcast_ref::<crate::ytdlp::ToolsMissing>()
+                .map(|missing| {
+                    missing.tools.iter().map(|tool| tool.id().to_string()).collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl From<String> for LinkError {
+    fn from(error: String) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<&str> for LinkError {
+    fn from(error: &str) -> Self {
+        Self::new(error)
+    }
 }
 
 impl DownloadRequest {
@@ -213,13 +308,22 @@ pub trait LinkHost: Send + Sync {
     fn approve_pairing(&self, request: PairingRequest) -> LinkFuture<'_, bool>;
     /// Run an inspect and return the JSON payload the extension
     /// expects (variants, and title/generic for yt-dlp).
-    fn inspect(&self, request: InspectRequest) -> LinkFuture<'_, Result<Value, String>>;
+    fn inspect(&self, request: InspectRequest) -> LinkFuture<'_, Result<Value, LinkError>>;
     /// Start a download and return its job id.
-    fn start_download(&self, request: DownloadRequest) -> LinkFuture<'_, Result<String, String>>;
+    fn start_download(&self, request: DownloadRequest) -> LinkFuture<'_, Result<String, LinkError>>;
+    /// Download one HLS subtitle playlist; returns the saved path.
+    fn download_subtitles(&self, request: SubtitlesRequest) -> LinkFuture<'_, Result<String, LinkError>>;
+    /// yt-dlp and Deno presence, as { ytdlp, deno, toolsDir }.
+    fn tools_status(&self) -> LinkFuture<'_, Result<Value, LinkError>>;
+    /// Download one missing tool on demand; returns its path.
+    /// Progress streams as ytdlp-tool-progress events.
+    fn ensure_tool(&self, request: ToolRequest) -> LinkFuture<'_, Result<Value, LinkError>>;
+    /// Update yt-dlp to the latest release; returns { message }.
+    fn check_tool_update(&self) -> LinkFuture<'_, Result<Value, LinkError>>;
     /// Current jobs as a JSON array, session material stripped.
     fn list_jobs(&self) -> LinkFuture<'_, Value>;
     /// Pause, cancel or resume one job.
-    fn control_job(&self, job_id: String, action: JobAction) -> LinkFuture<'_, Result<(), String>>;
+    fn control_job(&self, job_id: String, action: JobAction) -> LinkFuture<'_, Result<(), LinkError>>;
 }
 
 /// Server configuration. Port 0 asks the OS for a free port and
@@ -633,6 +737,17 @@ impl HttpResponse {
             body: json!({ "ok": false, "code": code, "error": message }),
         }
     }
+
+    fn link_error(status: u16, code: &str, error: &LinkError) -> Self {
+        let mut body = json!({ "ok": false, "code": code, "error": error.error });
+        if let Some(detail) = &error.detail {
+            body["detail"] = json!(detail);
+        }
+        if !error.tools_missing.is_empty() {
+            body["toolsMissing"] = json!(error.tools_missing);
+        }
+        Self { status, body }
+    }
 }
 
 async fn write_response(stream: &mut TcpStream, response: HttpResponse) -> io::Result<()> {
@@ -826,7 +941,7 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
             }
             match state.host.inspect(inspect).await {
                 Ok(data) => HttpResponse::ok(json!({ "ok": true, "data": data })),
-                Err(error) => HttpResponse::error(500, "inspect_failed", &error),
+                Err(error) => HttpResponse::link_error(500, "inspect_failed", &error),
             }
         }
         ("POST", "/v1/download") => {
@@ -842,7 +957,61 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
             }
             match state.host.start_download(download).await {
                 Ok(job_id) => HttpResponse::ok(json!({ "ok": true, "jobId": job_id })),
-                Err(error) => HttpResponse::error(500, "download_failed", &error),
+                Err(error) => HttpResponse::link_error(500, "download_failed", &error),
+            }
+        }
+        ("POST", "/v1/subtitles") => {
+            if let Err(response) = authenticate(&request, state) {
+                return response;
+            }
+            let subtitles: SubtitlesRequest = match parse_body(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            if !is_http_url(subtitles.target_url()) {
+                return HttpResponse::error(
+                    400,
+                    "invalid_request",
+                    "Only HTTP and HTTPS subtitle playlist URLs are supported",
+                );
+            }
+            match state.host.download_subtitles(subtitles).await {
+                Ok(path) => HttpResponse::ok(json!({ "ok": true, "data": { "path": path } })),
+                Err(error) => HttpResponse::link_error(500, "subtitles_failed", &error),
+            }
+        }
+        ("GET", "/v1/tools/status") => {
+            if let Err(response) = authenticate(&request, state) {
+                return response;
+            }
+            match state.host.tools_status().await {
+                Ok(data) => HttpResponse::ok(json!({ "ok": true, "data": data })),
+                Err(error) => HttpResponse::link_error(500, "tools_status_failed", &error),
+            }
+        }
+        ("POST", "/v1/tools/ensure") => {
+            if let Err(response) = authenticate(&request, state) {
+                return response;
+            }
+            let tool: ToolRequest = match parse_body(&request) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            if !matches!(tool.tool.as_str(), "ytdlp" | "yt-dlp" | "deno") {
+                return HttpResponse::error(400, "invalid_request", "Unknown tool");
+            }
+            match state.host.ensure_tool(tool).await {
+                Ok(data) => HttpResponse::ok(json!({ "ok": true, "data": data })),
+                Err(error) => HttpResponse::link_error(500, "ensure_tool_failed", &error),
+            }
+        }
+        ("POST", "/v1/tools/check-update") => {
+            if let Err(response) = authenticate(&request, state) {
+                return response;
+            }
+            match state.host.check_tool_update().await {
+                Ok(data) => HttpResponse::ok(json!({ "ok": true, "data": data })),
+                Err(error) => HttpResponse::link_error(500, "check_update_failed", &error),
             }
         }
         ("GET", "/v1/jobs") => {
@@ -868,7 +1037,7 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
             }
             match state.host.control_job(job_id.to_string(), action).await {
                 Ok(()) => HttpResponse::ok(json!({ "ok": true })),
-                Err(error) => HttpResponse::error(500, "control_failed", &error),
+                Err(error) => HttpResponse::link_error(500, "control_failed", &error),
             }
         }
         ("GET", "/v1/events") => HttpResponse::error(
@@ -879,7 +1048,9 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
         _ => {
             let known = matches!(
                 request.path.as_str(),
-                "/v1/health" | "/v1/pair" | "/v1/inspect" | "/v1/download" | "/v1/jobs" | "/v1/events"
+                "/v1/health" | "/v1/pair" | "/v1/inspect" | "/v1/download" | "/v1/subtitles"
+                    | "/v1/tools/status" | "/v1/tools/ensure" | "/v1/tools/check-update"
+                    | "/v1/jobs" | "/v1/events"
             ) || request.path.starts_with("/v1/jobs/");
             if known {
                 HttpResponse::error(405, "method_not_allowed", "That method is not supported here")
@@ -938,6 +1109,14 @@ fn validate_download(request: &DownloadRequest) -> Result<(), String> {
     }
     if !is_http_url(request.target_url()) {
         return Err("Only HTTP and HTTPS download URLs are supported".to_string());
+    }
+    if let Some(master) = request.master_url.as_deref() {
+        if !master.trim().is_empty() && !is_http_url(master) {
+            return Err("Only HTTP and HTTPS playlist URLs are supported".to_string());
+        }
+    }
+    if request.live && request.kind != "hls" {
+        return Err("Only an HLS stream can be recorded live".to_string());
     }
     if request.kind == "ytdlp" {
         let selector = request.format_selector.as_deref().unwrap_or_default().trim();
@@ -1235,9 +1414,17 @@ mod tests {
             })
         }
 
-        fn inspect(&self, request: InspectRequest) -> LinkFuture<'_, Result<Value, String>> {
+        fn inspect(&self, request: InspectRequest) -> LinkFuture<'_, Result<Value, LinkError>> {
             self.record(format!("inspect:{}:{}", request.kind, request.url));
+            let fail = request.url.contains("inspect-fail");
             Box::pin(async move {
+                if fail {
+                    return Err(LinkError {
+                        error: "This page needs a login".to_string(),
+                        detail: Some("HTTP 403 from the page".to_string()),
+                        tools_missing: Vec::new(),
+                    });
+                }
                 Ok(json!({ "variants": [{ "kind": "hls", "quality": "720p" }] }))
             })
         }
@@ -1245,14 +1432,51 @@ mod tests {
         fn start_download(
             &self,
             request: DownloadRequest,
-        ) -> LinkFuture<'_, Result<String, String>> {
+        ) -> LinkFuture<'_, Result<String, LinkError>> {
             self.record(format!(
-                "download:{}:{}:{}",
+                "download:{}:{}:{}:live={}:master={}",
                 request.kind,
                 request.target_url(),
-                request.format_selector.as_deref().unwrap_or_default()
+                request.format_selector.as_deref().unwrap_or_default(),
+                request.live,
+                request.master_url.as_deref().unwrap_or_default()
             ));
-            Box::pin(async move { Ok("job-123".to_string()) })
+            let fail = request.target_url().contains("start-fail");
+            Box::pin(async move {
+                if fail {
+                    return Err(LinkError {
+                        error: "Missing download helper: yt-dlp".to_string(),
+                        detail: Some("yt-dlp is not in the tools folder".to_string()),
+                        tools_missing: vec!["ytdlp".to_string()],
+                    });
+                }
+                Ok("job-123".to_string())
+            })
+        }
+
+        fn download_subtitles(
+            &self,
+            request: SubtitlesRequest,
+        ) -> LinkFuture<'_, Result<String, LinkError>> {
+            self.record(format!("subtitles:{}", request.target_url()));
+            Box::pin(async move { Ok("/downloads/subtitles.vtt".to_string()) })
+        }
+
+        fn tools_status(&self) -> LinkFuture<'_, Result<Value, LinkError>> {
+            self.record("tools-status".to_string());
+            Box::pin(async move {
+                Ok(json!({ "ytdlp": { "present": true }, "deno": { "present": false }, "toolsDir": "/tools" }))
+            })
+        }
+
+        fn ensure_tool(&self, request: ToolRequest) -> LinkFuture<'_, Result<Value, LinkError>> {
+            self.record(format!("ensure-tool:{}", request.tool));
+            Box::pin(async move { Ok(json!({ "tool": request.tool, "path": "/tools/tool" })) })
+        }
+
+        fn check_tool_update(&self) -> LinkFuture<'_, Result<Value, LinkError>> {
+            self.record("check-update".to_string());
+            Box::pin(async move { Ok(json!({ "message": "yt-dlp is up to date" })) })
         }
 
         fn list_jobs(&self) -> LinkFuture<'_, Value> {
@@ -1264,7 +1488,7 @@ mod tests {
             &self,
             job_id: String,
             action: JobAction,
-        ) -> LinkFuture<'_, Result<(), String>> {
+        ) -> LinkFuture<'_, Result<(), LinkError>> {
             self.record(format!("control:{job_id}:{action:?}"));
             Box::pin(async move { Ok(()) })
         }
@@ -1401,7 +1625,7 @@ mod tests {
                 "pair:Chrome".to_string(),
                 "jobs".to_string(),
                 "inspect:ytdlp:https://www.youtube.com/watch?v=abc".to_string(),
-                "download:ytdlp:https://www.youtube.com/watch?v=abc:628+251-drc/best".to_string(),
+                "download:ytdlp:https://www.youtube.com/watch?v=abc:628+251-drc/best:live=false:master=".to_string(),
                 "control:job-123:Pause".to_string(),
             ]
         );
@@ -1752,4 +1976,189 @@ mod tests {
         assert_eq!(status, 400, "duplicate Host is refused");
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn subtitles_and_tool_actions_route_to_host() {
+        let (handle, host, dir) = start(ApproveMode::Allow).await;
+        let token = pair(handle.port()).await;
+        let auth = format!("Authorization: Bearer {token}\r\n");
+
+        // Unauthenticated calls are refused before the host sees them.
+        let (status, _body) = http(handle.port(), &get("/v1/tools/status", "")).await;
+        assert_eq!(status, 401);
+        let (status, _body) = http(
+            handle.port(),
+            &post("/v1/subtitles", &json!({ "url": "https://example.com/subs.m3u8" }), ""),
+        )
+        .await;
+        assert_eq!(status, 401);
+        let (status, _body) = http(
+            handle.port(),
+            &post("/v1/tools/ensure", &json!({ "tool": "ytdlp" }), ""),
+        )
+        .await;
+        assert_eq!(status, 401);
+        let (status, _body) = http(
+            handle.port(),
+            &post("/v1/tools/check-update", &json!({}), ""),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        let (status, body) = http(
+            handle.port(),
+            &post(
+                "/v1/subtitles",
+                &json!({ "playlistUrl": "https://example.com/subs.m3u8", "filename": "en.vtt" }),
+                &auth,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["path"], "/downloads/subtitles.vtt");
+
+        let (status, body) = http(handle.port(), &get("/v1/tools/status", &auth)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["ytdlp"]["present"], true);
+        assert_eq!(body["data"]["toolsDir"], "/tools");
+
+        let (status, body) = http(
+            handle.port(),
+            &post("/v1/tools/ensure", &json!({ "tool": "deno" }), &auth),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["tool"], "deno");
+
+        let (status, body) = http(
+            handle.port(),
+            &post("/v1/tools/check-update", &json!({}), &auth),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["message"], "yt-dlp is up to date");
+
+        // Validation: unknown tool and a non-http subtitle URL.
+        let (status, body) = http(
+            handle.port(),
+            &post("/v1/tools/ensure", &json!({ "tool": "ffmpeg" }), &auth),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "Unknown tool");
+        let (status, _body) = http(
+            handle.port(),
+            &post("/v1/subtitles", &json!({ "url": "file:///etc/passwd" }), &auth),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let calls = host.calls();
+        assert!(calls.iter().any(|call| call == "subtitles:https://example.com/subs.m3u8"));
+        assert!(calls.iter().any(|call| call == "tools-status"));
+        assert!(calls.iter().any(|call| call == "ensure-tool:deno"));
+        assert!(calls.iter().any(|call| call == "check-update"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn live_flag_and_inspect_error_detail() {
+        let (handle, host, dir) = start(ApproveMode::Allow).await;
+        let token = pair(handle.port()).await;
+        let auth = format!("Authorization: Bearer {token}\r\n");
+
+        let (status, _body) = http(
+            handle.port(),
+            &post(
+                "/v1/download",
+                &json!({
+                    "kind": "hls",
+                    "url": "https://example.com/variant.m3u8",
+                    "masterUrl": "https://example.com/master.m3u8",
+                    "live": true,
+                    "filename": "stream.ts"
+                }),
+                &auth,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(host.calls().iter().any(|call| {
+            call == "download:hls:https://example.com/variant.m3u8::live=true:master=https://example.com/master.m3u8"
+        }));
+
+        // Live on a non-HLS kind is refused, never silently dropped.
+        let (status, _body) = http(
+            handle.port(),
+            &post(
+                "/v1/download",
+                &json!({ "kind": "direct", "url": "https://example.com/file.bin", "live": true }),
+                &auth,
+            ),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Inspect failures carry the detail beside the plain label.
+        let (status, body) = http(
+            handle.port(),
+            &post(
+                "/v1/inspect",
+                &json!({ "kind": "video", "url": "https://example.com/inspect-fail.m3u8" }),
+                &auth,
+            ),
+        )
+        .await;
+        assert_eq!(status, 500);
+        assert_eq!(body["error"], "This page needs a login");
+        assert_eq!(body["detail"], "HTTP 403 from the page");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn link_error_from_engine_error_carries_detail_and_tools_missing() {
+        let missing = anyhow::Error::new(crate::ytdlp::ToolsMissing {
+            tools: vec![crate::ytdlp::YtDlpTool::YtDlp],
+        });
+        let error = LinkError::from_engine_error(&missing);
+        assert_eq!(error.tools_missing, vec!["ytdlp".to_string()]);
+        assert!(error.error.contains("yt-dlp"), "label names the tool: {}", error.error);
+
+        let chained = anyhow::anyhow!("dns lookup failed").context("Could not start");
+        let error = LinkError::from_engine_error(&chained);
+        assert_eq!(error.error, "Could not start");
+        assert_eq!(error.detail.as_deref(), Some("dns lookup failed"));
+        assert!(error.tools_missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_start_error_carries_detail_and_tools_missing() {
+        let (handle, _host, dir) = start(ApproveMode::Allow).await;
+        let token = pair(handle.port()).await;
+        let auth = format!("Authorization: Bearer {token}\r\n");
+
+        // A start that fails before spawning (the tool vanished
+        // after the inspect) answers with the same error shape an
+        // inspect failure uses, so the extension can show the
+        // consent UI instead of a plain label.
+        let (status, body) = http(
+            handle.port(),
+            &post(
+                "/v1/download",
+                &json!({
+                    "kind": "ytdlp",
+                    "url": "https://example.com/start-fail",
+                    "formatSelector": "best",
+                    "filename": "video.mp4"
+                }),
+                &auth,
+            ),
+        )
+        .await;
+        assert_eq!(status, 500);
+        assert_eq!(body["error"], "Missing download helper: yt-dlp");
+        assert_eq!(body["detail"], "yt-dlp is not in the tools folder");
+        assert_eq!(body["toolsMissing"], json!(["ytdlp"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

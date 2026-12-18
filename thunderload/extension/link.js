@@ -1,20 +1,17 @@
 // ThunderLink client: the extension side of the direct connection
-// to the desktop app (engine link.rs, Slice 1). The app listens on
+// to the desktop app (engine link.rs). The app listens on
 // 127.0.0.1:47823; this module talks to it over HTTP and a
 // WebSocket, pairs once with an Allow prompt in the app, and then
-// carries inspect, download and job control with the pairing
-// token. When nothing answers on the port (old app version, or the
-// app is closed) the background keeps using the native messaging
-// host exactly as before; the choice logic lives here so it can be
-// tested on its own (link.test.mjs).
+// carries inspect, download, subtitles, yt-dlp tool actions and
+// job control with the pairing token. The choice logic lives here
+// so it can be tested on its own (link.test.mjs).
 //
 // This file is loaded three ways: importScripts in the Chrome
 // service worker, a background script before background.js in
 // Firefox, and a plain script tag in the popup. It attaches one
 // namespace, globalThis.ThunderLink, and touches no extension API
 // itself: fetch, WebSocket and storage are injected by the caller,
-// which is also how the Node tests drive it against the real
-// server.
+// which is also how the Node tests drive it.
 (() => {
   "use strict";
 
@@ -37,7 +34,6 @@
     pairing: "Check the ThunderLoad app and tap Allow.",
     "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
     "app-not-running": "ThunderLoad app is not running. Open the app, then check again.",
-    "native-fallback": "Using the old native connection. Open the ThunderLoad app for the direct connection.",
     checking: "Checking the ThunderLoad app…"
   };
 
@@ -66,35 +62,31 @@
     return "Browser";
   }
 
-  // Which transport one action takes. The link is preferred
-  // whenever the app answers its health check. Pairing only starts
-  // from a user action (a Download tap, the Connect button), never
-  // from an automatic inspect or an intercepted download retry:
-  // an Allow dialog nobody asked for would train the user to tap
-  // Allow blindly. Automatic actions without a token keep using
-  // the native host during the transition, so nothing regresses
-  // before the first pairing. Actions the link server does not
-  // carry (tool downloads, HLS subtitles, live recording) always
-  // stay on the native host; mapNativeActionToLink returns null
-  // for those and the caller passes linkSupported=false.
+  // Whether one action can run, and how. The link carries every
+  // engine action whenever the app answers its health check.
+  // Pairing only starts from a user action (a Download tap, the
+  // Connect button), never from an automatic inspect or an
+  // intercepted download retry: an Allow dialog nobody asked for
+  // would train the user to tap Allow blindly. An automatic
+  // action without a token reports pairing-needed instead of
+  // starting anything, and a silent app reports app-not-running;
+  // both are plain states the caller renders, never a silent
+  // fallback to another transport.
   function choosePath({ healthOk, hasToken, userInitiated, linkSupported }) {
-    if (!linkSupported) return "native";
-    if (!healthOk) return "native";
+    if (!linkSupported) return "unsupported";
+    if (!healthOk) return "app-not-running";
     if (hasToken) return "link";
-    return userInitiated ? "pair-then-link" : "native";
+    return userInitiated ? "pair-then-link" : "pairing-needed";
   }
 
   // The status the UI shows, from the last health answer and the
   // token state. Health pairingRequired only says no browser has
   // paired yet; this browser's own token is what counts here, so
-  // the flag is not an input. nativeOk is whether the old native
-  // host answered its ping; it only matters when the app does not
-  // answer, to say honestly that downloads still work the old way.
-  function linkStatusFrom({ healthOk, hasToken, pairing, nativeOk }) {
+  // the flag is not an input.
+  function linkStatusFrom({ healthOk, hasToken, pairing }) {
     if (pairing) return { state: "pairing", path: "link" };
     if (healthOk && hasToken) return { state: "connected", path: "link" };
     if (healthOk) return { state: "pairing-needed", path: "link" };
-    if (nativeOk) return { state: "native-fallback", path: "native" };
     return { state: "app-not-running", path: "none" };
   }
 
@@ -103,10 +95,8 @@
   // open URL is the only one this extension ever fires: it carries
   // no download, no arguments, nothing for the app to act on
   // beyond coming forward. The button shows only when nothing is
-  // answering (app-not-running). When the old native host answers,
-  // downloads already work the old way and the button stays
-  // hidden; when the app answers, Connect or the connected line
-  // is the next step, not Open.
+  // answering (app-not-running). When the app answers, Connect
+  // or the connected line is the next step, not Open.
   const OPEN_APP_URL = "thunderload://open";
   const OPEN_APP_POLL_INTERVAL_MS = 1000;
   const OPEN_APP_POLL_TIMEOUT_MS = 30000;
@@ -115,16 +105,16 @@
   function shouldShowOpenAppButton(state) {
     return state === "app-not-running";
   }
-  // A status that proves something is answering, so the open-app
-  // poll can stop: the app itself (connected, pairing-needed, or
-  // a pairing already in flight) or the old native host.
+  // A status that proves the app is answering, so the open-app
+  // poll can stop: connected, pairing-needed, or a pairing
+  // already in flight.
   function isAppAnsweringState(state) {
     return state === "connected" || state === "pairing-needed"
-      || state === "pairing" || state === "native-fallback";
+      || state === "pairing";
   }
   // Bounded health polling after the Open tap. checkStatus is the
   // caller's status read (the background's refresh, which reads
-  // health, the stored token, and a cached native-host ping; it
+  // health and the stored token; it
   // never pairs, so opening the app cannot trigger an Allow
   // prompt nobody asked for).
   // Polls once at once, then every intervalMs, and gives up at
@@ -154,28 +144,45 @@
     return { found: false, status, polls };
   }
 
+  // How long the background waits for one engine action to answer.
+  // Most actions answer at once or start a job and return, so 30 s
+  // is generous and a start that outlives it keeps its
+  // outcome-unknown meaning. Two actions do the whole job inside
+  // the call: assembling a subtitle playlist segment by segment,
+  // and the yt-dlp self-update, which the engine itself allows
+  // 120 s. Those get 180 s, so the extension never reports the app
+  // stopped answering while the app is still working and a retry
+  // never starts a second copy of the same work.
+  const ENGINE_TIMEOUT_MS = 30000;
+  const LONG_ENGINE_TIMEOUT_MS = 180000;
+  function engineTimeoutMs(action) {
+    if (action === "hls.subtitles.download" || action === "ytdlp.check_update") {
+      return LONG_ENGINE_TIMEOUT_MS;
+    }
+    return ENGINE_TIMEOUT_MS;
+  }
+
   function cleanOptional(value) {
     return typeof value === "string" && value.trim() ? value : undefined;
   }
 
-  // Maps one native-host action onto the link API, or returns null
+  // Maps one engine action onto the link API, or returns null
   // when the link server has no endpoint for it. The payload is
-  // the exact object the background sends the native host today,
-  // session bundle included; the returned body matches the
-  // InspectRequest / DownloadRequest shapes in link.rs.
+  // the object the background builds for the action, session
+  // bundle included; the returned body matches the request
+  // shapes in link.rs.
   //
-  // HLS selection: the native payload carries the variant's media
+  // HLS selection: the payload carries the variant's media
   // playlist as url and the master playlist as masterUrl. The
   // desktop start command takes the master as url and the media
   // playlist URL as representationId (HLS variants have no
   // representation id of their own), so the mapping swaps them
   // into the fields the link host forwards. DASH is the same
   // shape: the manifest is masterUrl, the representation ids ride
-  // as sent. A live HLS row returns null: the link download
-  // request has no live flag and the host would start a VOD
-  // download of a live playlist, so live recording stays on the
-  // native host until the server grows the field.
-  function mapNativeActionToLink(action, payload = {}) {
+  // as sent. A live HLS row carries live: true plus the master
+  // playlist URL, so the app records the live window instead of
+  // starting a VOD download of a live playlist.
+  function mapActionToLink(action, payload = {}) {
     const session = payload.session || undefined;
     const referer = cleanOptional(payload.referer);
     switch (action) {
@@ -186,7 +193,6 @@
       case "download.start":
         return { method: "POST", path: "/v1/download", body: { kind: "direct", url: payload.url || "", filename: cleanOptional(payload.filename), referer, session } };
       case "video.download": {
-        if (payload.live) return null;
         const master = cleanOptional(payload.masterUrl);
         const media = cleanOptional(payload.url);
         return {
@@ -194,15 +200,35 @@
           path: "/v1/download",
           body: {
             kind: "hls",
-            url: master || payload.url || "",
+            url: payload.url || "",
+            masterUrl: master && media && master !== media ? master : undefined,
+            live: !!payload.live,
             filename: cleanOptional(payload.filename),
             referer,
-            representationId: master && media && master !== media ? media : cleanOptional(payload.representationId),
+            representationId: cleanOptional(payload.representationId),
             audioRepresentationId: cleanOptional(payload.audioRepresentationId),
             session
           }
         };
       }
+      case "hls.subtitles.download":
+        return {
+          method: "POST",
+          path: "/v1/subtitles",
+          body: {
+            url: payload.playlistUrl || payload.url || "",
+            playlistUrl: cleanOptional(payload.playlistUrl),
+            filename: cleanOptional(payload.filename),
+            referer,
+            session
+          }
+        };
+      case "ytdlp.tools_status":
+        return { method: "GET", path: "/v1/tools/status", body: undefined };
+      case "ytdlp.ensure_tool":
+        return { method: "POST", path: "/v1/tools/ensure", body: { tool: payload.tool || "" } };
+      case "ytdlp.check_update":
+        return { method: "POST", path: "/v1/tools/check-update", body: {} };
       case "dash.download": {
         const master = cleanOptional(payload.masterUrl);
         return {
@@ -236,21 +262,17 @@
           }
         };
       default:
-        // ping, hls.subtitles.download, ytdlp.ensure_tool,
-        // ytdlp.tools_status, ytdlp.check_update and anything
-        // unknown have no link endpoint yet.
+        // ping and anything unknown have no link endpoint.
         return null;
     }
   }
 
   // Turns a link HTTP answer into the reply shape the background
-  // already handles from the native host: { ok, data, error,
-  // detail, toolsMissing, cause }. Inspect data is identical on
-  // both transports ({ variants } or { title, variants, generic })
-  // except toolsMissing: the native host answers ok:false with
-  // toolsMissing beside the error, the link host answers ok:true
-  // with toolsMissing inside data. Normalizing here keeps every
-  // caller unchanged.
+  // handles: { ok, data, error, detail, toolsMissing, cause }.
+  // A missing yt-dlp tool arrives as an error carrying
+  // toolsMissing beside the label; an older app answered ok:true
+  // with toolsMissing inside data, and that shape is normalized
+  // to the same error reply here.
   function normalizeLinkReply(action, status, body) {
     if (body && body.ok) {
       if (action === "ytdlp.inspect" && body.data && Array.isArray(body.data.toolsMissing) && body.data.toolsMissing.length) {
@@ -264,13 +286,16 @@
       ? body.error
       : "The ThunderLoad app could not complete this request.";
     const cause = status === 401 || code === "unauthorized" ? "unauthorized" : code || "link-error";
-    return { ok: false, error: message, cause, status };
+    const reply = { ok: false, error: message, cause, status };
+    if (body && typeof body.detail === "string" && body.detail) reply.detail = body.detail;
+    if (body && Array.isArray(body.toolsMissing) && body.toolsMissing.length) reply.toolsMissing = body.toolsMissing;
+    return reply;
   }
 
   // Translates one /v1/events frame into the event shape the
-  // native host sends ({ event: "download.progress", jobId,
-  // progress }), so the popup and panel handlers work unchanged
-  // for both transports. Returns null for frames that are not job
+  // popup and panel handlers consume ({ event:
+  // "download.progress", jobId, progress }). Returns null for
+  // frames that are not job
   // events (auth-ok, auth-failed and resync are handled by the
   // client itself). The desktop progress payload carries
   // segments_done / segments_total in snake_case; both spellings
@@ -302,6 +327,16 @@
         return { event: "download.cancelled", jobId };
       case "download-paused":
         return { event: "download.paused", jobId };
+      case "ytdlp-tool-progress":
+        return {
+          event: "ytdlp.tool_progress",
+          tool: typeof frame.tool === "string" ? frame.tool : "ytdlp",
+          downloaded: typeof frame.downloaded === "number" ? frame.downloaded : null,
+          total: typeof frame.total === "number" ? frame.total : null,
+          percent: typeof frame.percent === "number" ? frame.percent : null,
+          speedBps: typeof frame.speedBps === "number" ? frame.speedBps : null,
+          etaSecs: typeof frame.etaSecs === "number" ? frame.etaSecs : null
+        };
       default:
         return null;
     }
@@ -366,37 +401,15 @@
     return shown.slice(0, Math.max(0, cap));
   }
 
-  // Pairing refusals that must not block the action: the user
-  // said no, nobody answered, a prompt is already up, or the
-  // server is cooling down after the last attempt. The action
-  // falls back to the native host for that one tap, exactly as
-  // it worked before the link existed, while the status line
-  // stays pairing-needed. Other pairing failures (the app
-  // stopped answering mid-pair) keep their own error.
+  // Pairing refusals: the user said no, nobody answered, a
+  // prompt is already up, or the server is cooling down after
+  // the last attempt. The action does not run, the status stays
+  // pairing-needed, and the next user tap offers pairing again.
   const PAIRING_REFUSAL_CAUSES = new Set([
     "pairing_denied", "pairing_timeout", "pairing_cooldown", "pairing_pending"
   ]);
   function isPairingRefusal(cause) {
     return PAIRING_REFUSAL_CAUSES.has(cause);
-  }
-  // Folds a pairing refusal and the native fallback reply into
-  // the one reply the caller sees. A native success stands on
-  // its own (path native, pairingCause kept for honesty); a
-  // native failure names both causes, so neither the declined
-  // pairing nor the dead native host is hidden. The caller
-  // passes the native error already plain-worded.
-  function pairingFallbackReply(paired, native) {
-    if (native && native.ok) return { ...native, path: "native", pairingCause: paired?.cause || null };
-    const pairingText = paired?.error || "Pairing with the ThunderLoad app did not complete.";
-    const nativeText = native?.error || "The old native connection did not answer.";
-    return {
-      ...(native || {}),
-      ok: false,
-      path: "native",
-      cause: native?.cause || "native-failed",
-      pairingCause: paired?.cause || null,
-      error: pairingText + " The old native connection also failed: " + nativeText
-    };
   }
 
   // Speed from two downloaded-byte samples. Returns null when the
@@ -571,9 +584,10 @@
         return { ok: false };
       }
       // A protocol this build does not speak is not the link:
-      // the native host carries the action instead of speaking
-      // a dialect neither side agreed on. A missing protocol
-      // field is tolerated; the server has always sent it.
+      // speaking a dialect neither side agreed on would fail
+      // worse than reporting the app as not answering. A missing
+      // protocol field is tolerated; the server has always
+      // sent it.
       if (typeof result.body.protocol === "number" && result.body.protocol !== 1) {
         return { ok: false };
       }
@@ -788,14 +802,16 @@
     shouldShowOpenAppButton,
     isAppAnsweringState,
     pollForApp,
-    mapNativeActionToLink,
+    ENGINE_TIMEOUT_MS,
+    LONG_ENGINE_TIMEOUT_MS,
+    engineTimeoutMs,
+    mapActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,
     applyEventToJob,
     isActiveJob,
     visibleLinkJobs,
     isPairingRefusal,
-    pairingFallbackReply,
     speedFromSamples,
     formatBytes,
     formatSpeed,

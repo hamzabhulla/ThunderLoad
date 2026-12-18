@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "native-host", "desktop/src-tauri"]
+members = ["engine", "desktop/src-tauri"]
 
 # Single source of truth for the release version and the package
 # metadata the members share: bump the version here and every member

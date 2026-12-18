@@ -18,13 +18,12 @@ Prerequisites: Rust stable + Cargo, Node.js 20+, npm. Windows also needs Microso
 git clone https://github.com/hamzabhulla/ThunderLoad.git
 cd ThunderLoad/thunderload
 node scripts/package-extensions.mjs
-cargo build --release -p thunderload-host
 npm install --prefix desktop
 npm run build --prefix desktop
 npm run tauri --prefix desktop -- build
 ```
 
-Package the browser extensions **first**, before any `cargo` or `tauri` step that touches the desktop crate: `tauri.conf.json` bundles `dist/extensions/ThunderLoad-Chromium.zip` and `dist/extensions/ThunderLoad-Firefox.xpi` as resources, and the Tauri build script rejects the build when they are missing. (On Windows, `.\scripts\package-extensions.ps1` does the same thing; it needs PowerShell 7+ — it uses .NET APIs Windows PowerShell 5.1 does not have.) The native-host binary is bundled from a per-platform config (`tauri.windows.conf.json`, `tauri.linux.conf.json`, `tauri.macos.conf.json`), each pointing at the file name `cargo build` produces on that platform, so no manual rename of the binary is needed.
+Package the browser extensions **first**, before any `cargo` or `tauri` step that touches the desktop crate: `tauri.conf.json` bundles `dist/extensions/ThunderLoad-Chromium.zip` and `dist/extensions/ThunderLoad-Firefox.xpi` as resources, and the Tauri build script rejects the build when they are missing. (On Windows, `.\scripts\package-extensions.ps1` does the same thing; it needs PowerShell 7+ — it uses .NET APIs Windows PowerShell 5.1 does not have.)
 
 Outputs: NSIS setup under `target/release/bundle/nsis/` (Windows), `.deb` / `.AppImage` under `target/release/bundle/deb/` and `target/release/bundle/appimage/` (Linux), `.dmg` under `target/release/bundle/dmg/` (macOS). GitHub Actions builds all three on pushes to main and on pull requests.
 
@@ -37,12 +36,11 @@ cargo run --release -p thunderload-engine --bin bench
 
 ### One-time browser setup
 
-Browser downloads need one manual setup per browser — after that, ThunderLoad re-registers the connection automatically on later startups if it ever goes missing:
+Browser downloads need one pairing per browser. No extension ID to copy:
 
 1. Install the desktop app and the browser extension (in the app: Settings → Browser extension files).
-2. Copy the extension ID: open `chrome://extensions` (`edge://extensions`, `brave://extensions`, `opera://extensions`, `vivaldi://extensions`), turn Developer mode on — the ID is shown under the ThunderLoad extension. Firefox uses the fixed ID `thunderload@example.com`.
-3. In the app, open Settings → Browser connection, paste the ID and click Connect browser, then restart the browser and allow Native messaging when prompted.
-4. Done — direct file downloads never need this setup.
+2. Open the ThunderLoad extension in the browser and click Connect.
+3. ThunderLoad shows an Allow prompt naming the browser. Choose Allow once and that browser stays paired; it reconnects on its own after that. Paired browsers are listed in Settings → Browser link, where any of them can be removed.
 
 <!-- Screenshots: pending real screenshots from Hamza's machine (docs/screenshots/desktop-queue.png, extension-popup.png, demo.gif). No AI-generated imagery — add the section back once the files exist. -->
 
@@ -65,7 +63,7 @@ Browser downloads need one manual setup per browser — after that, ThunderLoad 
 
 **Browser integration**
 - Chrome/Firefox extension (Chromium ZIP + Firefox XPI) with automatic media detection, an in-player Download control, and a site grabber: the popup lists what it found on the active tab, each row with its own Download button. Multi-select checkboxes exist only in the desktop app's Video grabber dialog ("Grab a page", first 100 items).
-- The desktop app controls browser-started jobs of every kind — pause, resume, and cancel from one queue — via the local native-messaging host.
+- The desktop app controls browser-started jobs of every kind — pause, resume, and cancel from one queue. The extension talks straight to the app over ThunderLink, a local connection on 127.0.0.1 that only paired browsers can use.
 - Cookie/header handoff: the extension passes the download URL's cookies (that URL only), referer, and user-agent to the engine, so cookie-bound and signed URLs work. Cookies are sent only to their own origin, never follow a cross-origin redirect, and are never logged.
 
 **Cross-platform**
@@ -90,14 +88,13 @@ The checkpointed 8-connection path is ~5.5× the one-shot sequential path on the
 
 ## Architecture
 
-One Rust engine does all the transferring; thin clients drive it. The desktop app (Tauri 2 + React) owns the queue and the job database, the browser extension finds media and starts jobs, and a small Rust native-messaging host bridges the two on the user's machine. Checkpoints and job state live on disk, so nothing is lost when a process dies.
+One Rust engine does all the transferring; thin clients drive it. The desktop app (Tauri 2 + React) owns the queue and the job database, the browser extension finds media and starts jobs, and talks straight to the desktop app over ThunderLink (127.0.0.1 only, one-click pairing, token-authenticated). Checkpoints and job state live on disk, so nothing is lost when a process dies.
 
 ```
 thunderload/
 ├── engine/      Rust transfer engine: HTTP ranges, HLS, DASH, job store, session handoff
 ├── desktop/     Tauri 2 + React client (Downloads, Queues, Scheduler, Settings pages; Video Grabber is a dialog, not a page)
 ├── extension/   Chromium + Firefox extension (media detection, grabber, popup)
-├── native-host/ Rust native-messaging bridge between extension and desktop
 └── docs/        Browser distribution, store submission, and privacy notes
 ```
 

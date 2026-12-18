@@ -13,7 +13,7 @@
 // it stops accidental collisions with the page's own messages and
 // casual spoofing. The isolated side re-validates every finding
 // (source + token + payload shape + its own classifier), and
-// downloads still go through the native host's inspect, so a
+// downloads still go through the desktop app's inspect, so a
 // spoofed finding can only plant a fake list entry, never a
 // download. Segments are never sent as findings: per-MediaSource
 // segment counts are evidence only (1st + every 20th announced).

@@ -55,7 +55,7 @@
     return normalized === "deno" ? "Deno" : "yt-dlp";
   }
   // X7: every awaited runtime.sendMessage races against a timeout
-  // (same shape as popup.js pingNative's 5 s race). A background
+  // (same shape as popup.js sendMessageTimeout). A background
   // that never answers, a stuck worker or a dead listener, used to
   // hang the UI on "Getting formats…", "Checking qualities…" or a
   // disabled Download button forever. Each call passes the
@@ -105,11 +105,6 @@
   // PILL_AUTO_HIDE_MS is the default (Hamza's number if he corrects).
   const PILL_AUTO_HIDE_MS = 3000;
   let autoHideTimer = null;
-  // Slice 1b: no manual permission steps. nativeMessaging is a
-  // required permission, so there is no toggle to enable and no
-  // grant step to offer on either browser; a missing permission
-  // is fixed by reloading the extension, which the permission
-  // message already says.
   let buttonHost = null;
   let button = null;
   let status = null;
@@ -318,19 +313,14 @@
   // resolving after a click does not wipe the feedback.
   let lastConnectNote = "";
 
-  // M3: the host told this tab it died (NATIVE_DISCONNECTED,
-  // broadcast by the background to every tab). A formats list that
-  // loaded while the app was alive must not keep hiding the
-  // connect button after the app is gone, so the flag survives
-  // until something proves the app is back: a successful retry, a
-  // successful inspect, or a download the host accepted.
-  let nativeDisconnected = false;
-
-  // F1: the host died after working before, so a retry can succeed.
-  // Stays false until a live native reply proves the host was up in
-  // this page session. A first connect that fails to a host that was
-  // never installed must not offer "Try again".
-  let nativeEverConnected = false;
+  // Set when an inspect or download proves the app stopped
+  // answering after it worked in this page session, so the
+  // connect button offers a retry instead of hiding behind a
+  // formats list that loaded while the app was alive. Cleared
+  // by anything that proves the app is back: a successful
+  // retry, inspect, or download the app accepted.
+  let appDisconnected = false;
+  let appEverConnected = false;
 
   // M3: which panel the last render built ("empty", "ytdlp", or
   // "direct"), so the disconnect handler can re-render the same
@@ -371,22 +361,11 @@
   // the panel cannot load link.js, so they are mirrored here.
   let panelLinkOpening = false;
   let panelLinkOpenError = "";
-  // The state the line shows: when the app does not answer but
-  // the old host does, the state is native-fallback and the
-  // Open button stays hidden because downloads already work
-  // the old way. The background's cached native ping normally
-  // reports that itself; a native inspect in this tab proving
-  // the host works is the second proof.
   function panelLinkEffectiveState() {
-    if (!panelLinkStatus) return "";
-    let state = panelLinkStatus.state;
-    if (state === "app-not-running" && nativeEverConnected && !nativeDisconnected) state = "native-fallback";
-    return state;
+    return panelLinkStatus ? panelLinkStatus.state : "";
   }
   // The line itself: one plain sentence naming the connection
-  // state. When the app does not answer but a native inspect
-  // already proved the old host works, the line says so instead
-  // of claiming nothing is connected.
+  // state.
   function panelLinkStatusText() {
     if (!panelLinkStatus) return "";
     const state = panelLinkEffectiveState();
@@ -397,7 +376,6 @@
       pairing: "Check the ThunderLoad app and tap Allow.",
       "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
       "app-not-running": "ThunderLoad app is not running. Open the app, then try again.",
-      "native-fallback": "Using the old native connection. Open the ThunderLoad app for the direct connection.",
       checking: "Checking the ThunderLoad app…"
     };
     return lines[state] || panelLinkStatus.text || "";
@@ -479,10 +457,8 @@
     const span = document.createElement("span");
     span.textContent = text;
     line.append(span);
-    // Nothing is answering: one tap opens the app. When the
-    // native host answers the state is native-fallback and this
-    // button never shows; connected and pairing-needed have
-    // their own next steps.
+    // Nothing is answering: one tap opens the app. Connected
+    // and pairing-needed have their own next steps.
     if (state === "app-not-running") {
       const button = document.createElement("button");
       button.type = "button";
@@ -494,89 +470,42 @@
     }
   }
 
-  // M3: the connect button is only for a disconnected panel. The
-  // host's death sets the flag; anything else goes by the last
-  // inspect failure, which must itself be a connection failure. A
-  // listed format set means the last inspect succeeded, and a media
-  // failure (login-gated manifest, no qualities) cannot be fixed by
-  // connecting, so neither shows the button.
+  // The connect button is only for a disconnected panel: the
+  // app stopped answering, pairing is needed, or the last
+  // inspect failure is itself a connection failure. A listed
+  // format set means the last inspect succeeded, and a media
+  // failure (login-gated manifest, no qualities) cannot be
+  // fixed by connecting, so neither shows the button.
   function panelNeedsConnect(error) {
-    return nativeDisconnected
+    return appDisconnected
       || panelLinkStatus?.state === "pairing-needed"
-      || (!!error && isNativeConnectionError(error));
+      || panelLinkStatus?.state === "app-not-running"
+      || (!!error && isAppConnectionError(error));
   }
 
-  // Mirror of background.js isNativeConnectionError: a permission /
-  // disconnect / timeout failure is a connection failure, not a
-  // media failure, and the connect button is the way out of it.
-  // The two regexes carry the same list on both browsers. Chrome
-  // reports a missing host as "native messaging host not found",
-  // a forbidden extension ID as "forbidden", and a dead host as
-  // "Native host has exited." Firefox reports a missing host as
-  // "No such native application" and a dead host as a disconnect.
-  // The mapped X3 messages match too: the panel stores the mapped
-  // text (see nativeConnectionMessage), and the connect button
-  // label below is picked from the mapped cause, so a mapped
-  // timeout must still read as a connection failure, not a media
-  // failure.
-  function isNativeConnectionError(message) {
-    return /permission has not been granted|disconnected|timed out|native messaging host not found|no such native application|forbidden|native host has exited|desktop app permission|is not installed or not registered|is not registered in the ThunderLoad desktop app|closed unexpectedly|taking too long to answer|app is not running|connect this browser|pairing was declined|nobody answered in the ThunderLoad app/i.test(String(message || ""));
+  // A connection failure is one the user fixes by opening or
+  // connecting the app, not by picking another quality: the app
+  // silent, pairing declined or unanswered, or a call that
+  // timed out. Media failures do not match.
+  function isAppConnectionError(message) {
+    return /app is not running|app stopped answering|not connected|connect this browser|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow|timed out|taking too long to answer/i.test(String(message || ""));
   }
 
-  // X3: same cause split as background.js/popup.js. One generic
-  // "not connected" string hid which of the five causes had
-  // happened. nativeConnectionMessage maps a raw failure to its
-  // cause message; a message already mapped matches no cause
-  // pattern, so double-mapping is a no-op.
-  const NATIVE_CONNECTION_MESSAGES = {
-    permission: "ThunderLoad is missing the desktop app permission. Disable and re-enable the extension from the browser extension settings, then try again.",
-    "not-found": "ThunderLoad desktop app is not installed or not registered. Open the ThunderLoad desktop app, go to Settings → Browser connection, select this browser, and choose Connect browser, then try again.",
-    forbidden: "This extension is not registered in the ThunderLoad desktop app. Open Settings in the desktop app and enter this extension ID again, then try again.",
-    died: "The ThunderLoad desktop app closed unexpectedly. Open the desktop app again, then try again.",
-    timeout: "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app."
-  };
-  // The mapped X3 phrases are part of the patterns: the panel stores
-  // the mapped text (see nativeConnectionMessage), so the cause must
-  // still be readable from it, for the connect button label below.
-  // Firefox reports a missing host as "No such native application",
-  // not Chrome's "native messaging host not found".
-  function nativeConnectionCause(message) {
+  function engineConnectionMessage(message) {
     const text = String(message || "");
-    if (/permission has not been granted|permission was not granted|desktop engine permission was not granted|missing the desktop app permission/i.test(text)) return "permission";
-    if (/native messaging host not found|specified native messaging host not found|no such native application|is not installed or not registered/i.test(text)) return "not-found";
-    if (/forbidden|is not registered in the ThunderLoad desktop app/i.test(text)) return "forbidden";
-    if (/native host has exited|native host disconnected|closed unexpectedly/i.test(text)) return "died";
-    if (/timed out|taking too long to answer/i.test(text)) return "timeout";
-    if (/disconnected/i.test(text)) return "died";
-    return null;
-  }
-  function nativeConnectionMessage(message) {
-    const text = String(message || "");
-    // Link status lines already name the exact state (app not
-    // running, pairing declined); the cause split below would
-    // only blur them into a native-host message.
-    if (/app is not running|connect this browser|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow/i.test(text)) return text;
-    const cause = nativeConnectionCause(text);
-    if (cause) return NATIVE_CONNECTION_MESSAGES[cause];
+    if (/timed out|taking too long/i.test(text)) {
+      return "The ThunderLoad desktop app is taking too long to answer. Wait a few seconds and try again. If it keeps happening, restart the desktop app.";
+    }
     return text;
   }
 
-  // Group 4: the connect button says "Try again" only when the
-  // failure is transient (the host died or timed out) or the host
-  // died after a connection that worked before. Any other cause
-  // keeps the default "Connect desktop app" label: a setup failure
-  // is fixed in Settings, not by retrying. The disconnected flag
-  // alone does not prove a retry can work: the background sends it
-  // on every port disconnect, including a first connect to a host
-  // that was never installed. So it only counts as retryable when
-  // a live native reply already proved the host was up in this
-  // page session (nativeEverConnected). This is a fresh label
-  // decision from the failure cause at each call site, not a
-  // stored note.
+  // The connect button says "Try again" only when a retry can
+  // work: the app answered before in this page session, or the
+  // failure is a timeout. Pairing needed keeps the default
+  // "Connect desktop app" label, because pairing is the fix.
   function connectRetryLabel(error, disconnected) {
-    if (disconnected && nativeEverConnected) return "Try again";
-    const cause = nativeConnectionCause(error || "");
-    return cause === "timeout" || cause === "died" ? "Try again" : undefined;
+    if (disconnected && appEverConnected) return "Try again";
+    return /timed out|taking too long/i.test(String(error || "")) ? "Try again" : undefined;
   }
 
   // The extension's runtime is invalidated when the extension reloads or updates, so this content script's next message fails with this error. The panel must offer a page refresh, not another connect.
@@ -676,12 +605,16 @@
     progressSection();
     try {
       if (subtitle.format === "m3u8") {
-        // X7: background waits 30 s for a native call; 45 s here.
+        // X7: the background waits 180 s for subtitle assembly
+        // and a first tap may pair before it (Allow prompt, up
+        // to 60 s), so 260 s here or this side would time out
+        // first and a retry would assemble a second copy.
         const result = await sendMessageTimeout({
-          type: "NATIVE_REQUEST",
+          type: "ENGINE_REQUEST",
           action: "hls.subtitles.download",
+          userInitiated: true,
           payload: { playlistUrl: subtitle.url, url: subtitle.url, filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + ".vtt"), referer: location.href }
-        }, 45000);
+        }, 260000);
         if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
       } else {
         const result = await sendMessageTimeout({
@@ -694,7 +627,7 @@
       panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "complete" };
       progressSection();
     } catch (error) {
-      panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
+      panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "error", text: engineConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
     }
   }
@@ -842,12 +775,11 @@
   }
 
   // Slice 5: live in-panel progress for a download started from
-  // this panel. The background returns the native jobId at start;
-  // the native host then reports download.progress/complete/error
-  // events with the same jobId, forwarded as NATIVE_EVENTs. The
-  // panel only ever tracks its own download.
+  // this panel. The background returns the jobId at start; the
+  // app then reports download.progress/complete/error events
+  // with the same jobId, forwarded as ENGINE_EVENTs. The panel
+  // only ever tracks its own download.
   let panelDownloadJobId = null;
-  let panelDownloadPath = null; // "link" | "native" | null: which transport started it
   let panelDownloadState = null; // { label, percent, downloaded, total, phase, text } | null
   async function controlPanelDownload(action, buttonEl) {
     if (!panelDownloadJobId) return;
@@ -863,7 +795,7 @@
         if (isPanelOpen()) progressSection();
       }
     } catch (error) {
-      showStatus(nativeConnectionMessage(error?.message || String(error)));
+      showStatus(engineConnectionMessage(error?.message || String(error)));
     } finally {
       if (buttonEl) buttonEl.disabled = false;
     }
@@ -871,13 +803,13 @@
   let panelDownloadSource = null; // URL of the download the panel is tracking, or null
 
   // X6: watchdog for a panel download gone quiet. A download that
-  // started sets phase "preparing" and only a matching NATIVE_EVENT
+  // started sets phase "preparing" and only a matching ENGINE_EVENT
   // ever moves it; a service-worker restart wipes the background's
   // jobTabById, after which no progress, complete or error event
   // ever reaches the panel, so it sat on "Preparing download…"
   // forever. The timer arms while a tracked download is in flight
   // and resets on every progress event (see progressSection and the
-  // NATIVE_EVENT handler); a full silence window fires the
+  // ENGINE_EVENT handler); a full silence window fires the
   // re-check below instead of erroring outright.
   let panelDownloadWatchdogTimer = null;
   const PANEL_DOWNLOAD_SILENCE_MS = 30000;
@@ -887,7 +819,7 @@
   // with no way out. Ten silent re-checks is 10 x 30 s, about
   // 5 minutes of total silence; the tenth silent re-check errors
   // the job instead of re-arming. The count resets on every real progress
-  // event (see the NATIVE_EVENT handler) and when a new download
+  // event (see the ENGINE_EVENT handler) and when a new download
   // starts, so a slow-but-alive download never trips it.
   let panelDownloadSilentRechecks = 0;
   const PANEL_DOWNLOAD_MAX_SILENT_RECHECKS = 10;
@@ -1038,11 +970,10 @@
       ? Math.max(0, Math.min(100, Math.round(panelDownloadState.percent))) : 0;
     section.querySelector(".p-progress-fill").style.width = percent + "%";
     section.querySelector(".p-progress-text").textContent = progressText(panelDownloadState);
-    // Pause/cancel ride on the progress section for link jobs:
-    // the app owns the job, so control is one call away. Native
-    // jobs have no control action and show no buttons.
+    // Pause/cancel ride on the progress section: the app owns
+    // the job, so control is one call away.
     let actions = section.querySelector(".p-progress-actions");
-    const controllable = panelDownloadJobId && panelDownloadPath === "link"
+    const controllable = panelDownloadJobId
       && (panelDownloadState.phase === "downloading" || panelDownloadState.phase === "paused" || panelDownloadState.phase === "preparing");
     if (!controllable) {
       if (actions) actions.remove();
@@ -1111,10 +1042,9 @@
   // onRetry (optional) re-runs the check that failed, e.g. the
   // inspect that failed for lack of the connection, so the panel
   // re-renders from the fresh result instead of leaving the stale
-  // error on screen. There is no permission prompt here:
-  // nativeMessaging is a required permission, so a missing
-  // permission cannot be granted from the panel; the click only
-  // retries, and a still-failing check re-renders the same error.
+  // error on screen. When pairing is needed the click pairs
+  // first; otherwise it only retries, and a still-failing check
+  // re-renders the same error.
   function connectButton(onRetry, label) {
     const connect = document.createElement("button");
     connect.type = "button";
@@ -1146,8 +1076,8 @@
             applyConnectNote(paired?.error || "Could not connect to the ThunderLoad app.");
             return;
           }
-          nativeDisconnected = false;
-          nativeEverConnected = true;
+          appDisconnected = false;
+          appEverConnected = true;
           applyConnectNote("Connected to the ThunderLoad app.");
         }
         if (typeof onRetry === "function") onRetry();
@@ -1209,7 +1139,7 @@
     // into the formats panel (or hides the button).
     if (panelNeedsConnect(panelInspectError)) panel.append(connectButton(() => {
       if (panelTarget) tryGenericInspect(panelTarget);
-    }, connectRetryLabel(panelInspectError, nativeDisconnected)));
+    }, connectRetryLabel(panelInspectError, appDisconnected)));
     appendInterceptNote(panel);
     status?.classList.remove("show");
     panel.classList.add("show");
@@ -1232,8 +1162,8 @@
       // the inspect was in flight. The panelKind guard keeps this
       // off the yt-dlp error panel, which runs the same fallback
       // after its own failed inspect.
-      if (panelKind === "empty" && isNativeConnectionError(result?.error)) {
-        panelInspectError = nativeConnectionMessage(result?.error || "Could not inspect this page.");
+      if (panelKind === "empty" && isAppConnectionError(result?.error)) {
+        panelInspectError = engineConnectionMessage(result?.error || "Could not inspect this page.");
         renderEmptyPanel();
       }
       return;
@@ -1242,8 +1172,8 @@
     // answer proves nothing about the host: the background serves
     // it with zero host contact, so it must not clear a disconnect
     // flag set by a host death.
-    if (!result.cached) nativeDisconnected = false;
-    if (!result.cached) nativeEverConnected = true;
+    if (!result.cached) appDisconnected = false;
+    if (!result.cached) appEverConnected = true;
     const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
     if (!variants.length) {
       // M3: connected, but the page exposes nothing. Clear the
@@ -1334,12 +1264,12 @@
           // 1b m-2: a connection failure shows its cause message
           // (host died, timeout, not installed), not the raw host
           // error. Other errors pass through unchanged.
-          note.textContent = nativeConnectionMessage(result?.error || "Download failed.");
+          note.textContent = engineConnectionMessage(result?.error || "Download failed.");
           note.classList.add("show");
           downloadBtn.disabled = false;
         }
       } catch (error) {
-        note.textContent = nativeConnectionMessage(error?.message || String(error));
+        note.textContent = engineConnectionMessage(error?.message || String(error));
         note.classList.add("show");
         downloadBtn.disabled = false;
       }
@@ -1412,7 +1342,7 @@
         // connecting cannot fix it, and the app is connected.
         panel.append(connectButton(() => {
           if (panelTarget) openYtDlpPanel(panelTarget);
-        }, connectRetryLabel(panelYtDlp.error, nativeDisconnected)));
+        }, connectRetryLabel(panelYtDlp.error, appDisconnected)));
       }
     } else {
       const variants = panelYtDlp.variants || [];
@@ -1460,7 +1390,7 @@
       // successful retry even though the app is back.
       if (panelNeedsConnect()) panel.append(connectButton(() => {
         if (panelTarget) openYtDlpPanel(panelTarget);
-      }, connectRetryLabel(null, nativeDisconnected)));
+      }, connectRetryLabel(null, appDisconnected)));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1493,7 +1423,7 @@
           const missingTool = normalizeMissingTool(result?.toolsMissing);
           panelYtDlp = missingTool
             ? { toolsMissing: missingTool }
-            : { error: nativeConnectionMessage(result?.error || "Could not inspect this page."), detail: result?.detail || null };
+            : { error: engineConnectionMessage(result?.error || "Could not inspect this page."), detail: result?.detail || null };
           // Slice 6 fix (MINOR 1): the normal inspect found nothing
           // usable — try the GenericIE fallback before settling on
           // the error state. toolsMissing is the exception: generic
@@ -1507,8 +1437,8 @@
           // applies, even if this inspect found no formats. A
           // cached answer proves nothing about the host, so it
           // must not clear the flag.
-          if (!result.cached) nativeDisconnected = false;
-          if (!result.cached) nativeEverConnected = true;
+          if (!result.cached) appDisconnected = false;
+          if (!result.cached) appEverConnected = true;
           panelYtDlp = { variants, title: result.title || "" };
           if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
           if (!variants.length) {
@@ -1520,7 +1450,7 @@
             // means YouTube fell back to fewer formats — offer the
             // download right here instead of failing silently.
             try {
-              // X7: background waits 30 s for a native call; 45 s here.
+              // X7: background waits 30 s for an engine call; 45 s here.
               const toolStatus = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
               if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
               if (toolStatus?.ok && toolStatus.deno && toolStatus.deno.present === false) ytdlpDenoMissing = true;
@@ -1538,7 +1468,7 @@
           // yt-dlp error) instead of the generic string, so the
           // panel shows why the inspect failed and it stays.
           // X3: a connection failure maps to its cause message.
-          panelYtDlp = { error: nativeConnectionMessage(error?.message || "Could not inspect this page.") };
+          panelYtDlp = { error: engineConnectionMessage(error?.message || "Could not inspect this page.") };
           // Slice 6 fix (MINOR 1): a failed inspect is not the end —
           // try the GenericIE fallback before settling on the error.
           tryGenericInspect(target);
@@ -1565,8 +1495,8 @@
     if (!variant || !target || !button) return;
     // Slice 5: the panel stays open with live progress instead of
     // closing to a status toast. The start response carries the
-    // native jobId; download.progress/complete/error events for that
-    // jobId update the section (see the NATIVE_EVENT handler).
+    // jobId; download.progress/complete/error events for that
+    // jobId update the section (see the ENGINE_EVENT handler).
     panelDownloadJobId = null;
     panelDownloadSilentRechecks = 0;
     panelDownloadState = { label: qualityLabel(variant), percent: 0, phase: "preparing" };
@@ -1595,12 +1525,24 @@
         formatSelector,
         filename
       }, 120000);
-      if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
+      if (!result?.ok) {
+        // The tool vanished between the inspect and this start:
+        // switch to the same consent state an inspect failure
+        // shows, instead of a plain error label.
+        const missingTool = normalizeMissingTool(result?.toolsMissing);
+        if (missingTool) {
+          panelYtDlp = { toolsMissing: missingTool };
+          panelDownloadState = null;
+          renderYtDlpPanel();
+          return;
+        }
+        const label = result?.error || "Could not start the download.";
+        throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
+      }
       // M3: the host accepted the download, so it is back.
-      nativeDisconnected = false;
-      nativeEverConnected = true;
+      appDisconnected = false;
+      appEverConnected = true;
       panelDownloadJobId = result.jobId || null;
-      panelDownloadPath = result.path || "native";
       // 2b: arm the silence clock as soon as the job exists. Before
       // this, nothing re-armed the watchdog until the first progress
       // event or panel re-render, so a job that never reported
@@ -1614,9 +1556,9 @@
         showStatus(result.message || "Download added.");
       }
     } catch (error) {
-      panelDownloadState = { label: qualityLabel(variant), phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
+      panelDownloadState = { label: qualityLabel(variant), phase: "error", text: engineConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
-      else showStatus(nativeConnectionMessage(error?.message || String(error)));
+      else showStatus(engineConnectionMessage(error?.message || String(error)));
     } finally {
       button.disabled = false;
       setPanelRowButtonsDisabled(false);
@@ -1764,7 +1706,7 @@
       panel.append(connectButton(() => {
         if (panelInspectError && panelPrimary && panelTarget) inspectPanelVariants(panelPrimary, panelTarget);
         else if (panelPrimary) renderPanel();
-      }, connectRetryLabel(panelInspectError, nativeDisconnected)));
+      }, connectRetryLabel(panelInspectError, appDisconnected)));
     }
     appendInterceptNote(panel);
     status?.classList.remove("show");
@@ -1789,7 +1731,7 @@
 
   async function inspectPanelVariants(source, target) {
     try {
-      // X7: background waits 30 s for a native call; 45 s here.
+      // X7: background waits 30 s for an engine call; 45 s here.
       const result = await sendMessageTimeout({
         type: "INSPECT_MEDIA",
         url: source.url,
@@ -1805,14 +1747,14 @@
         // anyway" fallback instead of the generic empty text.
         // Do not re-open the panel if the user already closed it.
         panelVariants = [];
-        panelInspectError = !result?.ok ? nativeConnectionMessage(result?.error || "Could not inspect this stream.") : null;
+        panelInspectError = !result?.ok ? engineConnectionMessage(result?.error || "Could not inspect this stream.") : null;
         panelInspectDetail = !result?.ok ? (result?.detail || null) : null;
         // M3: INSPECT_MEDIA is uncached, so any ok here is live
         // contact: the app is back even when the manifest exposes
         // no usable qualities. Clear the flag here too, mirroring
         // the other inspect paths.
-        if (result?.ok) nativeDisconnected = false;
-        if (result?.ok) nativeEverConnected = true;
+        if (result?.ok) appDisconnected = false;
+        if (result?.ok) appEverConnected = true;
         if (panelEl()?.classList.contains("show")) renderPanel();
         return;
       }
@@ -1822,14 +1764,14 @@
       panelVariants = variants;
       if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
       // M3: the inspect answered, so the app is back.
-      nativeDisconnected = false;
-      nativeEverConnected = true;
+      appDisconnected = false;
+      appEverConnected = true;
       if (panelEl()?.classList.contains("show")) renderPanel();
     } catch (error) {
       if (panelPrimary !== source) return;
       panelVariants = [];
       // The extension reloaded, invalidating this script's runtime: show the refresh state, not the raw "Extension context invalidated" text.
-      panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : nativeConnectionMessage(error?.message || "Could not inspect this stream.");
+      panelInspectError = isExtensionInvalidated(error) ? EXTENSION_RELOADED_NOTE : engineConnectionMessage(error?.message || "Could not inspect this stream.");
       panelInspectDetail = null;
       if (panelEl()?.classList.contains("show")) renderPanel();
     }
@@ -1862,14 +1804,16 @@
         pageUrl: location.href,
         filename: target.getAttribute("data-filename") || ""
       }, 150000);
-      if (!result?.ok) throw new Error(result?.error || "Could not start the download.");
+      if (!result?.ok) {
+        const label = result?.error || "Could not start the download.";
+        throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
+      }
       // M3: the host accepted the download, so it is back. The
       // browser fallback does not count: it runs exactly when the
       // app is not connected.
-      if (!result.browserDownload) nativeDisconnected = false;
-      if (!result.browserDownload) nativeEverConnected = true;
+      if (!result.browserDownload) appDisconnected = false;
+      if (!result.browserDownload) appEverConnected = true;
       panelDownloadJobId = result.jobId || null;
-      panelDownloadPath = result.path || "native";
       // 2b: arm the silence clock as soon as the job exists (same
       // reason as in startYtDlpDownload: a job that never reports
       // progress must still reach the total-silence cap).
@@ -1888,9 +1832,9 @@
         showStatus(result.message || "Download added.");
       }
     } catch (error) {
-      panelDownloadState = { label, phase: "error", text: nativeConnectionMessage(error?.message || String(error)) };
+      panelDownloadState = { label, phase: "error", text: engineConnectionMessage(error?.message || String(error)) };
       if (isPanelOpen()) progressSection();
-      else showStatus(nativeConnectionMessage(error?.message || String(error)));
+      else showStatus(engineConnectionMessage(error?.message || String(error)));
     } finally {
       button.disabled = false;
       setPanelRowButtonsDisabled(false);
@@ -2089,20 +2033,20 @@
       sendResponse({ sources: Array.from(found.values()), truncated });
       return false;
     }
-    // X6: the host died (the background broadcasts this to every
-    // tab on disconnect; runtime.sendMessage alone never reaches
-    // content scripts). A download still in flight can never
-    // report progress now, so clear it to a real error instead of
-    // leaving "Preparing download…" on screen. A download that
-    // already settled (complete/error) is untouched, and a tracked
-    // job already got its download.error event just before this.
     if (message?.type === "LINK_STATUS_CHANGED") {
       if (message.status) {
         panelLinkStatus = message.status;
         panelLinkStatusAt = Date.now();
         if (message.status.state === "connected") {
-          nativeDisconnected = false;
-          nativeEverConnected = true;
+          appDisconnected = false;
+          appEverConnected = true;
+        }
+        if (message.status.state === "app-not-running" && appEverConnected) {
+          // The app stopped answering after working here: the
+          // last connect note is no longer true, and the panel
+          // offers a retry instead of the healthy layout.
+          appDisconnected = true;
+          lastConnectNote = "";
         }
         // A download waiting on pairing says so in its progress
         // section instead of a bare "Preparing download…".
@@ -2122,37 +2066,10 @@
       }
       return false;
     }
-    if (message?.type === "NATIVE_DISCONNECTED") {
-      // M3: the last connect note is no longer true. Clear it, or
-      // the panel shows the stale note next to a failing inspect.
-      lastConnectNote = "";
-      nativeDisconnected = true;
-      const liveNote = panelEl()?.querySelector(".p-note");
-      if (liveNote) {
-        liveNote.textContent = "";
-        liveNote.classList.remove("show");
-      }
-      if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error") {
-        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: NATIVE_CONNECTION_MESSAGES.died };
-        panelDownloadJobId = null;
-        if (isPanelOpen()) progressSection();
-      }
-      // M3: re-render the open panel so it shows the disconnect
-      // state (connect button, no stale note) instead of the healthy
-      // layout the host's death just invalidated. An in-flight
-      // inspect, if any, resolves with the disconnect error next
-      // and re-renders again from that error.
-      if (isPanelOpen()) {
-        if (panelKind === "direct") renderPanel();
-        else if (panelKind === "ytdlp") renderYtDlpPanel();
-        else if (panelKind === "empty") renderEmptyPanel();
-      }
-      return false;
-    }
     // Slice 3: tool-download progress forwarded by the background
-    // (NATIVE_EVENT from the native host's ytdlp.tool_progress).
+    // (ENGINE_EVENT ytdlp.tool_progress over the link stream).
     // The line names the tool, per the FINAL requirement.
-    if (message?.type === "NATIVE_EVENT" && message.event?.event === "ytdlp.tool_progress") {
+    if (message?.type === "ENGINE_EVENT" && message.event?.event === "ytdlp.tool_progress") {
       const tool = ytdlpDisplayName(message.event.tool === "deno" ? "deno" : "ytdlp");
       const percent = message.event.percent;
       ytdlpToolProgressText = tool + " download ho raha hai"
@@ -2165,11 +2082,11 @@
       return false;
     }
     // Slice 5: live in-panel progress for a download started from
-    // this panel. The host reports download.progress/complete/error
-    // with the native jobId; only the matching download updates
+    // this panel. The app reports download.progress/complete/error
+    // with the jobId; only the matching download updates
     // this panel, and only while it is open. A completed or failed
     // download stops tracking so a later download starts clean.
-    if (message?.type === "NATIVE_EVENT" && panelDownloadJobId && message.event?.jobId === panelDownloadJobId) {
+    if (message?.type === "ENGINE_EVENT" && panelDownloadJobId && message.event?.jobId === panelDownloadJobId) {
       const event = message.event;
       if (event.event === "download.progress" && event.progress) {
         const progress = event.progress;
@@ -2198,7 +2115,6 @@
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: "Download cancelled." };
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
-        panelDownloadPath = null;
         syncPanelDownloadWatchdog();
       } else if (event.event === "download.complete") {
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "complete", percent: 100 };
@@ -2273,7 +2189,7 @@
   // (postMessage traffic is readable by the page), so it bounds the
   // denial-of-service to a page that actively races every re-PING;
   // findings are still re-classified here and downloads still go
-  // through the native host's inspect, so a spoofed finding can only
+  // through the desktop app's inspect, so a spoofed finding can only
   // plant a fake list entry, never a download.
   let hookNonce = null;
   function newHookNonce() {

@@ -18,7 +18,7 @@ pub use grabber::{
     PageMediaList, DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_PAGES, MAX_CRAWL_DEPTH,
     MAX_CRAWL_ITEMS, MAX_CRAWL_PAGES, MAX_ITEMS as GRAB_MAX_ITEMS,
 };
-pub use jobstore::{native_handover_decision, now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore, Recurrence};
+pub use jobstore::{now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore, Recurrence};
 pub use session::{
     auth_failure_label, error_detail, error_text, map_auth_error, SessionHeaders,
     AUTH_REQUIRED_MESSAGE,
@@ -31,14 +31,14 @@ pub use video::{
 pub use ytdlp::{
     check_ytdlp_update, download_page, download_tool, ensure_tool, failure_label,
     fallback_format_selector, format_selector, format_size_bytes, inspect_page, inspect_page_with,
-    map_formats, parse_progress_line, stderr_detail, tool_path, tool_present, tool_status,
+    map_formats, parse_progress_line, stderr_detail, tool_path, tool_present, tool_status, verify_tool,
     tools_dir, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpFailure, YtDlpInspect,
     YtDlpTool, DENO_VERSION, DENO_ZIP_SHA256, PLAYER_CLIENT_CHAIN, YTDLP_DETAIL_MAX_CHARS,
     YTDLP_EXE_SHA256, YTDLP_VERSION,
 };
 
 pub use link::{
-    start_link_server, DownloadRequest, InspectRequest, JobAction, LinkFuture, LinkHandle,
-    LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, LINK_PORT,
-    LINK_PROTOCOL_VERSION,
+    start_link_server, DownloadRequest, InspectRequest, JobAction, LinkError, LinkFuture,
+    LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, SubtitlesRequest,
+    ToolRequest, LINK_PORT, LINK_PROTOCOL_VERSION,
 };

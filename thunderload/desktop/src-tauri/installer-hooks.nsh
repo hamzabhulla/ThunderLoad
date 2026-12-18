@@ -27,11 +27,10 @@
 ;    before the files go must leave the registration in place
 ;    with the app it points at.
 ;
-; 3. NSIS_HOOK_PREUNINSTALL carries out the choice. It runs BEFORE any
-;    files are removed, so the bundled unregister script is still on
-;    disk. The hook never aborts the uninstall: a failing component
-;    removal still lets the uninstall finish - a leftover file is
-;    harmless, a blocked uninstall is not.
+; 3. NSIS_HOOK_PREUNINSTALL carries out the choice. The hook never
+;    aborts the uninstall: a failing component removal still lets
+;    the uninstall finish - a leftover file is harmless, a blocked
+;    uninstall is not.
 ;
 ; What lives where (Windows, per-user install, $INSTDIR is
 ; %LOCALAPPDATA%\ThunderLoad):
@@ -40,21 +39,15 @@
 ;   - Tools (%LOCALAPPDATA%\ThunderLoad\tools: yt-dlp.exe, deno.exe, hash
 ;     sidecars, temp and checkpoint files): the template never touches
 ;     this folder, so a stock uninstall orphans it. Option 2 removes it.
-;   - Native host (%LOCALAPPDATA%\ThunderLoad\native-host: versioned host
-;     binaries and per-browser manifests) and the six
-;     NativeMessagingHosts registry keys: removed by the bundled
-;     unregister script, option 2 only. Option 1 leaves the registration
-;     in place, so a browser extension that stays installed keeps
-;     working with the host.
 ;   - App data (%APPDATA%\com.thunderload.desktop: jobs.json and the
 ;     WebView profile holding in-app settings): the template removes
 ;     these when its "Delete app data" checkbox is ticked. Option 2
 ;     forces that checkbox on; option 1 leaves the checkbox alone.
 ;   - The browser extension itself: no uninstaller can remove it (the
 ;     browser owns installed extensions; a user-installed extension has
-;     no registry entry and no one-tap removal path). Option 2
-;     disconnects it by removing the native-host registration, and the
-;     choice page tells the user how to remove it from the browser.
+;     no registry entry and no one-tap removal path). The choice page
+;     tells the user how to remove it from the browser. Pairing tokens
+;     live in the app data, so option 2 unpairs every browser.
 ;   - Never touched by either option: the user's downloaded files, and
 ;     the shared WebView2 runtime (a Microsoft component, not ours).
 ;
@@ -82,8 +75,8 @@ UninstPage custom un.ThunderloadRemoveChoice un.LeaveThunderloadRemoveChoice
 
 Function un.ThunderloadRemoveChoice
   ; Silent, passive and update uninstalls never show the page. An update
-  ; runs this uninstaller with /UPDATE and must never wipe the tools or
-  ; the native host the new version is about to use.
+  ; runs this uninstaller with /UPDATE and must never wipe the tools
+  ; the new version is about to use.
   IfSilent thunderload_choice_skip
   ${GetOptions} $CMDLINE "/P" $0
   IfErrors thunderload_choice_check_update
@@ -99,11 +92,11 @@ Function un.ThunderloadRemoveChoice
   StrCmp $0 "error" thunderload_choice_skip
   ${NSD_CreateRadioButton} 10u 18u 100% 10u "Only the ThunderLoad app"
   Pop $ThunderloadRadioAppOnly
-  ${NSD_CreateLabel} 28u 30u -10u 24u "Removes the app, its shortcuts and the Add or remove$\nprograms entry. yt-dlp, Deno, the browser extension,$\nthe native-messaging host and your jobs stay."
+  ${NSD_CreateLabel} 28u 30u -10u 24u "Removes the app, its shortcuts and the Add or remove$\nprograms entry. yt-dlp, Deno, the browser extension$\nand your jobs stay."
   Pop $1
   ${NSD_CreateRadioButton} 10u 58u 100% 10u "The app and all its components"
   Pop $ThunderloadRadioAll
-  ${NSD_CreateLabel} 28u 70u -10u 32u "Also removes yt-dlp and Deno, the native-messaging host,$\nyour jobs and settings. The browser extension itself$\ncannot be removed here - remove it in the browser:$\nChrome/Edge: chrome://extensions, Firefox: about:addons."
+  ${NSD_CreateLabel} 28u 70u -10u 32u "Also removes yt-dlp and Deno, your jobs and settings$\n(including browser pairings). The browser extension$\nitself cannot be removed here - remove it in the$\nbrowser: Chrome/Edge: chrome://extensions,$\nFirefox: about:addons."
   Pop $1
   ; Safe default pre-selected: an accidental Enter removes just the app.
   SendMessage $ThunderloadRadioAppOnly ${BM_SETCHECK} ${BST_CHECKED} 0
@@ -156,28 +149,7 @@ FunctionEnd
   ; the components, whatever the checkbox shows.
   StrCpy $DeleteAppDataCheckboxState 1
   nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-ScheduledTask -TaskName $\'ThunderLoad-*$\' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$$false"'
-  DetailPrint "Removing ThunderLoad components (tools, native host, app data)..."
-  ; The script fails loudly on its own when a removal fails; here its
-  ; exit code is only observed, never fatal to the uninstall.
-  ; nsExec leaves the exit code on top of the stack, then the output.
-  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\native-host\unregister-native-host.ps1"'
-  Pop $0
-  Pop $1
-  StrCmp $0 "0" thunderload_hook_remove_tools
-  ; Fallback when the script is gone or failed (pre-hook installs,
-  ; manual delete): remove the registry keys directly, and the
-  ; native-host files too, so the fallback removes the host as fully
-  ; as the script does. Opera shares Chrome's key (Opera reads
-  ; Chrome's native-messaging key), so there is one entry for both;
-  ; the legacy Opera key is removed too in case an older installer
-  ; wrote it.
-  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.thunderload.host"
-  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.thunderload.host"
-  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.thunderload.host"
-  DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.thunderload.host"
-  DeleteRegKey HKCU "Software\Opera Software\NativeMessagingHosts\com.thunderload.host"
-  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.thunderload.host"
-  RMDir /r "$LOCALAPPDATA\ThunderLoad\native-host"
+  DetailPrint "Removing ThunderLoad components (tools, app data)..."
   thunderload_hook_remove_tools:
   ; Tools the app fetched (yt-dlp, Deno, hash sidecars, temp and
   ; checkpoint files): the template never touches this folder. The
@@ -187,8 +159,8 @@ FunctionEnd
   RMDir /r "$LOCALAPPDATA\ThunderLoad\tools"
   Goto thunderload_hook_done
   thunderload_hook_app_only:
-  ; Option 1 (and silent/update): the tools, the native host and the
-  ; app data stay exactly as they are. The template's own uninstall
+  ; Option 1 (and silent/update): the tools and the app data stay
+  ; exactly as they are. The template's own uninstall
   ; still removes the app files, shortcuts and registry entries.
   thunderload_hook_done:
 !macroend

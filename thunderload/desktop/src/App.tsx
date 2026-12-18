@@ -25,7 +25,7 @@ type Progress = { downloaded: number; total?: number; percent?: number; segments
 // starts; absent means the backend default (3).
 type RecurrenceKind = "daily" | "weekly";
 type ScheduleRecurrence = { kind: RecurrenceKind; weekday?: number; endMs?: number; maxRetries?: number };
-type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; source?: "native"; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
+type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type SyncJobsResult = { added: number; failed: string[] };
 // ThunderLink: the local server the extension connects to directly.
@@ -39,104 +39,7 @@ const HISTORY_KEY = "thunderload.history.v2";
 const CONNECTIONS_KEY = "thunderload.connections.v2";
 const PARALLEL_KEY = "thunderload.parallel.v1";
 const SPEED_LIMIT_KEY = "thunderload.speed-limit.v1";
-const NATIVE_IDS_KEY = "thunderload.native-extension-ids.v1";
-// M1 (audit group 6): which saved IDs came from discovery, and which
-// browsers the user explicitly removed. Discovery reports every origin
-// in the shared Chrome/Opera manifest for BOTH browsers, so without
-// provenance a removed Opera is re-persisted by the next gate run
-// from Chrome's still-present origin, and a discovered Opera entry
-// blocks pruning Chrome's old ID forever. A removed browser stays
-// removed until the user connects it again by hand; a discovered mark
-// is dropped the moment the user saves an ID for that browser.
-const NATIVE_DISCOVERED_KEY = "thunderload.native-discovered-ids.v1";
-const NATIVE_REMOVED_KEY = "thunderload.native-removed-browsers.v1";
 const CLIPBOARD_WATCH_KEY = "thunderload.clipboard-watch.v1";
-const NATIVE_BANNER_DISMISSED_KEY = "thunderload.native-banner-dismissed.v1";
-
-// Extension IDs the user entered once in Settings → Browser connection,
-// one per browser. The startup check re-registers from these, so the
-// user never has to paste an ID twice.
-function readNativeIds(): Record<string, string> {
-  try {
-    const saved = JSON.parse(localStorage.getItem(NATIVE_IDS_KEY) || "{}");
-    if (!saved || typeof saved !== "object") return {};
-    const ids: Record<string, string> = {};
-    for (const [browser, id] of Object.entries(saved)) {
-      if (typeof id === "string" && id.trim()) ids[browser] = id.trim();
-    }
-    return ids;
-  } catch { return {}; }
-}
-
-// IDs the discovery step persisted, one per browser: the ID discovery
-// reported for a browser that had nothing saved. A mark only counts
-// while it still names the saved ID, so a manual re-connect (which
-// replaces the ID and drops the mark) stops counting as discovered.
-function readDiscoveredNativeIds(): Record<string, string> {
-  try {
-    const saved = JSON.parse(localStorage.getItem(NATIVE_DISCOVERED_KEY) || "{}");
-    if (!saved || typeof saved !== "object") return {};
-    const ids: Record<string, string> = {};
-    for (const [browser, id] of Object.entries(saved)) {
-      if (typeof id === "string" && id.trim()) ids[browser] = id.trim();
-    }
-    return ids;
-  } catch { return {}; }
-}
-
-// Browsers the user explicitly removed in Settings. Discovery must
-// never re-persist one of these: the shared manifest still holds the
-// other browser's origin, so without this list the next gate run
-// would silently undo the removal.
-function readRemovedNativeBrowsers(): string[] {
-  try {
-    const saved = JSON.parse(localStorage.getItem(NATIVE_REMOVED_KEY) || "[]");
-    if (!Array.isArray(saved)) return [];
-    return saved.filter((browser): browser is string => typeof browser === "string" && !!browser.trim()).map((browser) => browser.trim());
-  } catch { return []; }
-}
-function writeRemovedNativeBrowsers(browsers: string[]): void {
-  try { localStorage.setItem(NATIVE_REMOVED_KEY, JSON.stringify(browsers)); } catch { /* best effort */ }
-}
-
-// Is this saved ID one the user entered themselves, rather than one
-// discovery persisted? A discovered entry is only Chrome's ID seen a
-// second time through the shared manifest, so it must never block
-// pruning or count as a browser still using an old ID.
-function isUserSavedNativeId(browser: string, savedIds: Record<string, string>, discoveredIds: Record<string, string>): boolean {
-  return !!savedIds[browser] && discoveredIds[browser] !== savedIds[browser];
-}
-
-// Chrome and Opera share one Windows registry key and one manifest
-// behind it (see the backend `is_chrome_key_browser`): only another
-// Chrome-key browser sharing an old ID can keep its origin alive.
-// Edge, Brave, Vivaldi and Firefox each have their own manifest, so
-// their IDs never block pruning the shared one.
-function isChromeKeyBrowser(browser: string): boolean {
-  return browser === "chrome" || browser === "opera";
-}
-
-// Browsers the desktop can connect, in the order the Settings form
-// offers them. The connected list below renders in this order too, so
-// Chrome always comes first (it seeds the shared Chrome/Opera manifest
-// deterministically — see the startup check).
-const NATIVE_BROWSERS: Array<{ id: string; name: string }> = [
-  { id: "chrome", name: "Google Chrome" },
-  { id: "edge", name: "Microsoft Edge" },
-  { id: "brave", name: "Brave" },
-  { id: "opera", name: "Opera" },
-  { id: "vivaldi", name: "Vivaldi" },
-  { id: "firefox", name: "Firefox" },
-];
-function nativeBrowserName(browser: string): string {
-  return NATIVE_BROWSERS.find((item) => item.id === browser)?.name || browser;
-}
-
-// Connected browsers, in NATIVE_BROWSERS order, from the saved IDs.
-function listNativeBrowsers(): Array<{ browser: string; extensionId: string }> {
-  const ids = readNativeIds();
-  return NATIVE_BROWSERS.filter((item) => ids[item.id]).map((item) => ({ browser: item.id, extensionId: ids[item.id] }));
-}
 
 // Refusal shown when a pasted URL inspects as a webpage instead of a
 // direct media file — the same wording as the Format support note on the
@@ -206,9 +109,11 @@ function readItems(): Item[] {
   try {
     const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
     if (!Array.isArray(saved)) return [];
-    return saved.map((item: Item) => forgetStaleSchedule(item.source === "native"
-      ? item
-      : item.live && item.targetPath && (item.status === "Downloading" || item.status === "Pausing" || item.status === "Queued")
+    // Rows an older build saved with a source marker are dropped:
+    // the durable store seeds those jobs under their real id, and
+    // keeping both would show every such job twice.
+    return saved.filter((item: Item & { source?: string }) => !item.source)
+      .map((item: Item) => forgetStaleSchedule(item.live && item.targetPath && (item.status === "Downloading" || item.status === "Pausing" || item.status === "Queued")
         // A live recording has no checkpoint to recover from —
         // re-queuing it would re-record over the kept partial. It comes
         // back Paused, file kept; Pause is terminal. (Queued with a
@@ -349,11 +254,9 @@ function canCancel(item: Item): boolean {
   return !item.live && CANCELLABLE_STATUSES.includes(item.status);
 }
 // The row × button never shows while a transfer is live or
-// cancelling; browser jobs additionally need a state the companion can
-// dismiss. Mirrors the old inline condition exactly.
+// cancelling.
 function canRemove(item: Item): boolean {
-  if (item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling") return false;
-  return item.source !== "native" || ["Completed", "Cancelled", "Failed", "Interrupted", "Paused"].includes(item.status);
+  return !(item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling");
 }
 
 // File-type classification for the Downloads filter chips (IDM
@@ -536,40 +439,6 @@ export default function App() {
   const [parallel, setParallel] = useState(() => readSetting(PARALLEL_KEY, 2, [1, 2, 3, 4]));
   const [speedLimit, setSpeedLimit] = useState(() => readSetting(SPEED_LIMIT_KEY, 0, [0, 262144, 524288, 1048576, 2097152, 5242880, 10485760]));
   const [clock, setClock] = useState(Date.now());
-  const [nativeBrowser, setNativeBrowser] = useState("chrome");
-  const [nativeExtensionId, setNativeExtensionId] = useState(() => readNativeIds()["chrome"] || "");
-  const [nativeSetupStatus, setNativeSetupStatus] = useState("");
-  const [nativeSettingUp, setNativeSettingUp] = useState(false);
-  // Connected browsers, with an Add form. Several browsers can stay
-  // connected at once — each one registers its own native host and its
-  // extension talks to its own host process, so downloads from any of
-  // them work at the same time. The form starts open when nothing is
-  // connected yet (the old first-run experience) and stays shut once
-  // at least one browser is in the list.
-  const [connectedBrowsers, setConnectedBrowsers] = useState(listNativeBrowsers);
-  // The browser a removal is in flight for, or null. While one removal
-  // runs, every Remove button (and Add/Connect) is disabled: two rapid
-  // Removes would interleave read-modify-write on the saved IDs and
-  // resurrect the first one.
-  const [removingNativeBrowser, setRemovingNativeBrowser] = useState<string | null>(null);
-  const [showAddBrowser, setShowAddBrowser] = useState(() => Object.keys(readNativeIds()).length === 0);
-  // Non-blocking startup prompt: "missing-id" when no extension ID was
-  // ever saved, "register-failed" when a saved ID could not be
-  // re-registered. Dismissal is persisted per kind (see
-  // dismissedBannerKind below), so it survives a restart.
-  const [nativeBanner, setNativeBanner] = useState<"missing-id" | "register-failed" | null>(null);
-  // M9: which saved browser and ID the gate failed for, so the banner
-  // can name it instead of saying only that setup failed. Empty when
-  // the banner is not a register failure.
-  const [nativeBannerDetail, setNativeBannerDetail] = useState("");
-  // P1-23: a dismissed banner stays dismissed across restarts — the
-  // dismissed kind is persisted in localStorage, like the other UI
-  // prefs in this file. Stored per kind, so dismissing "missing-id"
-  // never silences a later "register-failed" (or vice versa); a
-  // successful registration clears it (see registerNativeHost).
-  const [dismissedBannerKind, setDismissedBannerKind] = useState(() => {
-    try { return localStorage.getItem(NATIVE_BANNER_DISMISSED_KEY) || ""; } catch { return ""; }
-  });
   const [extensionFileStatus, setExtensionFileStatus] = useState("");
   // Clipboard watcher + LinkGrabber. Off by default — the user turns it
   // on in Settings. The seen set lives in a ref so a URL is never
@@ -699,10 +568,9 @@ export default function App() {
   }
 
   const active = items.filter((item) => item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling").length;
-  // Native jobs run in the companion and never consume a desktop slot —
-  // only desktop actives count against the parallel limit, or browser
-  // downloads would starve the desktop queue.
-  const activeDesktop = items.filter((item) => item.source !== "native" && (item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling")).length;
+  // Browser-started jobs run in this app too, so they consume a
+  // parallel slot like any other active download.
+  const activeDesktop = items.filter((item) => item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling").length;
   const queued = items.filter((item) => item.status === "Queued").length;
   const done = items.filter((item) => item.status === "Completed").length;
   const attention = items.filter((item) => item.status === "Failed" || item.status === "Interrupted").length;
@@ -785,9 +653,6 @@ export default function App() {
   useEffect(() => { localStorage.setItem(CONNECTIONS_KEY, String(connections)); }, [connections]);
   useEffect(() => { localStorage.setItem(PARALLEL_KEY, String(parallel)); }, [parallel]);
   useEffect(() => { localStorage.setItem(CLIPBOARD_WATCH_KEY, clipboardWatch ? "1" : "0"); }, [clipboardWatch]);
-  useEffect(() => {
-    try { localStorage.setItem(NATIVE_BANNER_DISMISSED_KEY, dismissedBannerKind); } catch { /* dismissal is best-effort */ }
-  }, [dismissedBannerKind]);
   // The Tauri clipboard-manager plugin, not the webview's
   // navigator.clipboard — polling the web clipboard every 2 s with
   // only a focus guard is what the audit flagged. The plugin read is
@@ -889,8 +754,8 @@ export default function App() {
   // the merged desktop list back so jobs the store does not know yet
   // (older history, queued jobs that never started) enter the database.
   // Stored rows win by id; local history fills the rest.
-  // Browser-started rows keep coming through the native poll. The
-  // dispatcher must not auto-start anything until this initial merge has
+  // The dispatcher must not auto-start anything until this initial
+  // merge has
   // run — a stale local row re-queued from history would otherwise start
   // before the authoritative jobs.json state lands, and that start would
   // durably overwrite the stored row via start_job. Seeded also flips
@@ -902,7 +767,7 @@ export default function App() {
     if (seededRef.current) return;
     seededRef.current = true;
     void invoke<Array<StoredJob>>("get_jobs").then(async (rows) => {
-      const stored = rows.filter((row) => row.origin !== "native").map(storedJobToItem);
+      const stored = rows.map(storedJobToItem);
       const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
       // Ids whose stored row the C1 skip below dropped. The local row
       // wins in memory, but the stored row is authoritative — skipped ids
@@ -927,7 +792,7 @@ export default function App() {
       // startup would put it back on the Scheduler page.
       const merged = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt).map(forgetStaleSchedule);
       setItems(merged);
-      const desktop = merged.filter((item) => item.source !== "native" && !skipped.has(item.id));
+      const desktop = merged.filter((item) => !skipped.has(item.id));
       // Awaited, not fire-and-forget: a refused save must surface, or
       // jobs from the last session live only in memory and local
       // history and vanish on the next restart with no user signal.
@@ -940,219 +805,6 @@ export default function App() {
         }
       }
     }).catch(() => {}).finally(() => setSeeded(true));
-  }, []);
-
-  // M9: the browsers actually configured in Settings, named with
-  // their IDs, so a warning can say which browser is set up and which
-  // is not, instead of the generic "complete the setup" the extension
-  // shows when it runs in a browser nobody configured here.
-  function configuredBrowsersText(): string {
-    const connected = listNativeBrowsers();
-    if (!connected.length) return "No browser is connected in Settings.";
-    return "Connected in Settings: " + connected.map((item) => nativeBrowserName(item.browser) + " (extension ID " + item.extensionId + ")").join(", ") + ".";
-  }
-
-  // M10/M11: the one registration gate, shared by the startup check
-  // and by the re-check that runs when a browser connects. It first
-  // discovers registrations written by the install script
-  // (register-native-host.ps1), persists any ID the desktop never
-  // saved, then checks every saved browser and re-registers the ones
-  // whose registration went missing. A forced run is the startup
-  // check; an on-connect run is throttled to once a minute and skipped
-  // while one is already running, so the 1.5 s native poll can never
-  // turn it into a registration loop.
-  const nativeGateRunningRef = useRef(false);
-  const nativeGateLastRunRef = useRef(0);
-  const nativeGateCheckRef = useRef<(force: boolean) => Promise<void>>(async () => {});
-  // Native job IDs the poll has already seen. A job ID appearing for
-  // the first time is the desktop's only sign that a browser host just
-  // connected and sent work, so it is what arms the on-connect
-  // re-check below.
-  const seenNativeJobIdsRef = useRef(new Set<string>());
-  async function verifyNativeRegistrations(force: boolean): Promise<void> {
-    const now = Date.now();
-    if (nativeGateRunningRef.current) return;
-    if (!force && now - nativeGateLastRunRef.current < 60_000) return;
-    nativeGateRunningRef.current = true;
-    nativeGateLastRunRef.current = now;
-    try {
-      // M10: script-installed browsers join the gate. A saved ID is
-      // never overwritten by a discovered one: the desktop choice is
-      // the newest, and a manifest can still hold a replaced ID.
-      try {
-        const discovered = await invoke<Array<{ browser: string; extensionId: string }>>("discover_native_host_ids");
-        if (discovered.length) {
-          const ids = readNativeIds();
-          const discoveredIds = readDiscoveredNativeIds();
-          const removed = new Set(readRemovedNativeBrowsers());
-          let changed = false;
-          for (const entry of discovered) {
-            if (!entry.browser || !entry.extensionId) continue;
-            // M1: a browser the user removed stays removed. The
-            // shared manifest still holds Chrome's origin, so
-            // without this the next gate run would re-persist Opera
-            // from it and silently undo the removal.
-            if (removed.has(entry.browser)) continue;
-            if (!ids[entry.browser]) { ids[entry.browser] = entry.extensionId; discoveredIds[entry.browser] = entry.extensionId; changed = true; }
-          }
-          // Drop discovered marks whose ID no longer matches the
-          // saved one, so a manual re-connect stops counting as
-          // discovered and a removed browser loses its mark too.
-          for (const browser of Object.keys(discoveredIds)) {
-            if (discoveredIds[browser] !== ids[browser]) { delete discoveredIds[browser]; changed = true; }
-          }
-          if (changed) {
-            try {
-              localStorage.setItem(NATIVE_IDS_KEY, JSON.stringify(ids));
-              localStorage.setItem(NATIVE_DISCOVERED_KEY, JSON.stringify(discoveredIds));
-            } catch { /* saving a discovered ID is best effort */ }
-            setConnectedBrowsers(listNativeBrowsers());
-          }
-        }
-      } catch { /* discovery is best effort: the saved IDs still gate below */ }
-      const entries = Object.entries(readNativeIds());
-      if (!entries.length) { setNativeBanner("missing-id"); setNativeBannerDetail(""); return; }
-      const chromeKeyRank = (browser: string) => (browser === "chrome" ? 0 : browser === "opera" ? 1 : 2);
-      const ordered = [...entries].sort((a, b) => chromeKeyRank(a[0]) - chromeKeyRank(b[0]));
-      const failures: string[] = [];
-      const failedLabels: string[] = [];
-      for (const [browser, extensionId] of ordered) {
-        try {
-          const registered = await invoke<boolean>("check_native_host", { browser, extensionId });
-          if (registered) continue;
-          await invoke<string>("register_native_host", { browser, extensionId, previousExtensionId: null });
-        } catch (err) {
-          failures.push(`${browser}: ${String(err)}`);
-          failedLabels.push(`${nativeBrowserName(browser)} (extension ID ${extensionId})`);
-        }
-      }
-      if (failures.length) {
-        setNativeBanner("register-failed");
-        setNativeBannerDetail(failedLabels.join(", "));
-        setNotice("Browser setup failed - " + failures.join("; "));
-      } else {
-        // A passing gate clears a stale register-failed banner left by
-        // an earlier run, and a stale missing-id banner left by a run
-        // before the IDs were discovered, so the user is not warned
-        // about a setup that is already complete.
-        setNativeBanner((current) => (current === "register-failed" || current === "missing-id" ? null : current));
-        setNativeBannerDetail("");
-      }
-    } finally {
-      nativeGateRunningRef.current = false;
-    }
-  }
-  useEffect(() => { nativeGateCheckRef.current = verifyNativeRegistrations; });
-
-  // Fix 4: on startup, check the native-host registration for every
-  // browser whose extension ID was saved once before, and re-register
-  // silently when it went missing (browser reset, registry cleaner,
-  // moved install). When no ID was ever saved, show a prominent
-  // non-blocking banner instead — never a modal, never a silent no-op.
-  // P0-4: Chrome and Opera share one Windows registry key and one
-  // manifest behind it whose allowed_origins merges both IDs, so
-  // re-registering either browser merges the other's ID instead of
-  // flipping the key. Check Chrome first so the shared manifest is
-  // seeded from Chrome deterministically, whatever order the IDs were
-  // saved in; Opera's check then sees the merged manifest and stays a
-  // no-op, and a second launch registers nothing at all.
-  const nativeCheckedRef = useRef(false);
-  useEffect(() => {
-    if (nativeCheckedRef.current) return;
-    nativeCheckedRef.current = true;
-    void nativeGateCheckRef.current(true);
-  }, []);
-
-  useEffect(() => {
-    let disposed = false;
-    let inFlight = false;
-    const refreshNativeJobs = async () => {
-      if (inFlight || disposed) return;
-      inFlight = true;
-      try {
-        const jobs = await invoke<Array<{
-          id: string; name?: string; url?: string; kind?: string; status?: string;
-          percent?: number; downloaded?: number; total?: number | null; detail?: string;
-          error?: string; createdAt?: number; targetPath?: string;
-          representationId?: string; formatSelector?: string; audioRepresentationId?: string;
-          segmentsDone?: number; segmentsTotal?: number;
-          live?: boolean;
-        }>>("get_native_downloads");
-        if (disposed) return;
-        const external: Item[] = jobs.map((job) => ({
-          id: "native-" + job.id,
-          name: job.name || "Browser download",
-          url: job.url || "",
-          kind: job.kind === "hls" ? "hls" : job.kind === "dash" ? "dash" : job.kind === "ytdlp" ? "ytdlp" : "direct",
-          // Pausing/Cancelling/Queued are real states, not errors — the
-          // old whitelist mapped them to "Failed".
-          status: (["Downloading", "Pausing", "Paused", "Cancelling", "Queued", "Completed", "Failed", "Interrupted", "Cancelled"].includes(job.status || "") ? job.status : "Failed") as Status,
-          percent: Math.max(0, Math.min(100, job.percent || 0)),
-          downloaded: job.downloaded || 0,
-          total: job.total ?? undefined,
-          detail: job.detail || "Started from browser extension",
-          error: job.error,
-          createdAt: job.createdAt || Date.now(),
-          targetPath: job.targetPath,
-          representationId: job.representationId || job.formatSelector,
-          audioRepresentationId: job.audioRepresentationId,
-          source: "native",
-          segmentsDone: job.segmentsDone,
-          segmentsTotal: job.segmentsTotal,
-          // Carry the companion's live flag, or a browser-started live
-          // recording shows Resume/Cancel buttons that destroy it.
-          live: job.live ? true : undefined
-        }));
-        // Native jobs are polled, never pushed, so the poll is where
-        // their speed samples come from — the same helper the local
-        // download-progress listener uses. Samples for jobs that stopped
-        // downloading (or vanished) are dropped, so a finished job never
-        // shows a stale rate.
-        const now = Date.now();
-        for (const item of external) {
-          if (item.status === "Downloading") recordSpeedSample(speedSamples.current, item.id, item.downloaded, now);
-        }
-        for (const id of Array.from(speedSamples.current.keys())) {
-          if (id.startsWith("native-") && !external.some((item) => item.id === id && item.status === "Downloading")) speedSamples.current.delete(id);
-        }
-        setItems((current) => {
-          const merged = new Map(current.map((item) => [item.id, item]));
-          for (const item of external) {
-            const prev = merged.get(item.id);
-            // The poll must not clobber an optimistic Pausing/Cancelling
-            // row — the companion still reports Downloading until its
-            // control loop acts, and the row would flicker back to
-            // Downloading on every poll.
-            if (prev && (prev.status === "Pausing" || prev.status === "Cancelling") && item.status === "Downloading") {
-              merged.set(item.id, { ...item, status: prev.status, detail: prev.detail });
-            } else {
-              merged.set(item.id, item);
-            }
-          }
-          // Native rows that vanished from the poll are gone.
-          for (const item of current) {
-            if (item.source === "native" && !external.some((entry) => entry.id === item.id)) merged.delete(item.id);
-          }
-          return Array.from(merged.values()).sort((a, b) => b.createdAt - a.createdAt);
-        });
-        // M11: a browser host connection is only visible to the
-        // desktop once the host writes a job file, so a native job ID
-        // appearing for the first time is the on-connect signal. The
-        // gate used to run only on desktop launch, so a registration
-        // that broke while the app was already running stayed broken
-        // until the next launch; re-check it now, throttled inside
-        // verifyNativeRegistrations, so the next browser download
-        // finds a repaired registration.
-        const freshJob = external.some((item) => !seenNativeJobIdsRef.current.has(item.id));
-        seenNativeJobIdsRef.current = new Set(external.map((item) => item.id));
-        if (freshJob) void nativeGateCheckRef.current(false);
-      } catch (error) {
-        // The companion is optional; local desktop transfers remain usable without it.
-      } finally { inFlight = false; }
-    };
-    void refreshNativeJobs();
-    const timer = window.setInterval(refreshNativeJobs, 1500);
-    return () => { disposed = true; window.clearInterval(timer); };
   }, []);
 
   useEffect(() => {
@@ -1174,10 +826,8 @@ export default function App() {
           setYtdlpToolProgress({ tool: payload.tool, percent: payload.percent, speedBps: payload.speedBps, etaSecs: payload.etaSecs });
         }),
         listen<{ jobId: string; progress: Progress }>("download-progress", ({ payload }) => {
-          // The shared sampler — the native poll feeds the same helper,
-          // so local and native jobs measure speed the same way. Segment
-          // counts ride the same event and are kept when the transfer
-          // reports them.
+          // Segment counts ride the same event and are kept when
+          // the transfer reports them.
           recordSpeedSample(speedSamples.current, payload.jobId, payload.progress.downloaded, Date.now());
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
@@ -1336,7 +986,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         listen<{ id: string }>("link-pairing-dismissed", ({ payload }) => {
           setLinkPairing((current) => (current && current.id === payload.id ? null : current));
         }),
-        listen<{ jobId: string; name: string; url: string; kind: string; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null }>("link-job-started", ({ payload }) => {
+        listen<{ jobId: string; name: string; url: string; kind: string; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null; live?: boolean | null }>("link-job-started", ({ payload }) => {
           // A paired extension started (or resumed) this job in the
           // backend. Add its row so progress events have somewhere
           // to land, or flip the existing row back to Downloading
@@ -1350,7 +1000,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
                 targetPath: payload.targetPath || item.targetPath,
                 representationId: payload.representationId || item.representationId,
                 audioRepresentationId: payload.audioRepresentationId || item.audioRepresentationId,
-                connections: payload.connections || item.connections
+                connections: payload.connections || item.connections,
+                live: payload.live || item.live
               } : item)
             : [...current, {
             id: payload.jobId,
@@ -1365,6 +1016,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             representationId: payload.representationId || undefined,
             audioRepresentationId: payload.audioRepresentationId || undefined,
             connections: payload.connections || undefined,
+            live: payload.live || undefined,
             createdAt: Date.now()
           }]);
         })
@@ -1380,8 +1032,9 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // row must not start (and get echoed back as Downloading) before the
     // authoritative jobs.json state lands.
     if (!seeded) return;
-    // Slots count desktop actives only (see activeDesktop) — a browser
-    // download must not eat a desktop queue slot.
+    // Slots count every active download (see activeDesktop),
+    // browser-started included: those jobs run in this app too,
+    // so they consume a parallel slot like any other.
     const slots = Math.max(0, parallel - activeDesktop);
     // C1: skip ids with a start already in flight. The optimistic flip
     // below is not enough on its own: the effect can re-run before the
@@ -1389,7 +1042,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // the Set — stable across renders — closes that window. Due times
     // are checked against the 15 s schedule tick, not the 1 s clock, so
     // this effect does not re-run every second.
-    const next = items.filter((item) => item.source !== "native" && item.status === "Queued" && !startingIds.current.has(item.id) && (!item.scheduledAt || item.scheduledAt <= scheduleTick)).slice(0, slots);
+    const next = items.filter((item) => item.status === "Queued" && !startingIds.current.has(item.id) && (!item.scheduledAt || item.scheduledAt <= scheduleTick)).slice(0, slots);
     if (!next.length) return;
     const ids = new Set(next.map((item) => item.id));
     next.forEach((item) => startingIds.current.add(item.id));
@@ -1437,7 +1090,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // The format selector is representationId (+ "+" +
           // audioRepresentationId for a merged pick) — the backend
           // re-runs the identical yt-dlp command on resume, and yt-dlp
-          // resumes from its .part files natively. A row picked from
+          // resumes from its .part files. A row picked from
           // the Inspect panel carries the engine's fallback chain as
           // its representationId (audioRepresentationId unset), so it
           // passes through here unchanged.
@@ -1752,11 +1405,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       ? { ...entry, status: "Pausing", detail: item.live ? "Pausing · keeping partial recording…" : "Pausing · saving checkpoint…" }
       : entry));
     try {
-      if (item.source === "native") {
-        await invoke("control_native_download", { jobId: item.id.replace(/^native-/, ""), action: "pause" });
-      } else {
-        await invoke("pause_download", { jobId: item.id });
-      }
+      await invoke("pause_download", { jobId: item.id });
     } catch (error) {
       setItems((current) => current.map((entry) => entry.id === item.id && entry.status === "Pausing"
         ? { ...entry, status: prevStatus, detail: prevDetail }
@@ -1786,53 +1435,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       retry(item);
       return;
     }
-    if (item.source === "native") {
-      if (item.status === "Interrupted" && item.targetPath) {
-        // The browser companion has exited. Hand its persistent checkpoint
-        // to the desktop engine so the user can still continue the download
-        // — direct, HLS and DASH checkpoints all live next to the target.
-        // Keep the companion's bare job ID (matching the JOB_STORE record
-        // left intact by dismiss_native_download) so the desktop engine
-        // reuses the stored browser session cookies on resume.
-        const bareId = item.id.replace(/^native-/, "");
-        // P1-25: a failed handover must surface — the old
-        // `.catch(() => {})` queued a recovery row for a checkpoint
-        // the desktop never received, and the row then failed again
-        // on start with no explanation.
-        try {
-          await invoke("handover_native_download", { jobId: bareId });
-        } catch (error) {
-          setNotice("Could not move the browser checkpoint to the desktop: " + String(error));
-          return;
-        }
-        const recovered: Item = {
-          ...item, id: bareId, source: undefined, status: "Queued",
-          detail: "Recovering browser checkpoint in desktop engine", error: undefined
-        };
-        setItems((current) => [recovered, ...current.filter((entry) => entry.id !== item.id && entry.id !== bareId)]);
-        // P1-26: the handover renames the row (native-<id> -> <id>),
-        // so a selection pointing at the old id would find nothing
-        // and the inspector would close — carry it to the new id.
-        setSelectedId((current) => current === item.id ? bareId : current);
-        // Awaited, not fire-and-forget: a failed save must surface,
-        // or the recovered row lives only in memory and vanishes on
-        // restart with no user signal.
-        const saveFailed = (await syncJobs([recovered])).includes(recovered.id);
-        setNotice(saveFailed
-          ? "Browser checkpoint moved to the desktop queue, but it could not be saved to the job history and will not survive a restart."
-          : "Browser checkpoint moved to the desktop queue.");
-        return;
-      }
-      if (!item.targetPath) { retry(item); return; }
-      try {
-        await invoke("control_native_download", { jobId: item.id.replace(/^native-/, ""), action: "resume" });
-        setItems((current) => current.map((entry) => entry.id === item.id
-          ? { ...entry, status: "Downloading", error: undefined, detail: "Resume requested · continuing saved checkpoint" }
-          : entry));
-      } catch (error) { setNotice(String(error)); }
-      return;
-    }
-    // Desktop direct/HLS/DASH jobs resume the SAME item so the queue
+    // Direct/HLS/DASH jobs resume the SAME item so the queue
     // effect passes its targetPath back and the backend reuses the
     // on-disk checkpoint instead of reserving a fresh target and
     // restarting from scratch.
@@ -1852,48 +1455,6 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       // M-11: cancelling a series ends it — the backend clears the
       // recurrence with the Cancelled state, so clear it locally too.
       setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
-    }
-    if (item.source === "native") {
-      // The row flips to "Cancelling" BEFORE the invoke — the old code
-      // set it after the await, overwriting the "Cancelled" the backend
-      // event had already delivered. If the invoke fails, the row goes
-      // back to the status it had.
-      const prevStatus = item.status;
-      const prevDetail = item.detail;
-      try {
-        if (item.status === "Interrupted") {
-          // No native process owns this job anymore: delete its orphaned
-          // checkpoint locally (if any) and drop its record. A live
-          // recording has no checkpoint — the backend keeps its partial
-          // file, so the row keeps its target and says so. Cancel is
-          // never offered for live jobs, so this is only reachable if a
-          // caller bypasses the button gates.
-          if (item.targetPath) {
-            await invoke("cancel_download", { jobId: item.id, targetPath: item.targetPath });
-          }
-          await invoke("dismiss_native_download", { jobId: item.id.replace(/^native-/, "") }).catch(() => {});
-          setItems((current) => current.map((entry) => entry.id === item.id
-            ? item.live
-              ? { ...entry, status: "Cancelled", detail: "Recording stopped · partial file kept" }
-              : { ...entry, status: "Cancelled", targetPath: undefined, downloaded: 0, percent: 0, detail: "Cancelled · checkpoint removed" }
-            : entry));
-        } else {
-          // Direct, HLS and DASH browser jobs alike: the companion owns
-          // the checkpoint, so cancel goes through its control channel
-          // and the companion deletes its own partial files.
-          setItems((current) => current.map((entry) => entry.id === item.id
-            && !["Completed", "Failed", "Interrupted", "Cancelled"].includes(entry.status)
-            ? { ...entry, status: "Cancelling", detail: "Cancelling browser download…" }
-            : entry));
-          await invoke("control_native_download", { jobId: item.id.replace(/^native-/, ""), action: "cancel" });
-        }
-      } catch (error) {
-        setItems((current) => current.map((entry) => entry.id === item.id && entry.status === "Cancelling"
-          ? { ...entry, status: prevStatus, detail: prevDetail }
-          : entry));
-        setNotice(String(error));
-      }
-      return;
     }
     // C2: route by state, not by targetPath. A job that started — or
     // is starting, its target not yet landed in the frontend — cancels
@@ -1979,41 +1540,16 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (item?.scheduledAt) {
       await invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
     }
-    // A live browser job is cancelled, not removed: the × button on an
-    // active native job acts as Cancel (all kinds alike). A live
-    // recording is the exception — its companion's job already ended
-    // when it paused or failed, so there is no live task to cancel;
-    // fall through to the dismiss below, which drops the stale record
-    // and keeps the recording file.
-    if (item?.source === "native" && !item.live
-        && ["Downloading", "Pausing", "Paused", "Failed"].includes(item.status)) {
-      await cancel(item);
-      release();
-      return;
-    }
-    if (item?.source === "native") {
-      // D10: the desktop never deletes a companion-owned checkpoint with
-      // its own cancel_download — only an Interrupted job (no companion
-      // left) has its orphaned files removed locally. Dismissing asks a
-      // live companion to cancel first and waits for it, so the companion
-      // cannot resurrect the record afterwards. A live Interrupted job
-      // is the exception: its partial file IS the recording, so the
-      // backend must not delete it — cancel_download skips target
-      // deletion for live rows, prefixed id included.
-      if (item.status === "Interrupted" && item.targetPath && !item.live) {
-        await invoke("cancel_download", { jobId: item.id, targetPath: item.targetPath }).catch(() => {});
-      }
-      await invoke("dismiss_native_download", { jobId: item.id.replace(/^native-/, "") }).catch(() => {});
-    } else if (item?.targetPath && item.status !== "Completed" && !item.live) {
-      // Never call cancel_download for a live recording — removing the
-      // row is enough; the file is kept.
+    if (item?.targetPath && item.status !== "Completed" && !item.live) {
+      // Never call cancel_download for a live recording: removing
+      // the row is enough; the file is kept.
       await invoke("cancel_download", { jobId: item.id, targetPath: item.targetPath }).catch(() => {});
     }
     // Drop the durable row too, or a removed job would be re-seeded from
     // the database on the next startup. Awaited: if the store refuses
     // the delete, the row stays in the queue with the failure named, or
     // the UI would claim the job is gone while the backend still has it.
-    if (item?.source !== "native") {
+    {
       try {
         await invoke("remove_job", { jobId: id });
       } catch (error) {
@@ -2043,10 +1579,9 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       add(item.url, item.name, item.kind, item.representationId, item.audioRepresentationId, true);
       return;
     }
-    // A job with a checkpoint on disk resumes from it — a browser job
-    // through its companion, a desktop job through the desktop engine.
-    // Without a checkpoint there is nothing to resume, so a fresh
-    // desktop job is queued instead.
+    // A job with a checkpoint on disk resumes from it. Without a
+    // checkpoint there is nothing to resume, so a fresh job is
+    // queued instead.
     if (item.targetPath) { void resume(item); return; }
     add(item.url, item.name, item.kind, item.representationId, item.audioRepresentationId);
   }
@@ -2054,13 +1589,11 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     const finished = items.filter((item) => item.status === "Completed" || item.status === "Cancelled");
     await Promise.all(finished.filter((item) => item.scheduledAt)
       .map((item) => invoke("cancel_app_wake", { jobId: item.id }).catch(() => {})));
-    await Promise.all(finished.filter((item) => item.source === "native")
-      .map((item) => invoke("dismiss_native_download", { jobId: item.id.replace(/^native-/, "") }).catch(() => {})));
     // Drop the durable rows too, or cleared jobs would be re-seeded from
     // the database on the next startup. A row whose delete fails stays
     // in the queue with the failure named, or the UI would claim it is
     // gone while the backend still has it.
-    const removed = await Promise.all(finished.filter((item) => item.source !== "native")
+    const removed = await Promise.all(finished
       .map((item) => invoke("remove_job", { jobId: item.id })
         .then(() => ({ id: item.id, ok: true as const }))
         .catch(() => ({ id: item.id, ok: false as const }))));
@@ -2352,141 +1885,6 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     } catch (error) {
       setFfmpegStatus(String(error));
     } finally { setFfmpegSaving(false); }
-  }
-  async function registerNativeHost() {
-    const extensionId = nativeExtensionId.trim();
-    if (!extensionId) { setNativeSetupStatus("Enter your browser extension ID first."); return; }
-    setNativeSettingUp(true);
-    setNativeSetupStatus("Registering local browser connection…");
-    try {
-      // m14: when this browser already had a different ID saved, the
-      // shared Chrome/Opera manifest must drop the old origin instead
-      // of accumulating it. Pass the old ID only when no other
-      // user-saved Chrome-key browser still uses it: two browsers
-      // loaded from the same unpacked folder share one ID, and that
-      // origin must stay. A discovered entry does not count: the
-      // shared manifest cannot tell which browser an origin belongs
-      // to, so a discovered Opera entry is only Chrome's ID seen
-      // twice, and counting it would block pruning forever. Other
-      // browsers never count either: only Chrome and Opera share the
-      // manifest, so Edge, Brave, Vivaldi and Firefox IDs cannot
-      // keep a shared-manifest origin alive.
-      const savedIds = readNativeIds();
-      const discoveredIds = readDiscoveredNativeIds();
-      const previousId = savedIds[nativeBrowser] || "";
-      const otherUsesPrevious = previousId !== "" && previousId !== extensionId
-        && Object.entries(savedIds).some(([browser, id]) => browser !== nativeBrowser && id === previousId
-          && isChromeKeyBrowser(browser) && isUserSavedNativeId(browser, savedIds, discoveredIds));
-      const pruneId = previousId !== "" && previousId !== extensionId && !otherUsesPrevious ? previousId : null;
-      const message = await invoke<string>("register_native_host", {
-        browser: nativeBrowser,
-        extensionId,
-        previousExtensionId: pruneId
-      });
-      // Save the ID once: later startups re-register from it silently.
-      const ids = readNativeIds();
-      ids[nativeBrowser] = extensionId;
-      const freshDiscoveredIds = readDiscoveredNativeIds();
-      // m14: the old origin is pruned from the shared manifest, so a
-      // discovered Chrome-key entry that only existed because of that
-      // origin is stale now: drop it, or the next gate run would
-      // re-register the old ID and undo the prune. User-saved entries
-      // are never dropped here (the guard only prunes when none shares
-      // the old ID), and other browsers keep their own entries: Edge,
-      // Brave, Vivaldi and Firefox have their own manifests, so a
-      // shared-manifest prune cannot stale them.
-      if (pruneId && isChromeKeyBrowser(nativeBrowser)) {
-        for (const [browser, id] of Object.entries(ids)) {
-          if (browser !== nativeBrowser && id === pruneId && isChromeKeyBrowser(browser)
-            && freshDiscoveredIds[browser] === pruneId) {
-            delete ids[browser];
-            delete freshDiscoveredIds[browser];
-          }
-        }
-      }
-      localStorage.setItem(NATIVE_IDS_KEY, JSON.stringify(ids));
-      // A manual connect is the user's own choice: it clears this
-      // browser's removed tombstone and its discovered mark, so the
-      // ID counts as user-saved from here on.
-      delete freshDiscoveredIds[nativeBrowser];
-      try { localStorage.setItem(NATIVE_DISCOVERED_KEY, JSON.stringify(freshDiscoveredIds)); } catch { /* best effort */ }
-      writeRemovedNativeBrowsers(readRemovedNativeBrowsers().filter((browser) => browser !== nativeBrowser));
-      setConnectedBrowsers(listNativeBrowsers());
-      setShowAddBrowser(false);
-      setNativeBanner(null);
-      // P1-23: the connection is fixed — a dismissal stored for the
-      // old banner must not hide a future one.
-      setDismissedBannerKind("");
-      setNativeBannerDetail("");
-      setNativeSetupStatus(message + (pruneId && (nativeBrowser === "chrome" || nativeBrowser === "opera")
-        ? " The old extension ID was removed from the shared manifest."
-        : ""));
-    } catch (error) {
-      setNativeSetupStatus(String(error));
-    } finally {
-      setNativeSettingUp(false);
-    }
-  }
-  // Opens the Add form on the first browser that is not connected yet,
-  // with a fresh ID field (Firefox keeps its fixed ID).
-  function openAddBrowser() {
-    const connected = new Set(connectedBrowsers.map((item) => item.browser));
-    const next = NATIVE_BROWSERS.find((item) => !connected.has(item.id));
-    if (!next) return;
-    setNativeBrowser(next.id);
-    setNativeExtensionId(next.id === "firefox" ? "thunderload@example.com" : "");
-    setShowAddBrowser(true);
-  }
-  async function removeNativeBrowser(browser: string) {
-    // One removal at a time — the buttons are disabled while one runs,
-    // and this guard covers a second click before the state update lands.
-    if (removingNativeBrowser) return;
-    const entry = connectedBrowsers.find((item) => item.browser === browser);
-    if (!entry) return;
-    const name = nativeBrowserName(browser);
-    setRemovingNativeBrowser(browser);
-    setNativeSetupStatus(`Removing ${name}…`);
-    try {
-      // The backend decides whether the registration must stay: only
-      // Chrome and Opera on Windows share one, and the frontend cannot
-      // tell that from two browsers that merely loaded the same
-      // unpacked folder (same extension ID, separate registrations).
-      // The still-connected list comes from storage, not state, so a
-      // click before a state update cannot see a stale list.
-      const remainingBrowsers = Object.entries(readNativeIds())
-        .filter(([itemBrowser]) => itemBrowser !== browser)
-        .map(([itemBrowser, extensionId]) => ({ browser: itemBrowser, extensionId }));
-      const result = await invoke<{ message: string; registrationKept: boolean }>("unregister_native_host", {
-        browser,
-        extensionId: entry.extensionId,
-        remainingBrowsers,
-      });
-      const ids = readNativeIds();
-      delete ids[browser];
-      localStorage.setItem(NATIVE_IDS_KEY, JSON.stringify(ids));
-      // M1: removing a browser is explicit. Tombstone it so the next
-      // gate run does not re-persist it from the shared manifest, and
-      // drop its discovered mark so it never blocks pruning again.
-      // Only a manual re-connect in Settings clears the tombstone.
-      const discoveredIds = readDiscoveredNativeIds();
-      delete discoveredIds[browser];
-      try { localStorage.setItem(NATIVE_DISCOVERED_KEY, JSON.stringify(discoveredIds)); } catch { /* best effort */ }
-      const removed = readRemovedNativeBrowsers();
-      if (!removed.includes(browser)) {
-        removed.push(browser);
-        writeRemovedNativeBrowsers(removed);
-      }
-      const remaining = listNativeBrowsers();
-      setConnectedBrowsers(remaining);
-      if (!remaining.length) setNativeBanner("missing-id");
-      setNativeSetupStatus(result.registrationKept
-        ? `${name} removed. Its browser registration stays — another connected browser uses the same extension ID.`
-        : `${name} removed.`);
-    } catch (error) {
-      setNativeSetupStatus(String(error));
-    } finally {
-      setRemovingNativeBrowser(null);
-    }
   }
   async function downloadExtensionFile(kind: "chromium" | "firefox") {
     const isFirefox = kind === "firefox";
@@ -2795,15 +2193,6 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       <header className="topbar"><div>THUNDERLOAD <span>/</span> {title.toUpperCase()}</div><button className="quiet-button folder-button" onClick={openFolder}>Open downloads folder ↗</button></header>
       <div className="content-row">
       <div className="page">
-        {nativeBanner && dismissedBannerKind !== nativeBanner && <div className="setup-banner" role="status">
-          <div><strong>{nativeBanner === "missing-id" ? "Browser connection not set up yet" : "Browser connection could not be restored"}</strong><p>{nativeBanner === "missing-id"
-            ? "Downloads from the browser extension need a one-time connection. It takes a minute: install the extension, copy its ID, and connect it in Settings."
-            : "ThunderLoad tried to reconnect " + (nativeBannerDetail || "a browser whose extension ID was saved before") + ", but registration failed. " + configuredBrowsersText() + " If the browser you are using is not in that list, connect that browser in Settings. Setting up a browser that is already connected will not fix the one you are actually using."}</p></div>
-          <div className="setup-banner-actions">
-            <button className="secondary-button" onClick={() => goTo("settings")}>Set up browser connection →</button>
-            <button className="quiet-button" onClick={() => { if (nativeBanner) setDismissedBannerKind(nativeBanner); }}>Dismiss</button>
-          </div>
-        </div>}
         <div className="page-heading"><div><h1>{title}</h1></div>{page !== "settings" && <button className="primary-button" onClick={() => setAddOpen(true)}>＋ Add</button>}</div>
         {/* P1-25: the global notice lives here, above the view switch,
           so it shows on every page — it used to render only on
@@ -2854,7 +2243,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           <div className="settings-section"><div><h2>Transfer behaviour</h2><p>Saved locally. Applies to new downloads.</p></div>
             <label className="setting-row"><span><strong>Connections per file</strong><small>Parallel connections per file, for direct, HLS and DASH downloads. Applies to new downloads; a resumed direct download keeps the connections it started with, when one was recorded — a job with no recorded count resumes at the current setting; HLS/DASH resumes use the current setting.</small></span><select className="select-field" value={connections} onChange={(event) => setConnections(Number(event.target.value))}>{[1, 2, 4, 8, 16].map((n) => <option key={n} value={n}>{n} {n === 1 ? "connection" : "connections"}</option>)}</select></label>
             <label className="setting-row"><span><strong>Simultaneous downloads</strong></span><select className="select-field" value={parallel} onChange={(event) => setParallel(Number(event.target.value))}>{[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} {n === 1 ? "download" : "downloads"}</option>)}</select></label>
-            <label className="setting-row"><span><strong>Speed limit</strong><small>Applies to active direct, HLS and DASH transfers in each ThunderLoad process. Browser companion and desktop share this saved setting; each process enforces its own aggregate cap. Zero means unlimited.</small></span><select className="select-field" value={speedLimit} onChange={(event) => setSpeedLimit(Number(event.target.value))}>
+            <label className="setting-row"><span><strong>Speed limit</strong><small>Applies to active direct, HLS and DASH transfers, including browser-started downloads. Zero means unlimited.</small></span><select className="select-field" value={speedLimit} onChange={(event) => setSpeedLimit(Number(event.target.value))}>
               <option value={0}>Unlimited</option><option value={262144}>256 KB/s</option><option value={524288}>512 KB/s</option><option value={1048576}>1 MB/s</option><option value={2097152}>2 MB/s</option><option value={5242880}>5 MB/s</option><option value={10485760}>10 MB/s</option>
             </select></label>
           </div>
@@ -2872,57 +2261,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <input id="ffmpeg-path" className="field" value={ffmpegPath} onChange={(event) => setFfmpegPath(event.target.value)} placeholder="ffmpeg" />
               <button className="secondary-button" onClick={saveFfmpegPath} disabled={ffmpegSaving}>{ffmpegSaving ? "Checking…" : "Verify & save"}</button>
             </div>
-            {ffmpegStatus && <div className="notice native-host-notice">{ffmpegStatus}</div>}
+            {ffmpegStatus && <div className="notice settings-notice">{ffmpegStatus}</div>}
             <p className="footnote">ThunderLoad verifies the executable by running <code>ffmpeg -version</code>, then saves its path in your local app configuration. An empty value clears the custom path and falls back to FFmpeg on PATH.</p>
-          </div>
-          <div className="rule" />
-          <div className="settings-section">
-            <div><h2>Browser connection</h2><p>Register the optional local engine for adaptive video downloads. Direct file downloads work without this connection. Connect as many browsers as you like — each one stays connected and can send downloads at the same time.</p></div>
-            {connectedBrowsers.map((item) => (
-              <div className="setting-row" key={item.browser}>
-                <div><strong>{nativeBrowserName(item.browser)}</strong><small>Extension ID {item.extensionId}</small></div>
-                <button className="quiet-button" disabled={removingNativeBrowser !== null} onClick={() => removeNativeBrowser(item.browser)}>{removingNativeBrowser === item.browser ? "Removing…" : "Remove"}</button>
-              </div>
-            ))}
-            {/* M9: name the browsers that are NOT configured too. The
-              extension in one of these cannot reach ThunderLoad, and
-              the user needs to see that at a glance instead of being
-              told only to "complete the setup" for a browser that is
-              already connected. */}
-            {NATIVE_BROWSERS.filter((item) => !connectedBrowsers.some((entry) => entry.browser === item.id)).map((item) => (
-              <div className="setting-row" key={item.id}>
-                <div><strong>{item.name}</strong><small>Not connected - the extension in this browser cannot reach ThunderLoad until you connect it here.</small></div>
-              </div>
-            ))}
-            {connectedBrowsers.length < NATIVE_BROWSERS.length && !showAddBrowser && (
-              <div className="setting-row">
-                <div><strong>Add another browser</strong></div>
-                <button className="secondary-button" disabled={removingNativeBrowser !== null} onClick={openAddBrowser}>Add browser</button>
-              </div>
-            )}
-            {showAddBrowser && (
-              <div className="native-host-grid">
-                <label><span>Browser</span><select className="select-field" value={nativeBrowser} onChange={(event) => {
-                  const next = event.target.value;
-                  setNativeBrowser(next);
-                  setNativeExtensionId(readNativeIds()[next] || (next === "firefox" ? "thunderload@example.com" : ""));
-                }}>
-                  {NATIVE_BROWSERS.filter((item) => !connectedBrowsers.some((entry) => entry.browser === item.id)).map((item) => (
-                    <option key={item.id} value={item.id}>{item.name}</option>
-                  ))}
-                </select></label>
-                <label><span>Extension ID</span><input className="field" value={nativeExtensionId} onChange={(event) => setNativeExtensionId(event.target.value)} placeholder={nativeBrowser === "firefox" ? "thunderload@example.com" : "32 characters a–p"} /></label>
-                <button className="secondary-button" onClick={registerNativeHost} disabled={nativeSettingUp || removingNativeBrowser !== null}>{nativeSettingUp ? "Registering…" : "Connect browser"}</button>
-              </div>
-            )}
-            {showAddBrowser && connectedBrowsers.length > 0 && <p className="footnote">Already connected: {connectedBrowsers.map((item) => nativeBrowserName(item.browser) + " (extension ID " + item.extensionId + ")").join(", ")}. Pick the browser the extension is actually loaded in. Connecting a browser that is already in this list will not fix a different browser.</p>}
-            {nativeSetupStatus && <div className="notice native-host-notice">{nativeSetupStatus}</div>}
-            <ol className="setup-steps">
-              <li><strong>Install the extension first</strong> — download it below in Browser extension files and load it in your browser (Chromium: Load unpacked in developer mode; Firefox: Install Add-on From File).</li>
-              <li><strong>Find the extension ID</strong> — open <code>chrome://extensions</code> (Edge: <code>edge://extensions</code>, Brave: <code>brave://extensions</code>, Opera: <code>opera://extensions</code>, Vivaldi: <code>vivaldi://extensions</code>), turn <strong>Developer mode</strong> on, and copy the <strong>ID</strong> shown under the ThunderLoad extension. Firefox uses the fixed ID <code>thunderload@example.com</code> — it is filled in for you.</li>
-              <li><strong>Connect it here</strong> — paste the ID above, choose your browser, and click <strong>Connect browser</strong>. ThunderLoad copies the native host into place, writes the browser manifest, and registers it. You only do this once per browser.</li>
-              <li><strong>Restart the browser</strong>. The extension already has the permission it needs, so it connects on its own. Nothing to allow. ThunderLoad re-registers automatically on later startups, and again when a browser download arrives, if the registration ever goes missing.</li>
-            </ol>
           </div>
           <div className="rule" />
           <div className="settings-section">
@@ -2939,6 +2279,11 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             {linkStatus && linkStatus.pairedBrowsers.length === 0 && (
               <div className="setting-row"><div><strong>No browser paired yet</strong><small>When the extension connects for the first time, an Allow prompt appears here in the app.</small></div></div>
             )}
+            <ol className="setup-steps">
+              <li><strong>Install the extension first</strong> — download it below in Browser extension files and load it in your browser (Chromium: Load unpacked in developer mode; Firefox: Install Add-on From File).</li>
+              <li><strong>Connect from the extension</strong> — open the ThunderLoad extension in the browser and click <strong>Connect</strong>. No extension ID to copy.</li>
+              <li><strong>Allow it here</strong> — ThunderLoad shows an Allow prompt naming the browser. Choose <strong>Allow</strong> once and that browser stays paired; it reconnects on its own after that. Remove a browser above to unpair it.</li>
+            </ol>
           </div>
           <div className="rule" />
           <div className="settings-section">
@@ -2952,7 +2297,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <button className="secondary-button" onClick={() => downloadExtensionFile("firefox")} disabled={extensionFileSaving}>Download XPI</button>
             </div>
             <p className="footnote">Firefox release only accepts Mozilla-signed add-ons, so until the AMO-signed build exists this file loads on Firefox Developer Edition or Nightly (with xpinstall.signatures.required switched off). It is not promised to work on release Firefox today.</p>
-            {extensionFileStatus && <div className="notice native-host-notice">{extensionFileStatus}</div>}
+            {extensionFileStatus && <div className="notice settings-notice">{extensionFileStatus}</div>}
           </div>
           <div className="rule" />
           <div className="settings-section">
@@ -2961,13 +2306,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               <div><strong>yt-dlp {ytdlpTools ? (ytdlpTools.ytdlp.present ? (ytdlpTools.ytdlp.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.ytdlp.version ? " · " + ytdlpTools.ytdlp.version : "")) : "· Not installed") : "· Checking…"}</strong><small>Extracts video formats from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch and Vimeo.</small></div>
               <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null}>Download yt-dlp</button>
             </div>
-            {ytdlpToolProgress?.tool === "yt-dlp" && <div className="notice native-host-notice">yt-dlp download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
+            {ytdlpToolProgress?.tool === "yt-dlp" && <div className="notice settings-notice">yt-dlp download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             <div className="setting-row">
               <div><strong>Deno {ytdlpTools ? (ytdlpTools.deno.present ? (ytdlpTools.deno.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.deno.version ? " · " + ytdlpTools.deno.version : "")) : "· Not installed") : "· Checking…"}</strong><small>JavaScript runtime yt-dlp needs for YouTube's full quality. Without it, YouTube falls back to fewer formats.</small></div>
               <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null}>Download Deno</button>
             </div>
-            {ytdlpToolProgress?.tool === "Deno" && <div className="notice native-host-notice">Deno download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
-            {ytdlpUpdateStatus && <div className="notice native-host-notice">{ytdlpUpdateStatus}</div>}
+            {ytdlpToolProgress?.tool === "Deno" && <div className="notice settings-notice">Deno download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
+            {ytdlpUpdateStatus && <div className="notice settings-notice">{ytdlpUpdateStatus}</div>}
             <div className="setting-row">
               <div><strong>Update yt-dlp</strong><small>YouTube changes often — an extractor error usually means yt-dlp needs an update. This downloads and installs the latest release.</small></div>
               <button className="secondary-button" onClick={() => void checkYtDlpUpdate()} disabled={ytdlpCheckingUpdate}>{ytdlpCheckingUpdate ? "Updating…" : "Update yt-dlp"}</button>
