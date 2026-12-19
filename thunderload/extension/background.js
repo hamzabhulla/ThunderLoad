@@ -97,10 +97,11 @@ function engineErrorMessage(message) {
 // PR 2 fallback, shared sentence: every browser-fallback outcome
 // (panel, intercept queue, context menu) reports this same line,
 // so the user always knows the file is coming from the browser,
-// not the engine, and what to do about it. It says downloading,
-// not downloaded: browserDownload resolves when Chrome creates
-// the download, and it can still fail or be cancelled after that.
-const BROWSER_FALLBACK_MESSAGE = "Downloading in the browser. Connect the desktop app for engine downloads.";
+// not the engine, and what to do about it. It says started, not
+// downloaded: browserDownload resolves when Chrome creates the
+// download, it can still fail or be cancelled after that, and
+// the stored notice is shown again on later opens.
+const BROWSER_FALLBACK_MESSAGE = "Download started in the browser. Connect the desktop app for engine downloads.";
 
 // URLs of browser downloads this extension started itself. The
 // interceptor skips a marked URL once, so a fallback or subtitle
@@ -806,9 +807,9 @@ async function readDownloadNotice() {
   try {
     const notice = (await api.storage?.local?.get(LAST_DOWNLOAD_NOTICE_KEY))?.[LAST_DOWNLOAD_NOTICE_KEY] || null;
     // Notices stored by older builds claim the browser download
-    // finished. All that was ever known is that it started, so
-    // report the current wording instead of the stored claim.
-    if (notice?.ok && typeof notice.message === "string" && notice.message.startsWith("Downloaded in the browser")) {
+    // finished or is still running. All that was ever known is
+    // that it started, so report the current wording instead.
+    if (notice?.ok && typeof notice.message === "string" && (notice.message.startsWith("Downloaded in the browser") || notice.message.startsWith("Downloading in the browser"))) {
       notice.message = BROWSER_FALLBACK_MESSAGE;
     }
     return notice;

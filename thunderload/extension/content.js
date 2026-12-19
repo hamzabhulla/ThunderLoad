@@ -837,7 +837,7 @@
   }
   async function onPanelDownloadSilent() {
     panelDownloadWatchdogTimer = null;
-    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || !panelDownloadJobId) return;
+    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || panelDownloadState.phase === "browser" || !panelDownloadJobId) return;
     const jobId = panelDownloadJobId;
     // Re-check with the background: a download the worker still
     // tracks is alive (slow start, big file), so the wait
@@ -854,7 +854,7 @@
       // so the job is lost with it.
       tracked = false;
     }
-    if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadJobId !== jobId) return;
+    if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadState?.phase === "browser" || panelDownloadJobId !== jobId) return;
     if (tracked) {
       panelDownloadSilentRechecks += 1;
       if (panelDownloadSilentRechecks >= PANEL_DOWNLOAD_MAX_SILENT_RECHECKS) {
@@ -916,7 +916,7 @@
     if (state.phase === "error") return state.text || "Download failed.";
     // A browser download is only known to have started, so it gets
     // its own phase and text, never a complete state or a percent.
-    if (state.phase === "browser") return state.text || "Downloading in the browser.";
+    if (state.phase === "browser") return state.text || "Download started in the browser.";
     if (state.phase === "complete") return state.text || "Download complete";
     if (state.phase === "preparing") return state.text || "Preparing download…";
     if (state.phase === "paused") return "Paused";
@@ -1039,7 +1039,7 @@
       const failedText = notice.kind === "intercept-failed" || notice.kind === "intercept-unknown"
         ? (notice.error || "Download failed.")
         : "Browser download failed: " + (notice.error || "Unknown error.");
-      panelDownloadState = { label: "Download", phase: notice.ok ? "browser" : "error", text: notice.ok ? (notice.message || "Downloading in the browser.") : failedText, fromNotice: true };
+      panelDownloadState = { label: "Download", phase: notice.ok ? "browser" : "error", text: notice.ok ? (notice.message || "Download started in the browser.") : failedText, fromNotice: true };
     } else return;
     if (isPanelOpen()) progressSection();
   }
@@ -1584,8 +1584,8 @@
     // kinds clear fromNotice when an inspect succeeds; a direct
     // panel runs no inspect, so the row render clears it before
     // the progress section below is built. Only a failure is
-    // cleared: a completed fallback outcome is a fact about the
-    // past, not a stale error, so it stays (see F7).
+    // cleared: a fallback that started in the browser is a fact
+    // about the past, not a stale error, so it stays (see F7).
     if (panelPrimary.kind === "Direct media" && panelDownloadState?.fromNotice && panelDownloadState.phase === "error") { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
     panel.replaceChildren();
     // Slice 5: the video/page title at the top, the quality list as
@@ -1830,10 +1830,10 @@
       syncPanelDownloadWatchdog();
       if (result.browserDownload) {
         // PR 2: standalone browser fallback. The desktop app is not
-        // connected, so this direct file is downloading in the
-        // browser instead of the engine. Keep the label in the
-        // panel so it stays visible, without claiming it finished.
-        panelDownloadState = { label, phase: "browser", text: result.message || "Downloading in the browser." };
+        // connected, so this direct file started in the browser
+        // instead of the engine. Keep the label in the panel so
+        // it stays visible, without claiming it finished.
+        panelDownloadState = { label, phase: "browser", text: result.message || "Download started in the browser." };
         progressSection();
       } else if (!panelDownloadJobId) {
         // No jobId to track (older host): fall back to the toast.

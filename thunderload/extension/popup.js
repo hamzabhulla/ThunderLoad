@@ -1151,7 +1151,7 @@ async function scanActiveTab() {
       // matched against this tab's page URL or its sources, not the
       // page URL alone. A notice with no URL still shows, as before.
       const noticeForThisTab = !storedNotice.url || storedNotice.url === pageUrl || sources.some((source) => source.url === storedNotice.url);
-      if (noticeForThisTab && !lastFallbackNotice) lastFallbackNotice = storedNotice.ok ? (storedNotice.message || "Downloading in the browser.") : ("Browser download failed: " + (storedNotice.error || "Unknown error."));
+      if (noticeForThisTab && !lastFallbackNotice) lastFallbackNotice = storedNotice.ok ? (storedNotice.message || "Download started in the browser.") : ("Browser download failed: " + (storedNotice.error || "Unknown error."));
     }
     if (result.ytdlp) {
       // An inspect already ran for this tab (this popup session or
@@ -1297,7 +1297,7 @@ api.runtime.onMessage.addListener((message) => {
   // An ok context result only comes from the browser fallback, so
   // the download has started, not finished.
   if (message?.type === "CONTEXT_DOWNLOAD_RESULT") {
-    showToast(message.result?.ok ? "Downloading in the browser." : (message.result?.error || "Download failed"));
+    showToast(message.result?.ok ? "Download started in the browser." : (message.result?.error || "Download failed"));
   }
 });
 loadInterceptToggle();
