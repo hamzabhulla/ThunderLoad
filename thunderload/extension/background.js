@@ -759,7 +759,7 @@ if (api.downloads?.onCreated) {
 // the last resort. That "exactly once" used to rest only on
 // interceptDownload's byExtensionId check, but a failed engine
 // download was observed looping back into the queue and downloading
-// in the browser again and again — so browserDownload marks its
+// in the browser again and again, so browserDownload marks its
 // URL in fallbackUrls before starting the download, and
 // interceptDownload skips a marked URL one-shot. The mark is the
 // guarantee; byExtensionId is only the second line of defence. The
