@@ -1022,14 +1022,19 @@
       // that succeeds clears it; a direct panel runs no inspect.
       if (panelPrimary?.kind === "Direct media") return;
       panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
-    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback") {
+    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown") {
       // F7: a fallback notice has no tabId, so it is matched by URL
       // instead, and shown with the same sentence the popup uses.
       // F4: a failed fallback is a stored failure like any other,
       // so a direct panel skips it too; a fallback that succeeded
       // is a completed outcome, not a stale error, so it shows.
       if (!notice.ok && panelPrimary?.kind === "Direct media") return;
-      panelDownloadState = { label: "Download", phase: notice.ok ? "complete" : "error", percent: notice.ok ? 100 : undefined, text: notice.ok ? (notice.message || "Downloaded in the browser.") : ("Browser download failed: " + (notice.error || "Unknown error.")), fromNotice: true };
+      // An intercepted download that stopped never reached the
+      // browser, so its notice stands as written.
+      const failedText = notice.kind === "intercept-failed" || notice.kind === "intercept-unknown"
+        ? (notice.error || "Download failed.")
+        : "Browser download failed: " + (notice.error || "Unknown error.");
+      panelDownloadState = { label: "Download", phase: notice.ok ? "complete" : "error", percent: notice.ok ? 100 : undefined, text: notice.ok ? (notice.message || "Downloaded in the browser.") : failedText, fromNotice: true };
     } else return;
     if (isPanelOpen()) progressSection();
   }

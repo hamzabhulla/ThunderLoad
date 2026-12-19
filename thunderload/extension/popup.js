@@ -1133,6 +1133,12 @@ async function scanActiveTab() {
         lastDownloadError = storedNotice.error || "Download failed.";
         lastDownloadDetail = storedNotice.detail || null;
       }
+    } else if (storedNotice?.kind === "intercept-failed" || storedNotice?.kind === "intercept-unknown") {
+      // No browser download ran for these, so no "Browser download
+      // failed" prefix, and no tab match either: the notice URL is
+      // the file the user tried to download, not this tab's page,
+      // and hiding it would leave the missing download unexplained.
+      if (!lastFallbackNotice) lastFallbackNotice = storedNotice.error || "Download failed.";
     } else if (storedNotice) {
       // N1: a fallback carries no tabId, so the background passes it
       // through for every tab. Match it against this tab first, or a

@@ -694,8 +694,9 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
 // ThunderLoad instead of the browser. onCreated fires when the
 // download starts, before any bytes land, so cancel + erase + a
 // engine start swaps the app in with no partial file left behind.
-// Fail-open: if the engine cannot start it, the browser download is
-// restarted so the user still gets the file. Own downloads (started
+// Only a closed app hands the file back to the browser (see the
+// queue below); any other failure stops with a stored notice.
+// Own downloads (started
 // by this extension, e.g. the context-menu fallback) are never
 // intercepted — that would loop forever. Incognito and non-http(s)
 // downloads stay with the browser.
@@ -751,12 +752,14 @@ if (api.downloads?.onCreated) {
   api.downloads.onCreated.addListener((downloadItem) => { interceptDownload(downloadItem).catch(() => {}); });
 }
 
-// Slice 6: interception transport. An intercepted download that
-// cannot reach the app is QUEUED and retried (5s, 15s, 30s)
-// — never silently dropped, never double-downloaded (dedupe by URL,
-// in-flight guard, entry removed before any fallback). When the
-// retries are exhausted the browser download runs exactly once as
-// the last resort. That "exactly once" used to rest only on
+// Slice 6: interception transport. An intercepted download is
+// QUEUED (dedupe by URL, in-flight guard, entry removed before
+// any fallback). Only an app that is not running earns retries
+// (5s, 15s, 30s) and then the browser download exactly once as
+// the last resort. Pairing needed, an engine error, or an
+// outcome the app may already have accepted stops at once with
+// a stored notice, never a browser copy. That "exactly once"
+// used to rest only on
 // interceptDownload's byExtensionId check, but a failed engine
 // download was observed looping back into the queue and downloading
 // in the browser again and again, so browserDownload marks its
@@ -837,15 +840,21 @@ async function tryIntercept(entry) {
     persistInterceptQueue();
     return;
   }
-  if (started?.cause === "outcome-unknown") {
-    // The app may have accepted this start before the answer
-    // was lost. Retrying or falling back to the browser could
-    // download the file twice, so the entry stops here and the
-    // stored notice says to check the app.
+  if (started?.cause !== "app-not-running") {
+    // Anything but a closed app stops here. Waiting will not fix
+    // a pairing the user has not granted or an engine error, and
+    // a browser copy would bypass the one, hide the other, or
+    // duplicate a start the app may have accepted before its
+    // answer was lost. The stored notice is what the popup and
+    // panel show on open.
     clearTimeout(entry.timer);
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
-    recordDownloadNotice({ kind: "intercept-unknown", url: entry.url, filename: entry.filename, ok: false, error: started.error });
+    if (started?.cause === "outcome-unknown") {
+      recordDownloadNotice({ kind: "intercept-unknown", url: entry.url, filename: entry.filename, ok: false, error: started.error });
+    } else {
+      recordDownloadNotice({ kind: "intercept-failed", url: entry.url, filename: entry.filename, ok: false, error: "This download was not started. " + (started?.error || "ThunderLoad could not start this download.") });
+    }
     return;
   }
   entry.attempts += 1;
