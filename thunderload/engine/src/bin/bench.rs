@@ -268,7 +268,7 @@ fn parse_range(header: &str) -> Option<(usize, usize)> {
 // ---------------------------------------------------------------------------
 
 /// Median of a non-empty list, averaging the two middle values for
-/// even counts instead of taking the slower one (M4).
+/// even counts instead of taking the slower one.
 fn median_duration(mut values: Vec<Duration>) -> Duration {
     values.sort_unstable();
     let middle = values.len() / 2;
@@ -301,7 +301,7 @@ fn median_u64(mut values: Vec<u64>) -> u64 {
 
 /// One bench's result: per-run wall times and the byte count each run
 /// covered. Throughput is the median of the per-run throughputs, so a
-/// run's time is always paired with that same run's bytes (M4) — the
+/// run's time is always paired with that same run's bytes, the
 /// resume bench's remaining bytes vary run to run, and pairing the
 /// median time with the median bytes would mix two different runs.
 struct BenchResult {
@@ -351,7 +351,7 @@ impl BenchResult {
 /// Removes the run's temp dir when it goes out of scope, so a failed
 /// run (bail, verify failure, outcome mismatch) cleans up like a
 /// successful one instead of leaking up to a 256 MiB preallocated
-/// `.part` file in /tmp (M1). Removal is best-effort: a failure to
+/// `.part` file in /tmp. Removal is best-effort: a failure to
 /// delete must not mask the bench's own result.
 struct TempDirGuard(PathBuf);
 
@@ -447,7 +447,7 @@ async fn bench_direct(connections: usize, runs: usize) -> anyhow::Result<BenchRe
     for _ in 0..runs {
         let dir = fresh_dir("direct");
         tokio::fs::create_dir_all(&dir).await?;
-        // Cleans up on success AND on failure (M1).
+        // Cleans up on success AND on failure.
         let _guard = TempDirGuard(dir.clone());
         let target = dir.join("file.bin");
         let (control_tx, control_rx) = new_control();
@@ -492,7 +492,7 @@ async fn bench_sequential(runs: usize) -> anyhow::Result<BenchResult> {
     for _ in 0..runs {
         let dir = fresh_dir("sequential");
         tokio::fs::create_dir_all(&dir).await?;
-        // Cleans up on success AND on failure (M1).
+        // Cleans up on success AND on failure.
         let _guard = TempDirGuard(dir.clone());
         let target = dir.join("file.bin");
         let (control_tx, control_rx) = new_control();
@@ -536,7 +536,7 @@ async fn bench_hls(runs: usize) -> anyhow::Result<BenchResult> {
     for _ in 0..runs {
         let dir = fresh_dir("hls");
         tokio::fs::create_dir_all(&dir).await?;
-        // Cleans up on success AND on failure (M1).
+        // Cleans up on success AND on failure.
         let _guard = TempDirGuard(dir.clone());
         let target = dir.join("video.mp4");
         let (control_tx, control_rx) = new_control();
@@ -590,7 +590,7 @@ async fn bench_dash(runs: usize) -> anyhow::Result<BenchResult> {
     for _ in 0..runs {
         let dir = fresh_dir("dash");
         tokio::fs::create_dir_all(&dir).await?;
-        // Cleans up on success AND on failure (M1).
+        // Cleans up on success AND on failure.
         let _guard = TempDirGuard(dir.clone());
         let target = dir.join("movie.mp4");
         let (control_tx, control_rx) = new_control();
@@ -638,7 +638,7 @@ async fn bench_resume(runs: usize) -> anyhow::Result<BenchResult> {
     for _ in 0..runs {
         let dir = fresh_dir("resume");
         tokio::fs::create_dir_all(&dir).await?;
-        // Cleans up on success AND on failure (M1).
+        // Cleans up on success AND on failure.
         let _guard = TempDirGuard(dir.clone());
         let target = dir.join("file.bin");
         // Phase 1: download with 8 connections, pause at ~50%.
@@ -675,7 +675,7 @@ async fn bench_resume(runs: usize) -> anyhow::Result<BenchResult> {
                 break;
             }
             // If the task finished before we saw 50%, the bench is
-            // meaningless — but first find out WHY it finished (M2): if
+            // meaningless, but first find out WHY it finished: if
             // the engine errored, that error is the diagnosis, not the
             // race. Only a genuine completion means the download won
             // the race against the pause.
@@ -804,7 +804,7 @@ fn parse_args() -> anyhow::Result<Args> {
     };
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
-        // `--flag=value` form (I1).
+        // `--flag=value` form.
         if let Some(value) = arg.strip_prefix("--runs=") {
             args.runs = value.parse()?;
             anyhow::ensure!(args.runs >= 1, "--runs must be at least 1");
@@ -870,7 +870,7 @@ fn format_duration(duration: Duration) -> String {
 /// Payload whose byte at offset `i` is `i % 251`: no two 64 KiB
 /// regions are identical, so a segment written to the wrong offset
 /// (or duplicated) fails the byte-for-byte check instead of passing
-/// silently the way a uniform `b'A'` payload would (P3).
+/// silently the way a uniform `b'A'` payload would.
 fn distinct_payload(size: usize) -> Vec<u8> {
     (0..size).map(|index| (index % 251) as u8).collect()
 }
@@ -946,7 +946,7 @@ async fn async_main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// Pins the fixture's Range parsing (M3): the closed form every
+    /// Pins the fixture's Range parsing: the closed form every
     /// bench sends, the open-ended form the sequential-resume path
     /// sends, and the malformed inputs that fall back to a full-body
     /// 200. The reversed range parses here and is rejected with 416
@@ -971,7 +971,7 @@ mod tests {
     }
 
     /// The median helpers average the two middle values for even
-    /// counts instead of taking the slower one (M4).
+    /// counts instead of taking the slower one.
     #[test]
     fn median_helpers() {
         assert_eq!(
@@ -996,7 +996,7 @@ mod tests {
     }
 
     /// Throughput pairs each run's bytes with that same run's time
-    /// (M4): two runs with different bytes must not be mixed.
+    /// two runs with different bytes must not be mixed.
     #[test]
     fn bench_result_pairs_per_run_bytes_with_per_run_time() {
         let result = BenchResult::new(

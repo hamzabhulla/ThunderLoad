@@ -1,4 +1,4 @@
-//! Browser session handoff (Slice 6).
+//! Browser session handoff.
 //!
 //! A browser-started download carries the session it needs to fetch
 //! cookie-bound / signed / authenticated URLs: the cookies for the
@@ -60,7 +60,7 @@ pub struct SessionHeaders {
     pub referer: Option<String>,
     /// Browser User-Agent, used instead of the engine default when set.
     /// The extension sends camelCase `userAgent`; the alias keeps that
-    /// handoff from silently dropping the browser's User-Agent (P1-26).
+    /// handoff from silently dropping the browser's User-Agent.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "userAgent")]
     pub user_agent: Option<String>,
     /// Origin the cookies belong to, e.g. `"https://example.com"`.
@@ -89,7 +89,7 @@ impl SessionHeaders {
     /// `chrome://` page) must not poison a handoff that also carries
     /// cookies — `validate` rejects non-HTTP referers, so accepting one
     /// here used to make the host drop the whole session, valid cookies
-    /// included (F5).
+    /// included.
     pub fn with_referer(referer: Option<&str>) -> Option<Self> {
         referer
             .filter(|value| !value.is_empty())
@@ -108,7 +108,7 @@ impl SessionHeaders {
     /// to, and the segment-plan comparison already catches any manifest
     /// change they cause. Checkpoint identity uses this, so a
     /// referer/UA-only change resumes instead of restarting and
-    /// deleting finished segments (F4).
+    /// deleting finished segments.
     pub fn credential_identity(&self) -> (&Option<String>, &Option<String>) {
         (&self.cookies, &self.origin)
     }
@@ -270,7 +270,7 @@ pub fn apply_session_manifest(
 }
 
 /// What the user sees when a server answers 401/403 to a download
-/// request (Slice 5): a bare "HTTP 403" tells them nothing they can
+/// request: a bare "HTTP 403" tells them nothing they can
 /// act on. The fix is almost always on their side — open the page in
 /// the browser while logged in, then try again — so say that instead
 /// of the status code. This is a label, not a diagnosis: a 403 can
@@ -316,16 +316,14 @@ pub fn map_auth_error(error: reqwest::Error) -> anyhow::Error {
 /// User-facing text for a failed engine call: a 401/403 anywhere in
 /// the error chain becomes the login label, anything else keeps its
 /// own message — unless it is one of the known failure shapes below,
-/// which get a plain-language label of their own (Slice 6). The
-/// Every job failure funnels through this one function, so a
-/// gated download reads the same in the app
-/// whether it started in the browser or on the desktop.
+/// which get a plain-language label of their own. Every job
+/// failure funnels through this one function, so a gated download
+/// reads the same in the app whether it started in the browser or
+/// on the desktop.
 ///
-/// Label precedence (open question, Slice 5/6 — preserved as-is, Hamza
-/// to decide): auth wins over everything, including Slice 4's
-/// refresh-exhaustion expiry message, because a 401/403 in the chain
-/// is the login label by design. If Hamza decides expiry should win,
-/// the change is one branch here.
+/// Label precedence is intentional: auth wins over everything,
+/// including the refresh-exhaustion expiry message, because a
+/// 401/403 in the chain is the login label by design.
 pub fn error_text(error: &anyhow::Error) -> String {
     if let Some(label) = auth_failure_label(error) {
         return label.to_string();
@@ -383,7 +381,7 @@ fn truncate_detail_text(text: &str) -> String {
 }
 
 /// Plain-language labels for the failure shapes whose cause is known
-/// (Slice 6), checked after auth. A 404 is a gone file, a 416 is a
+/// checked after auth. A 404 is a gone file, a 416 is a
 /// resume the server will not honour, a 5xx is the server's fault, and
 /// a transport failure is a connection problem — none of those is a
 /// login problem, and none of them deserves a bare status code or a
@@ -569,7 +567,7 @@ impl Resolve for ValidatingResolver {
 /// Rejects non-HTTP(S) schemes unconditionally, and (outside unit tests,
 /// which bind local `127.0.0.1` mock servers) rejects localhost,
 /// unspecified, loopback, link-local, and private addresses — including
-/// the audit ranges (CGNAT, multicast, broadcast, benchmarking,
+/// the special ranges (CGNAT, multicast, broadcast, benchmarking,
 /// reserved, NAT64) — to guard against SSRF. The bench binary opts
 /// into a loopback exemption via `THUNDERLOAD_ALLOW_LOCALHOST=1`.
 ///
@@ -722,7 +720,7 @@ mod tests {
 
     #[test]
     fn user_agent_deserializes_from_camel_case_alias() {
-        // P1-26: the extension sends `userAgent`; without the alias the
+        // The extension sends `userAgent`; without the alias the
         // browser's User-Agent was silently dropped on every request.
         let parsed: SessionHeaders =
             serde_json::from_str(r#"{"userAgent":"Mozilla/5.0","origin":"https://example.com"}"#)
@@ -754,7 +752,7 @@ mod tests {
             let parsed: std::net::IpAddr = ip.parse().unwrap();
             assert!(is_blocked_ip(parsed), "{ip} must be blocked");
         }
-        // New ranges (P0-1 remainder): CGNAT, multicast, broadcast,
+        // The remaining ranges: CGNAT, multicast, broadcast,
         // benchmarking, reserved, IPv6 multicast, NAT64.
         for ip in [
             "100.64.0.1",
@@ -810,7 +808,7 @@ mod tests {
         assert_eq!(SessionHeaders::with_referer(None), None);
         assert_eq!(SessionHeaders::with_referer(Some("")), None);
         // A non-HTTP referer must not poison a handoff: it is dropped
-        // here instead of failing validation downstream (F5).
+        // here instead of failing validation downstream.
         assert_eq!(SessionHeaders::with_referer(Some("chrome://extensions/")), None);
         assert_eq!(SessionHeaders::with_referer(Some("file:///etc/passwd")), None);
         let session = SessionHeaders::with_referer(Some("https://example.com/")).unwrap();
@@ -964,7 +962,7 @@ mod tests {
         assert!(kept.to_string().contains("500"));
     }
 
-    // Slice 6: known failure shapes get a plain-language label; auth
+    // Known failure shapes get a plain-language label; auth
     // still wins over all of them.
     #[tokio::test]
     async fn download_failure_label_maps_known_shapes() {
@@ -1002,7 +1000,7 @@ mod tests {
 
     #[tokio::test]
     async fn validated_redirect_policy_revalidates_each_hop() {
-        // N2: a redirect hop to a non-HTTP(S) URL must fail the
+        // A redirect hop to a non-HTTP(S) URL must fail the
         // request, while a hop to another public-URL-shaped target
         // is still followed. (In test builds the validator allows
         // localhost, so the "public" hop here is a second local

@@ -25,7 +25,7 @@ fn response_is_webpage(headers: &header::HeaderMap) -> bool {
 }
 
 /// Progress on the live channel, emitted by the engine and forwarded to
-/// the UI. `segments_done`/`segments_total` (Slice 7b, Gemini claim 14)
+/// the UI. `segments_done`/`segments_total`
 /// report per-segment progress for segmented transfers — direct
 /// multi-connection files, HLS and DASH — and are `None` when the
 /// transfer does not report segments (sequential downloads, live
@@ -247,7 +247,7 @@ pub async fn download_url(
         let head_request = client.head(url);
         let head_request = apply_session(session, head_request, url);
         let head = head_request.send().await.ok();
-        // F1: fail fast on a webpage HEAD, before the segmented path can
+        // Fail fast on a webpage HEAD, before the segmented path can
         // save the page as a file. A HEAD that omits Content-Type is
         // still caught: the sequential fallback checks the GET response,
         // and the segmented tasks check each segment response.
@@ -304,9 +304,9 @@ pub async fn download_url(
                 Err(error) => {
                     // Auth, webpage, and control failures are terminal:
                     // re-running them through a full sequential GET only
-                    // repeats a request the server already refused (P1-7)
+                    // repeats a request the server already refused
                     // — or, for Pause/Cancel, restarts a transfer the
-                    // user just stopped (M-15).
+                    // user just stopped.
                     let message = error.to_string();
                     if message == AUTH_REQUIRED_MESSAGE
                         || message == WEBPAGE_NOT_MEDIA_MESSAGE
@@ -340,7 +340,7 @@ async fn prepare_parent(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// M-15: whether an error is a control signal (Pause/Cancel, or
+/// Whether an error is a control signal (Pause/Cancel, or
 /// the host disconnecting) rather than a transfer failure. Control
 /// errors keep their own message so the caller can tell a stopped
 /// download from a failed one.
@@ -364,7 +364,7 @@ async fn download_sequential(
     prepare_parent(target).await?;
     let temp = target.with_extension(format!("{}{}.part", target.extension().and_then(|x| x.to_str()).unwrap_or("file"), Uuid::new_v4()));
     let request = apply_session(session, client.get(url), url);
-    // P1-4: the opening request can block up to the read timeout, so
+    // The opening request can block up to the read timeout, so
     // the control channel is watched while it is in flight — a cancel
     // must interrupt the send promptly, not after 30 s. The send future
     // is re-polled across loop iterations (never re-issued). No bytes
@@ -399,7 +399,7 @@ async fn download_sequential(
         let mut file = fs::File::create(&temp).await?;
         let mut downloaded = 0_u64;
         let mut last_report = Instant::now();
-        // M-15: the body loop polls the control channel the same way
+        // The body loop polls the control channel the same way
         // the resumable path does — between chunks, and the
         // rate-limit wait below is interruptible — so Pause/Cancel
         // end a fast download promptly instead of waiting out the
@@ -455,7 +455,7 @@ async fn download_sequential(
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(&temp).await;
-            // M-15: a Pause/Cancel (or a closed control channel)
+            // A Pause/Cancel (or a closed control channel)
             // raised mid-transfer must reach the caller with its own
             // message — the generic context below would otherwise
             // swallow the reason, and `download_url` matches on these
@@ -483,7 +483,7 @@ async fn download_sequential(
     Ok(target.to_path_buf())
 }
 
-/// M-15: the fast path keeps no checkpoint, so Pause/Cancel are
+/// The fast path keeps no checkpoint, so Pause/Cancel are
 /// errors here, mirroring `download_sequential`'s opening-request
 /// errors — the caller (`download_url`) treats them as terminal.
 /// Returns `None` while the run should continue.
@@ -495,7 +495,7 @@ fn fast_path_control_error(control: &tokio::sync::watch::Receiver<DownloadContro
     }
 }
 
-/// M-15: stop every in-flight segment task — `abort_all` drops them
+/// Stop every in-flight segment task, `abort_all` drops them
 /// even mid-chunk or mid rate-limit wait — and remove the part
 /// directory, so a cancelled fast download leaves nothing behind.
 async fn abort_fast_segmented(
@@ -526,7 +526,7 @@ async fn download_segmented(
     let chunk_size = total / connection_count + u64::from(total % connection_count != 0);
     let received = Arc::new(AtomicU64::new(0));
     let last_report = Arc::new(Mutex::new(Instant::now()));
-    // Slice 7b (Gemini claim 14): per-part progress for the live
+    // Per-part progress for the live
     // channel. The part count is fixed by the layout above, so the
     // total is known before the first worker starts.
     let parts_total = ((total + chunk_size - 1) / chunk_size).min(connection_count);
@@ -534,7 +534,7 @@ async fn download_segmented(
     let mut tasks = tokio::task::JoinSet::new();
 
     for index in 0..connections {
-        // M-15: a signal raised before this segment starts ends the
+        // A signal raised before this segment starts ends the
         // run here instead of opening another connection for it.
         if let Some(error) = fast_path_control_error(&control) {
             let _ = fs::remove_dir_all(&work_dir).await;
@@ -563,7 +563,7 @@ async fn download_segmented(
             if validator.as_deref().is_some_and(|expected| !response_matches_validator(response.headers(), expected)) {
                 return Err(anyhow!("The media resource changed during the segmented download"));
             }
-            // Slice 5 fix: a 401/403 on a segment fetch (the session
+            // A 401/403 on a segment fetch (the session
             // expired after a successful first response) is an auth
             // failure, not a range failure. Check it before the 206
             // check — the old code discarded the status, so the
@@ -583,7 +583,7 @@ async fn download_segmented(
             if response.content_length().is_some_and(|length| length != end - start + 1) {
                 return Err(anyhow!("Server returned a range with an unexpected content length"));
             }
-            // F1 backstop: a server whose HEAD omits Content-Type reaches
+            // Backstop: a server whose HEAD omits Content-Type reaches
             // here. Abort before this segment's bytes touch a part file.
             if response_is_webpage(response.headers()) {
                 return Err(anyhow!(WEBPAGE_NOT_MEDIA_MESSAGE));
@@ -626,7 +626,7 @@ async fn download_segmented(
     }
 
     let mut completed_parts = Vec::new();
-    // M-15: the coordinator watches the control channel while the
+    // The coordinator watches the control channel while the
     // segments run. A signal aborts every in-flight segment task
     // and the part directory is removed, so a Cancel on a
     // multi-connection fast download no longer waits for the whole
@@ -832,7 +832,7 @@ const KNOWN_FILE_EXTENSIONS: &[&str] = &[
 /// media extension, keeps its full name and gains the extension:
 /// "dash" -> "dash.mp4", "my.video" -> "my.video.mp4",
 /// "clip.mp4" -> "clip.mp4", "a.b.c.mkv" -> "a.b.c.mp4".
-/// (Gemini claim 9: the old code replaced whatever followed the last
+/// (The old code replaced whatever followed the last
 /// dot, so "my.video" became "my.mp4".)
 pub fn with_extension(name: &str, extension: &str) -> String {
     let trimmed = name.trim_end_matches('.');
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn with_extension_replaces_only_known_extensions() {
-        // Gemini claim 9: only a known media/subtitle extension is
+        // Only a known media/subtitle extension is
         // replaced; anything else after the last dot is part of the
         // name and is kept.
         assert_eq!(super::with_extension("dash", "mp4"), "dash.mp4");
@@ -974,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn over_delivering_chunked_206_is_rejected_before_overwrite() {
-        // P0-3: a chunked 206 with no Content-Length that sends more
+        // A chunked 206 with no Content-Length that sends more
         // than the requested range must fail before the excess bytes
         // reach the shared .part file — the bytes past the segment end
         // are sentinel and must survive untouched.
@@ -1089,7 +1089,7 @@ impl GlobalRateLimiter {
     /// Reserves bytes in the aggregate transfer timeline and returns the delay
     /// required before writing/consuming them without exceeding the global cap.
     ///
-    /// Idle time cannot bank burst allowance (Slice 7a, Gemini 15a): bytes
+    /// Idle time cannot bank burst allowance: bytes
     /// already reserved are "spent" by `epoch + reserved/limit`, so when
     /// that instant is in the past — the downloader was idle — the epoch
     /// is clamped forward to end now. Without the clamp, 60 s idle at a
@@ -1153,7 +1153,7 @@ pub async fn reserve_download_path(path: &Path) -> Result<PathBuf> {
 /// Stable sidecar used by the desktop queue across process restarts.
 /// The suffix is appended to the target's full name (`OsString` push),
 /// never built with `with_extension`: the old `"file"` fallback made
-/// `README` and `README.file` share one part path (P1-6).
+/// `README` and `README.file` share one part path.
 pub fn partial_download_path(target: &Path) -> PathBuf {
     let mut path = target.as_os_str().to_owned();
     path.push(".thunderload.part");
@@ -1179,10 +1179,10 @@ struct ResumeMetadata {
     connections: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     segments: Option<Vec<SegmentState>>,
-    /// Dynamic-segmentation marker (Slice 8). `Some(true)` means
+    /// Dynamic-segmentation marker. `Some(true)` means
     /// `segments` is a chunk plan (see `chunk_ranges`), validated by
     /// coverage, not by exact equality with `segment_ranges`. Absent
-    /// (None) means the checkpoint was written by Slice 1-7 code — or
+    /// (None) means the checkpoint was written by older code, or
     /// by an older build — so the fixed equal-segment layout rule
     /// applies and the old checkpoint still parses and resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1191,7 +1191,7 @@ struct ResumeMetadata {
     /// so a resume reuses it even when the caller has none. A desktop
     /// resume of a browser-started job mints a fresh job id, so the
     /// stored JobRecord session is unreachable; the checkpoint is the
-    /// only copy left (F2). An explicit caller session always wins.
+    /// only copy left. An explicit caller session always wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<SessionHeaders>,
 }
@@ -1224,7 +1224,7 @@ fn segment_ranges(total: u64, connections: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Dynamic segmentation (Slice 8): the chunk plan for a fresh segmented
+/// Dynamic segmentation: the chunk plan for a fresh segmented
 /// download. The file is split into near-equal chunks — each between
 /// `MIN_CHUNK_SIZE` and `2 * MIN_CHUNK_SIZE` bytes (no silly 1 KB
 /// chunks) and never more than `MAX_CHUNKS` chunks in total (so
@@ -1235,7 +1235,7 @@ fn segment_ranges(total: u64, connections: usize) -> Vec<(u64, u64)> {
 /// `ceil(total / count)`, both ≥ the minimum because
 /// `count ≤ total / MIN`. (A ceiling count would shrink every chunk
 /// toward half the minimum whenever the total is just over a multiple
-/// of MIN — F3.)
+/// of MIN.)
 /// Chunks are the checkpoint unit, exactly like segments were:
 /// `ResumeMetadata.segments` holds the chunk list and a chunk is marked
 /// done only after its full range is written and flushed, so a pause
@@ -1340,7 +1340,7 @@ struct ServerInfo {
     etag: Option<String>,
     last_modified: Option<String>,
     // Whether the HEAD response advertised a webpage (text/html). The
-    // dispatchers fail fast on this (F1): without it, a page with
+    // dispatchers fail fast on this: without it, a page with
     // Content-Length >= 2 MiB and Accept-Ranges: bytes was segmented and
     // saved as a "Completed" file.
     is_webpage: bool,
@@ -1399,7 +1399,7 @@ async fn fetch_server_info(
         .map(str::to_owned);
     let mut etag = etag;
     let mut last_modified = last_modified;
-    // F1: a webpage HEAD means the URL is a page, not media. Recorded
+    // A webpage HEAD means the URL is a page, not media. Recorded
     // here so the dispatchers can fail before any segmented or
     // sequential work creates part files or writes bytes.
     let is_webpage = head
@@ -1531,11 +1531,10 @@ async fn read_resume_metadata(path: &Path) -> Option<ResumeMetadata> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Synchronous read of a direct-download checkpoint sidecar (Slice 5:
-/// the job store imports orphaned checkpoints without a Tokio runtime).
-/// Returns the download URL and the advertised total, if any.
-/// Reads a direct-download checkpoint sidecar: the URL, the total,
-/// and the browser session stored with it, if any (F3: a direct orphan
+/// Synchronous read of a direct-download checkpoint sidecar, for
+/// the job store importing orphaned checkpoints without a Tokio
+/// runtime. Returns the URL, the advertised total,
+/// and the browser session stored with it, if any (a direct orphan
 /// keeps its handoff so a desktop resume reuses it).
 pub(crate) fn direct_checkpoint_info(path: &Path) -> Option<(String, Option<u64>, Option<SessionHeaders>)> {
     let bytes = std::fs::read(path).ok()?;
@@ -1558,7 +1557,7 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
     let mut tmp_file = options.open(&temporary).await?;
     tmp_file.write_all(&bytes).await?;
     tmp_file.flush().await?;
-    // P0-4: the checkpoint must be durable before the rename — a power
+    // The checkpoint must be durable before the rename, a power
     // loss after the rename must never expose a torn checkpoint.
     tmp_file.sync_all().await?;
     drop(tmp_file);
@@ -1567,9 +1566,9 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
     // the old or the new checkpoint, never none. Windows rename fails
     // when the destination exists, so there the old file is removed
     // first (a crash in that gap loses the checkpoint — the part file
-    // survives and a fresh download can restart — but Slice 8's
+    // survives and a fresh download can restart, but the dynamic plan's
     // per-chunk marks make the gap far more likely to be hit, so the
-    // Unix path must not pay it). F5.
+    // Unix path must not pay it).
     let mut last_err = None;
     let mut renamed = false;
     for attempt in 0..8u64 {
@@ -1623,7 +1622,7 @@ fn parse_resume_content_range(value: &str, expected_start: u64) -> Result<Option
 /// Whether the stored segment layout is exactly the layout for the stored
 /// (total, connections). A mismatch means the checkpoint is corrupt or was
 /// written by a different layout, so it must be discarded, never trusted.
-/// Dynamic checkpoints (Slice 8, `dynamic: true`) are validated by
+/// Dynamic checkpoints (`dynamic: true`) are validated by
 /// coverage instead — see `dynamic_layout_matches` — so a chunk plan
 /// written by any chunk size still resumes.
 fn segmented_layout_matches(saved: &ResumeMetadata) -> bool {
@@ -1648,11 +1647,11 @@ fn segmented_layout_matches(saved: &ResumeMetadata) -> bool {
 struct SegmentCheckpoint {
     metadata_path: PathBuf,
     metadata: ResumeMetadata,
-    /// Instant of the last on-disk checkpoint write (F6).
+    /// Instant of the last on-disk checkpoint write.
     last_write: Instant,
 }
 
-/// Defense-in-depth helper (F1): every chunk must be marked done before
+/// Defense-in-depth helper: every chunk must be marked done before
 /// the part file is committed. The preallocated file's size can never
 /// prove coverage, so the checkpoint is the authority. An empty segment
 /// list is not coverage — a checkpoint with no segments must never
@@ -1665,7 +1664,7 @@ fn all_segments_done(metadata: &ResumeMetadata) -> bool {
 }
 
 /// How often a chunk completion may rewrite the checkpoint file at
-/// most (F6): a full JSON rewrite per chunk is up to ~47 MB of metadata
+/// most: a full JSON rewrite per chunk is up to ~47 MB of metadata
 /// writes for a 1024-chunk file. Marks update the in-memory state
 /// immediately and flush to disk at most this often — or immediately
 /// when the last unfinished chunk completes, so the on-disk state is
@@ -1702,7 +1701,7 @@ enum SegmentOutcome {
     /// coordinator turns it into an error with the checkpoint kept,
     /// so the host's disconnect path can mark the job Interrupted
     /// ("partial checkpoint kept") instead of deleting the resume
-    /// state (N1). An explicit Cancel still wins over it.
+    /// state. An explicit Cancel still wins over it.
     Interrupted,
 }
 
@@ -1749,7 +1748,7 @@ fn transient_backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(2))
 }
 
-/// Error text when the control channel closes mid-transfer (N1):
+/// Error text when the control channel closes mid-transfer:
 /// the host disconnected, which is NOT a user Cancel — the partial
 /// file and checkpoint stay on disk for Resume, and the host marks
 /// the job Interrupted from this error.
@@ -1760,7 +1759,7 @@ const CONTROL_CLOSED_ERROR: &str =
 /// control outcome from `sleep_or_control` into the return value of
 /// `download_sequential_resumable`. Returns `None` to keep retrying.
 /// Paused keeps the checkpoint, Cancelled deletes it (explicit user
-/// action), Interrupted errors with the checkpoint kept (N1).
+/// action), Interrupted errors with the checkpoint kept.
 async fn sequential_backoff(
     control: &mut tokio::sync::watch::Receiver<DownloadControl>,
     delay: Duration,
@@ -1781,7 +1780,7 @@ async fn sequential_backoff(
 /// Sleep `delay` unless the control channel changes state first.
 /// Returns the outcome the caller must return when control spoke:
 /// Paused / Cancelled on an explicit state change, Interrupted when
-/// the channel closed (host disconnected — checkpoint kept, N1).
+/// the channel closed (host disconnected, checkpoint kept).
 /// Returns `None` when the full delay elapsed with control still
 /// Running. A re-sent Running mark just restarts the wait.
 async fn sleep_or_control(
@@ -1825,7 +1824,7 @@ enum SegmentedRun {
 /// Each task owns its own file handle and seeks to its own range, so
 /// concurrent tasks never share a cursor and ranges never overlap.
 ///
-/// Slice 8 additions: `chunk_received` counts this range's bytes alone
+/// `chunk_received` counts this range's bytes alone
 /// (the coordinator subtracts them if the chunk is re-queued after a
 /// stall, so the shared `received` counter stays the true unique-byte
 /// count); `activity` is the owning worker's last-received-byte instant
@@ -1833,7 +1832,7 @@ enum SegmentedRun {
 /// bytes ever reported, so progress never goes backwards even across a
 /// re-queue subtraction.
 ///
-/// Slice 7b additions: `segments_done`/`segments_total` report the
+/// `segments_done`/`segments_total` report the
 /// finished-chunk count on the live progress channel.
 #[allow(clippy::too_many_arguments)]
 async fn download_segment_range(
@@ -1864,7 +1863,7 @@ async fn download_segment_range(
     if let Some(validator_value) = validator {
         request = request.header(header::IF_RANGE, validator_value);
     }
-    // N1: the opening request can block up to the read timeout, so
+    // The opening request can block up to the read timeout, so
     // the control channel is watched while it is in flight — a
     // disconnect must interrupt the segment promptly, not after 30 s.
     // The send future is re-polled across loop iterations (never
@@ -1922,7 +1921,7 @@ async fn download_segment_range(
     if response.content_length().is_some_and(|length| length != end - start + 1) {
         return Err(anyhow!("Server returned a range with an unexpected content length"));
     }
-    // F1 backstop: a server whose HEAD omits Content-Type reaches here,
+    // Backstop: a server whose HEAD omits Content-Type reaches here,
     // as does a stale pre-fix checkpoint resumed from disk. Abort before
     // this chunk's bytes are written into the partial file.
     if response_is_webpage(response.headers()) {
@@ -1947,7 +1946,7 @@ async fn download_segment_range(
                 if changed.is_ok() { continue; }
                 // Control channel closed (host disconnected): NOT a
                 // user Cancel — flush and report Interrupted so the
-                // coordinator keeps the checkpoint (N1).
+                // coordinator keeps the checkpoint.
                 let _ = file.flush().await;
                 return Ok(SegmentOutcome::Interrupted);
             }
@@ -1961,7 +1960,7 @@ async fn download_segment_range(
                     .context("Network interrupted; segment checkpoint has been preserved for Resume");
             }
         };
-        // P0-3: a chunked 206 with no Content-Length can over-deliver
+        // A chunked 206 with no Content-Length can over-deliver
         // past this segment's end and overwrite the adjacent segment
         // in the shared .part file. Abort before writing, not after.
         if chunk.len() as u64 > segment_len.saturating_sub(local_bytes) {
@@ -1969,7 +1968,7 @@ async fn download_segment_range(
         }
         file.write_all(&chunk).await?;
         local_bytes += chunk.len() as u64;
-        // R1: both counters are incremented together, before any await.
+        // Both counters are incremented together, before any await.
         // The rate-limiter wait below can suspend the task, and the
         // watchdog can abort it there; if `received` were incremented
         // after the wait, the reap could subtract bytes that were never
@@ -1994,7 +1993,7 @@ async fn download_segment_range(
                 changed = control.changed() => {
                     if changed.is_err() {
                         // Control channel closed (host disconnected):
-                        // NOT a user Cancel — keep the checkpoint (N1).
+                        // NOT a user Cancel, keep the checkpoint.
                         let _ = file.flush().await;
                         return Ok(SegmentOutcome::Interrupted);
                     }
@@ -2034,14 +2033,14 @@ async fn download_segment_range(
     if local_bytes != segment_len {
         return Err(anyhow!("A range returned an incomplete segment"));
     }
-    // P0-4: the segment bytes must be durable before the checkpoint can
+    // The segment bytes must be durable before the checkpoint can
     // mark this chunk done — otherwise a power loss leaves the metadata
     // claiming bytes that never reached disk.
     file.sync_data().await?;
     Ok(SegmentOutcome::Completed)
 }
 
-/// Per-connection throughput measurement (Slice 8). One `WorkerStats`
+/// Per-connection throughput measurement. One `WorkerStats`
 /// is produced per worker slot. Throughput is an exponentially weighted
 /// moving average over completed chunks (weight 1/2 per sample), so a
 /// measurement older than a couple of chunks contributes under a quarter
@@ -2105,7 +2104,7 @@ struct SegmentWorkers {
     queue: Arc<Mutex<DynamicQueue>>,
     chunk_received: Vec<Arc<AtomicU64>>,
     activities: Vec<Arc<Mutex<Instant>>>,
-    // Slice 7b (Gemini claim 14): finished-chunk count for the live
+    // Finished-chunk count for the live
     // progress channel, seeded from the checkpoint's pre-done chunks so
     // a resume reports the true count, not zero.
     segments_done: Arc<AtomicU64>,
@@ -2222,7 +2221,7 @@ async fn download_chunk_worker(
                     let mut guard = shared.queue.lock().unwrap();
                     guard.current[slot] = None;
                 }
-                // Slice 7b: only after the checkpoint marks the chunk
+                // Only after the checkpoint marks the chunk
                 // done — the live count never claims a chunk the resume
                 // state does not have.
                 shared.segments_done.fetch_add(1, Ordering::Relaxed);
@@ -2277,7 +2276,7 @@ fn spawn_chunk_worker(
 /// re-downloaded whole. Network and server errors leave the checkpoint on
 /// disk so the next call resumes from the completed segments.
 ///
-/// Slice 8: the segments are the chunk plan (fresh downloads) or the
+/// The segments are the chunk plan (fresh downloads) or the
 /// stored fixed layout (old checkpoints). `connections` worker slots pull
 /// unfinished chunks from a shared queue, so the remaining work is
 /// continuously re-split by availability instead of being fixed up
@@ -2430,7 +2429,7 @@ async fn run_segmented_download_with_stats(
                         // doing can be safely re-queued — no writer owns
                         // it anymore. An abort from the terminal path
                         // below carries no chunk and needs no re-queue.
-                        // F1: re-queue the slot's LIVE current chunk,
+                        // Re-queue the slot's LIVE current chunk,
                         // taken at reap time — never the id captured at
                         // detection time. The worker may have completed
                         // that chunk and claimed the next one since the
@@ -2454,7 +2453,7 @@ async fn run_segmented_download_with_stats(
                                 // subtracted at most once, and only bytes
                                 // previously added to `received` (both
                                 // counters are incremented together, with
-                                // no await between them — see R1). The
+                                // no await between them). The
                                 // debug_assert pins that ordering for
                                 // future refactors: if it ever trips in a
                                 // debug run, the pairing has been broken.
@@ -2475,7 +2474,7 @@ async fn run_segmented_download_with_stats(
         let terminating =
             saw_validator_changed || saw_cancelled || saw_interrupted || first_error.is_some()
                 || *control.borrow() == DownloadControl::Cancelled;
-        // F4: once the user asked for Pause, the watchdog stands down —
+        // Once the user asked for Pause, the watchdog stands down,
         // no aborts, no stall-limit errors, no replacement workers
         // issuing fresh Range requests while the run is draining. The
         // pausing workers exit on their own at the next chunk boundary.
@@ -2516,7 +2515,7 @@ async fn run_segmented_download_with_stats(
                     })
                 };
                 let Some(chunk) = stalled_chunk else { continue };
-                // F1: re-validate immediately before aborting. The
+                // Re-validate immediately before aborting. The
                 // worker may have completed this chunk and claimed the
                 // next one since detection; aborting it now would kill
                 // the next chunk for the old chunk's stall. (The reap
@@ -2583,7 +2582,7 @@ async fn run_segmented_download_with_stats(
         };
         // A terminating run ends once every slot is idle even if chunks
         // are still pending (they stay in the checkpoint for Resume).
-        // P0-2: the break must use the live `paused` state, not only
+        // The break must use the live `paused` state, not only
         // `saw_paused` — when the watchdog aborts the last worker and
         // Pause arrives before the reap, no worker ever reports Paused
         // and the old condition looped forever.
@@ -2597,7 +2596,7 @@ async fn run_segmented_download_with_stats(
     // so tests can assert it against the true total.
     run_stats.received = received.load(Ordering::Relaxed);
 
-    // P0-2: the outcome reads the live control state, not only what a
+    // The outcome reads the live control state, not only what a
     // worker happened to report — a watchdog-aborted worker never
     // reports Paused/Cancelled, so the reaped flags alone would fall
     // through to the size check and fail a run the user paused.
@@ -2617,7 +2616,7 @@ async fn run_segmented_download_with_stats(
         return Ok((SegmentedRun::Finished(DownloadOutcome::Cancelled), run_stats));
     }
     if saw_interrupted {
-        // N1: the control channel closed (host disconnected) — this is
+        // The control channel closed (host disconnected), this is
         // NOT a user Cancel, so nothing is deleted. The error keeps
         // the part file and checkpoint on disk, and the host's own
         // disconnect path turns the failed run into Interrupted
@@ -2658,7 +2657,7 @@ async fn run_segmented_download_with_stats(
             "Segmented download ended at {size} bytes, but the server reported {total}. Partial data is preserved; Resume can retry."
         ));
     }
-    // Defense in depth (F1): the part file is preallocated, so its size
+    // Defense in depth: the part file is preallocated, so its size
     // can never prove coverage — confirm every chunk is marked done in
     // the checkpoint before committing. A lost chunk fails loudly here
     // instead of delivering wrong bytes as Completed; Resume re-fetches
@@ -2692,7 +2691,7 @@ fn fresh_segmented_metadata(
     server: &ServerInfo,
     session: Option<&SessionHeaders>,
 ) -> ResumeMetadata {
-    // Fresh segmented downloads use the dynamic chunk plan (Slice 8):
+    // Fresh segmented downloads use the dynamic chunk plan:
     // near-equal chunks, one per checkpoint entry, pulled work-stealing
     // style by the connection workers. The connection count is still
     // recorded — it is the worker count, not the chunk count.
@@ -2784,13 +2783,13 @@ async fn run_segmented_with_restart(
         {
             SegmentedRun::Finished(outcome) => return Ok(outcome),
             SegmentedRun::ValidatorChanged if attempt == 0 => {
-                // M1: probe FIRST, delete only after the probe proves
+                // Probe FIRST, delete only after the probe proves
                 // the new object is usable (fresh total + range
                 // support). The old code deleted the checkpoint before
                 // re-probing, so a silent probe hard-errored with the
                 // completed segments already gone. Now a silent probe
                 // errors with the old checkpoint still on disk, and
-                // Resume can retry later. The P0-03 restart itself is
+                // Resume can retry later. The restart itself is
                 // unchanged: it still re-calls fetch_server_info and
                 // still requires a fresh total and range support.
                 let fresh_server = fetch_server_info(client, url, session, true).await;
@@ -2986,9 +2985,9 @@ pub async fn download_url_resumable(
 /// enough that per-segment checkpoint writes stay cheap.
 ///
 /// This is the engine's default connections value: the HLS and DASH
-/// segment fetchers use it too (Slice 4), so direct files and media
+/// segment fetchers use it too, so direct files and media
 /// segments all run at the same concurrency unless the caller passes an
-/// explicit count. The desktop Settings value (Slice 7b) overrides it
+/// explicit count. The desktop Settings value overrides it
 /// for desktop downloads; browser-started downloads use this
 /// default. Do not add a second setting here.
 pub const DEFAULT_RESUMABLE_CONNECTIONS: usize = 8;
@@ -2999,7 +2998,7 @@ pub const DEFAULT_RESUMABLE_CONNECTIONS: usize = 8;
 const MIN_SEGMENTED_TOTAL: u64 = 2 * 1024 * 1024;
 
 /// Same as `download_url_resumable`, with an explicit connection count.
-/// Slice 7b: the desktop queue wires its setting through here, so the
+/// The desktop queue wires its setting through here, so the
 /// value the Settings UI shows is the value the engine uses.
 pub async fn download_url_resumable_with_connections(
     url: &str,
@@ -3058,7 +3057,7 @@ pub async fn download_url_resumable_with_connections(
     }
 
     // A resume reuses the handoff stored with the checkpoint when the
-    // caller has none (F2). An explicit caller session always wins.
+    // caller has none. An explicit caller session always wins.
     let owned_session = session.is_none()
         .then(|| saved_metadata.as_ref().and_then(|saved| saved.session.clone()))
         .flatten();
@@ -3075,7 +3074,7 @@ pub async fn download_url_resumable_with_connections(
         .unwrap_or(true);
     let server = fetch_server_info(&client, url, session, probe).await;
 
-    // F1: a webpage is never a download. Fail here — before the resume
+    // A webpage is never a download. Fail here, before the resume
     // branch, the fresh segmented branch, or the sequential path can
     // create part files or write bytes — so a large ranged page errors
     // with no file left behind. The segment fetchers carry the same
@@ -3214,7 +3213,7 @@ async fn download_sequential_resumable(
                 }
             }
             let request = apply_session(session, request, url);
-            // N1: the opening request can block up to the read
+            // The opening request can block up to the read
             // timeout, so the control channel is watched while it is
             // in flight — a disconnect must interrupt the run
             // promptly, not after 30 s. The send future is re-polled
@@ -3295,7 +3294,7 @@ async fn download_sequential_resumable(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().strip_prefix("bytes */"))
                 .and_then(|n| n.trim().parse::<u64>().ok());
-            // P1-1: a 416 commits the part file only when the server's
+            // A 416 commits the part file only when the server's
             // total is explicitly the resume offset AND the 416
             // response still identifies the same resource — a missing
             // Content-Range, or a changed ETag/Last-Modified, must
@@ -3333,7 +3332,7 @@ async fn download_sequential_resumable(
             ));
         }
         // A 401/403 is the login wall, not a generic server error —
-        // say so instead of the bare status (Slice 5).
+        // say so instead of the bare status.
         if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
             return Err(anyhow!(AUTH_REQUIRED_MESSAGE));
         }
@@ -3471,7 +3470,7 @@ async fn download_sequential_resumable(
                 if changed.is_ok() { continue; }
                 // Control channel closed (host disconnected): NOT a
                 // user Cancel — flush and error with the checkpoint
-                // kept (N1).
+                // kept.
                 let _ = file.flush().await;
                 drop(file);
                 return Err(anyhow!(CONTROL_CLOSED_ERROR));
@@ -3760,7 +3759,7 @@ async fn download_sequential_resumable(
                 changed = control.changed() => {
                     if changed.is_err() {
                         // Host disconnected mid-wait: NOT a Cancel —
-                        // keep the checkpoint (N1).
+                        // keep the checkpoint.
                         let _ = file.flush().await;
                         drop(file);
                         return Err(anyhow!(CONTROL_CLOSED_ERROR));
@@ -3952,7 +3951,7 @@ mod resumable_http_tests {
 
     #[tokio::test]
     async fn control_channel_close_keeps_checkpoint_instead_of_cancelling() {
-        // N1: dropping the control sender mid-download (host
+        // Dropping the control sender mid-download (host
         // disconnected) is NOT a user Cancel — the run must error
         // with the checkpoint kept, and a later resume must still
         // complete with exact bytes.
@@ -4843,7 +4842,7 @@ mod resumable_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// P1-2 (Referer): a cross-origin referer must be withheld even
+    /// A cross-origin referer must be withheld even
     /// when the rest of the session applies — the cookie is still sent
     /// (same-origin) and the browser UA is still sent, but no request
     /// may carry the referer at all.
@@ -4902,7 +4901,7 @@ mod resumable_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// Slice 5: the same gated failure must carry the login label, not
+    /// The same gated failure must carry the login label, not
     /// a bare "Download server returned HTTP 403" — the user can act on
     /// the label (open the page logged in, retry), not on a status code.
     #[tokio::test]
@@ -4923,7 +4922,7 @@ mod resumable_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// Slice 5 fix: a 403 on a parallel segment fetch (the session
+    /// A 403 on a parallel segment fetch (the session
     /// expired after the first response) must carry the login label,
     /// not "Server did not honor byte range" — the old error
     /// discarded the status, so the error_text funnel could not
@@ -5002,7 +5001,7 @@ mod resumable_http_tests {
         let requests_before_resume = seen.lock().unwrap().len();
         // Phase 2: resume with NO session — a desktop resume of a
         // browser-started job mints a fresh job id, so no stored session
-        // is available. The checkpoint must supply it (F2): without the
+        // is available. The checkpoint must supply it: without the
         // fix the playlist/HEAD request goes out without cookies and the
         // server answers 403.
         let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
@@ -5027,7 +5026,7 @@ mod resumable_http_tests {
 
     /// Serves a complete object on HEAD, then answers every Range GET
     /// with 416. `include_content_range` controls whether the 416
-    /// carries `Content-Range: bytes */{BODY_SIZE}` — the P1-1 commit
+    /// carries `Content-Range: bytes */{BODY_SIZE}`, the commit
     /// gate needs the total stated explicitly.
     fn spawn_416_server(include_content_range: bool) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5103,7 +5102,7 @@ mod resumable_http_tests {
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
     }
 
-    /// P1-1: a 416 with no Content-Range must NOT commit the part —
+    /// A 416 with no Content-Range must NOT commit the part,
     /// the server never stated its total, so the bytes may be stale.
     #[tokio::test]
     async fn resume_416_without_content_range_does_not_commit() {
@@ -5128,7 +5127,7 @@ mod resumable_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// P1-1: a 416 that states `bytes */{BODY_SIZE}` with the same
+    /// A 416 that states `bytes */{BODY_SIZE}` with the same
     /// ETag commits the already-complete part file.
     #[tokio::test]
     async fn resume_416_with_matching_total_and_identity_commits() {
@@ -5406,7 +5405,7 @@ mod resumable_http_tests {
     }
 
     /// A webpage large enough to segment (Content-Length >= 2 MiB) that
-    /// also advertises byte ranges — the exact shape F1 closed: without
+    /// also advertises byte ranges, the exact shape this closed: without
     /// the HEAD webpage check this page was downloaded in parallel
     /// segments and saved as a "Completed" file.
     fn spawn_large_ranged_html_page_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
@@ -5567,7 +5566,7 @@ mod rate_limit_tests {
         assert_eq!(limiter.reserve(1_000_000).await, std::time::Duration::ZERO);
     }
 
-    /// Idle time must not bank burst allowance (Slice 7a, Gemini 15a):
+    /// Idle time must not bank burst allowance:
     /// after 2 s idle at a 1 MB/s limit, reserving 1 MB must still cost
     /// ~1 s, not ~0 s. Before the fix the 2 s of idle banked 2 MB, so
     /// this reserve returned zero delay.
@@ -5975,7 +5974,7 @@ mod segmented_http_tests {
 
     #[tokio::test]
     async fn segmented_download_rejects_webpage_when_head_omits_content_type() {
-        // F1 backstop: the HEAD response claims a binary file, so only
+        // Backstop: the HEAD response claims a binary file, so only
         // the segment-response check can catch this page. The one-shot
         // entry removes its reservation on error, so no file is left.
         let (url, shutdown, server) = spawn_html_segment_server();
@@ -6191,10 +6190,9 @@ mod segmented_http_tests {
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }
-    // Slice 7b (Gemini claim 7): the connections value the caller passes
+    // The connections value the caller passes
     // is the value the engine uses — 2 connections means exactly two
-    // Range requests, not the old hardcoded 8. (Gemini claim 14) the
-    // same download reports real per-part progress on the live channel.
+    // Range requests, not a hardcoded 8. The same download reports real per-part progress on the live channel.
     #[tokio::test]
     async fn download_url_with_two_connections_uses_two_ranges_and_reports_segments() {
         let (url, range_requests, shutdown, server) = spawn_segment_server();
@@ -6228,7 +6226,7 @@ mod segmented_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claim 14): a one-connection download is
+    // A one-connection download is
     // sequential, so it honestly reports no segments — None, not a
     // fabricated 0 of 1.
     #[tokio::test]
@@ -6260,7 +6258,7 @@ mod segmented_http_tests {
     }
 
     /// Serves HEAD as a large ranged object, 403s every Range GET, but
-    /// answers a plain GET with the full body — the P1-7 guard must
+    /// answers a plain GET with the full body, the guard must
     /// surface the login label instead of falling back to that plain
     /// GET, so the test also counts plain GETs and requires zero.
     fn spawn_range_forbidden_server() -> (String, Arc<AtomicUsize>, Arc<AtomicBool>, thread::JoinHandle<()>) {
@@ -6326,7 +6324,7 @@ mod segmented_http_tests {
         (format!("http://{address}/file.bin"), plain_gets, shutdown, handle)
     }
 
-    /// P1-7: when the segmented path 403s but a plain GET would 200,
+    /// When the segmented path 403s but a plain GET would 200,
     /// `download_url` must surface the login label — not silently fall
     /// back to the plain GET, and not report a bare HTTP 403.
     #[tokio::test]
@@ -6463,7 +6461,7 @@ mod segmented_http_tests {
         .expect("no progress arrived; the download never started streaming");
     }
 
-    /// M-15: Cancel raised while the sequential body loop is streaming
+    /// Cancel raised while the sequential body loop is streaming
     /// must end the run at once. Before the fix the loop never polled
     /// control and this fixture's transfer runs ~50 s, so the 10 s
     /// timeout below fails on the old code.
@@ -6494,7 +6492,7 @@ mod segmented_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// M-15: Cancel raised while the segmented path is streaming must
+    /// Cancel raised while the segmented path is streaming must
     /// abort the in-flight segment tasks at once and remove the part
     /// directory. Before the fix the segmented path took no control
     /// channel at all, so this fixture's transfer ran ~25 s per
@@ -6533,7 +6531,7 @@ mod segmented_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// M-15: Pause on the segmented fast path halts the run like
+    /// Pause on the segmented fast path halts the run like
     /// Cancel does — this path keeps no checkpoint to resume from,
     /// so Pause is an error here, matching the sequential fast path.
     #[tokio::test]
@@ -6570,7 +6568,7 @@ mod segmented_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// M-15: the rate-limit wait was an uninterruptible sleep, so a
+    /// The rate-limit wait was an uninterruptible sleep, so a
     /// Cancel during it waited out the whole delay — here the first
     /// chunk at 10 B/s reserves a wait of hundreds of seconds. The
     /// wait must end the moment Cancel lands.
@@ -6943,7 +6941,7 @@ mod segmented_resumable_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claim 7): the connections value the caller passes
+    // The connections value the caller passes
     // is stored in the checkpoint, so a resume reuses the count the
     // download started with instead of the caller's new value.
     #[tokio::test]
@@ -7424,7 +7422,7 @@ mod dynamic_segmentation_tests {
         assert_eq!(chunk_ranges(2 * 1024 * 1024 + 37).len(), 1);
         assert_eq!(chunk_ranges(8 * 1024 * 1024).len(), 4);
         // Every chunk of a just-over-a-multiple total stays at or above
-        // the minimum (F3: the old ceiling count shrank them to 233,021 B).
+        // the minimum (the old ceiling count shrank them to 233,021 B).
         assert!(chunk_ranges(2 * 1024 * 1024 + 37).iter().all(|(start, end)| end - start + 1 >= super::MIN_CHUNK_SIZE));
     }
 
@@ -7476,7 +7474,7 @@ mod dynamic_segmentation_tests {
 
     #[test]
     fn all_segments_done_is_the_commit_gate() {
-        // F1 safety net: the predicate behind the pre-commit coverage
+        // Safety net: the predicate behind the pre-commit coverage
         // check. All done → true; one unfinished → false; empty list or
         // no list → false (an empty checkpoint must never commit).
         let done = |flags: &[bool]| {
@@ -7869,7 +7867,7 @@ mod dynamic_segmentation_tests {
 
     #[tokio::test]
     async fn pause_racing_watchdog_abort_returns_paused_not_a_hang() {
-        // P0-2: one worker, one chunk stalled forever (until shutdown).
+        // One worker, one chunk stalled forever (until shutdown).
         // The watchdog aborts the worker at the 1 s stall timeout and
         // Pause arrives just after — before the reap, or just after it.
         // Either ordering must end Paused: on the old coordinator the
@@ -7978,7 +7976,7 @@ mod dynamic_segmentation_tests {
 
     #[tokio::test]
     async fn control_channel_close_keeps_segmented_checkpoint() {
-        // N1: dropping the control sender mid-run (host disconnected)
+        // Dropping the control sender mid-run (host disconnected)
         // is NOT a user Cancel — the run must error with the
         // checkpoint kept, never delete the resume state. One chunk
         // is stalled for the whole run so the download is guaranteed
@@ -8055,7 +8053,7 @@ mod dynamic_segmentation_tests {
     async fn old_checkpoint_json_without_dynamic_field_resumes_with_exact_bytes() {
         // The old wire format: serialize a checkpoint with `dynamic:
         // None` — `skip_serializing_if` omits the key entirely, exactly
-        // like a Slice 1-7 build wrote it — then resume through the real
+        // like an older build wrote it, then resume through the real
         // dispatcher and prove the fixed layout still completes.
         let fixture = spawn_ranged_server(SMALL_BODY, UnevenMode::SlowFirstConnection);
         let directory = temp_dir("old-json");
@@ -8223,7 +8221,7 @@ mod mark_coalesce_tests {
 
     #[tokio::test]
     async fn checkpoint_marks_coalesce_until_all_done() {
-        // F6: a non-final mark inside the throttle window must not touch
+        // A non-final mark inside the throttle window must not touch
         // the file; the mark that completes the last chunk must flush.
         // No timing dependence: the checkpoint was just constructed, so
         // every mark here is inside the 500 ms window.
@@ -8274,7 +8272,7 @@ mod mark_coalesce_expiry_tests {
 
     #[tokio::test]
     async fn expired_throttle_window_flushes_non_final_mark() {
-        // R4: the 500 ms throttle-expiry branch — a non-final mark must
+        // The 500 ms throttle-expiry branch, a non-final mark must
         // still reach the file once the window has expired. No timing
         // dependence: the checkpoint is constructed with last_write
         // already 600 ms in the past.

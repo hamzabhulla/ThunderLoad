@@ -1,4 +1,4 @@
-//! Durable job database (Slice 5).
+//! Durable job database.
 //!
 //! Every download job — desktop or browser-started — is recorded in one
 //! `jobs.json` file inside the desktop app-data directory (never next to the
@@ -95,7 +95,7 @@ pub enum JobOrigin {
     Browser,
 }
 
-/// How a scheduled download repeats (M-11). `None` on the row means
+/// How a scheduled download repeats. `None` on the row means
 /// the existing one-shot behaviour: fire once at `scheduled_at_ms`
 /// and never again. Serialized lowercase ("daily" / "weekly") so the
 /// frontend passes the same words back.
@@ -117,7 +117,7 @@ pub const MS_PER_DAY: u64 = 86_400_000;
 const MS_PER_WEEK: u64 = MS_PER_DAY * 7;
 
 /// Default cap on consecutive failed scheduled starts for a recurring
-/// series (M-11): when the cap is hit the series stops instead of
+/// series: when the cap is hit the series stops instead of
 /// retrying forever. `recurrence_max_retries: None` on the row means
 /// this default.
 pub const DEFAULT_RECURRENCE_MAX_RETRIES: u32 = 3;
@@ -179,7 +179,7 @@ pub struct JobRecord {
     pub name: String,
     pub url: String,
     pub kind: JobKind,
-    /// A live HLS recording (Slice 6): the partial file IS the
+    /// A live HLS recording: the partial file IS the
     /// recording, there is no checkpoint and no resume — pause is
     /// terminal, cancel never deletes the target, and a restart never
     /// re-records over it. False for every other kind, and for rows
@@ -224,7 +224,7 @@ pub struct JobRecord {
     /// armed by `advance_schedule` when the previous one fires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at_ms: Option<u64>,
-    /// Recurrence of a scheduled download (M-11): None is the
+    /// Recurrence of a scheduled download: None is the
     /// existing one-shot behaviour. Old rows without these fields
     /// load as one-shot (the struct-level serde default).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,7 +323,7 @@ impl JobRecord {
             .unwrap_or_else(|| "download".to_string())
     }
 
-    /// True when this row carries a recurring schedule (M-11).
+    /// True when this row carries a recurring schedule.
     pub fn is_recurring(&self) -> bool {
         self.recurrence.is_some()
     }
@@ -378,7 +378,7 @@ pub struct JobStore {
     last_progress_save: HashMap<String, Instant>,
 }
 
-/// Test seam for the persist-failure log (M-22 fix-back): `persist`
+/// Test seam for the persist-failure log: `persist`
 /// logs through `log_persist_failure`, which always writes the message
 /// to stderr and, in test builds only, also records it here so a test
 /// can assert the log was emitted — stderr itself cannot be captured
@@ -551,7 +551,7 @@ impl JobStore {
 
     /// Formats the persist-failure message once, writes it to stderr,
     /// and (test builds only) records it in `PERSIST_FAILURE_LOG` so
-    /// tests can observe it. The message text is the M-22 format and
+    /// tests can observe it. The message text is the log format and
     /// must not change: other code and tests match on it.
     fn log_persist_failure(&self, op: &str, error: &io::Error) {
         let message = format!(
@@ -632,7 +632,7 @@ impl JobStore {
             record.segments_done = existing.segments_done;
             record.segments_total = existing.segments_total;
             // A recurring series keeps its schedule across a (re)start
-            // (M-11): the next occurrence was armed by
+            // the next occurrence was armed by
             // `advance_schedule` before this start, and the fresh
             // record carries no schedule (the frontend passes none) —
             // without this the start would wipe the armed next run
@@ -706,7 +706,7 @@ impl JobStore {
                 job.checkpoint_path = None;
                 job.session = None;
                 // A cancelled series is over: its recurrence must not
-                // keep re-arming it (M-11).
+                // keep re-arming it.
                 job.clear_schedule();
             }
             if state == JobState::Failed {
@@ -726,8 +726,8 @@ impl JobStore {
     /// Records live progress (bytes/percent). The in-memory row is always
     /// updated; the file is only rewritten when the per-job throttle has
     /// elapsed, so a busy download does not rewrite the store on every
-    /// progress event. `segments_done`/`segments_total` (Slice 7b,
-    /// Gemini claim 14) are stored only when both arrive — a None pair
+    /// progress event. `segments_done`/`segments_total` are stored
+    /// only when both arrive; a None pair
     /// means the transfer does not report segments, and must not wipe
     /// the last known counts. Returns false when the id is unknown.
     pub fn note_progress(
@@ -844,7 +844,7 @@ impl JobStore {
     /// Queued, Paused, Failed, Completed and Cancelled rows are
     /// untouched. Returns how many rows were flipped.
     ///
-    /// A recurring row is the exception (M-11): its occurrence died
+    /// A recurring row is the exception: its occurrence died
     /// with the app, but the series must not die with it — it goes
     /// back to the queue for the armed next run (already the row's
     /// `scheduled_at_ms`), and the partial file stays, so the next
@@ -931,7 +931,7 @@ impl JobStore {
         job.updated_at_ms = now_ms();
     }
 
-    /// Re-arms a recurring series after one occurrence fired (M-11).
+    /// Re-arms a recurring series after one occurrence fired.
     /// The next occurrence is computed from the fired time and
     /// stored as the row's `scheduled_at_ms`, so a crash after this
     /// call cannot lose the series — the next run is already armed.
@@ -976,8 +976,8 @@ impl JobStore {
         Ok(if over { None } else { next })
     }
 
-    /// Records a failed scheduled start for a recurring series
-    /// (M-11). Each failure consumes one retry; the series stays
+    /// Records a failed scheduled start for a recurring series.
+    /// Each failure consumes one retry; the series stays
     /// armed for its next occurrence (already armed by
     /// `advance_schedule` at fire time) until the cap is hit, then
     /// the schedule is cleared and the row stays Failed so the user
@@ -1059,7 +1059,7 @@ impl JobStore {
     }
 
     /// Re-queues a recurring row whose occurrence finished
-    /// (Completed or Failed) for its next run (M-11). Returns the
+    /// (Completed or Failed) for its next run. Returns the
     /// next fire time, or None when the row is not a finished
     /// recurring series or the series has ended (the schedule
     /// fields are cleared then, the terminal state kept).
@@ -1096,7 +1096,7 @@ impl JobStore {
         }
     }
 
-    /// Startup recovery for recurring series (M-11): rows that
+    /// Startup recovery for recurring series: rows that
     /// finished (Completed/Failed) while still carrying an armed
     /// next run go back to the queue, and rows whose series ended
     /// while the app was closed lose their schedule. Heals the gap
@@ -1153,7 +1153,7 @@ impl JobStore {
         // `.thunderload.part` file has no sidecar and therefore no URL
         // anywhere — importing it as an Interrupted job offered a Resume
         // button that could only fail with a confusing request error
-        // (Slice 7a, Gemini 15d). The partial file itself is left on
+        // The partial file itself is left on
         // disk untouched; it is simply not a resumable job.
         let mut metas: Vec<(PathBuf, String)> = Vec::new();
         for entry in entries.flatten() {
@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn live_flag_round_trips_and_old_rows_default_to_not_live() {
-        // Slice 6 fix (MAJOR, fix 1): the `live` flag on the durable
+        // The `live` flag on the durable
         // job record must survive a load, and a row written by an older
         // build (no `live` field) must parse as not live. Written
         // through JSON so the test itself compiles before the field
@@ -1674,7 +1674,7 @@ mod tests {
 
     #[test]
     fn failed_persist_returns_the_error_instead_of_silently_succeeding() {
-        // M-22: a persistently failing jobs.json used to be invisible —
+        // A persistently failing jobs.json used to be invisible,
         // every mutator returned its Err and every desktop caller dropped
         // it with `let _`, with nothing logged. The error must be
         // returned (as before) AND logged by `persist` to stderr with
@@ -1730,7 +1730,7 @@ mod tests {
 
     #[test]
     fn failing_note_progress_logs_at_most_once_per_throttle_window() {
-        // M-22 fix-back defect 1: `last_progress_save` was only
+        // `last_progress_save` was only
         // updated after a SUCCESSFUL persist, so under persistent
         // failure `due` stayed true forever and every progress event
         // (~every 160 ms) logged another failure line for the same
@@ -1965,7 +1965,7 @@ mod tests {
 
     #[test]
     fn cancelled_job_with_files_left_behind_is_resurrected_as_new_interrupted_job() {
-        // M-20 mechanism, pinned: a Cancelled row no longer points at
+        // A Cancelled row no longer points at
         // its target (update_state clears it), so has_target cannot
         // see the leftover checkpoint — import_orphans re-imports it
         // as a brand-new Interrupted row with a fresh id. This is the
@@ -1999,7 +1999,7 @@ mod tests {
 
     #[test]
     fn cancelled_job_whose_resume_files_were_deleted_is_not_resurrected() {
-        // M-20 regression: the fixed cancel deletes the stored
+        // Cancel deletes the stored
         // target's resume files, so the next startup's orphan import
         // finds nothing to resurrect and the cancelled job stays gone.
         let dir = test_dir("cancel-no-resurrect");
@@ -2024,7 +2024,7 @@ mod tests {
 
     #[test]
     fn removed_job_with_files_left_behind_is_resurrected_as_new_interrupted_job() {
-        // M-20 mechanism, remove_job half: dropping the row alone
+        // Dropping the row alone
         // leaves the checkpoint behind, and the next startup's orphan
         // import resurrects it as a brand-new Interrupted job — the
         // same hole as the cancel path, which is why remove_job must
@@ -2047,7 +2047,7 @@ mod tests {
 
     #[test]
     fn removed_job_whose_resume_files_were_deleted_is_not_resurrected() {
-        // M-20 regression, remove_job half: the fixed remove deletes
+        // Remove deletes
         // the stored target's resume files together with the row, so
         // the next startup's orphan import finds nothing to resurrect.
         let dir = test_dir("remove-no-resurrect");
@@ -2247,7 +2247,7 @@ mod tests {
 
     /// A bare `.part` file has no checkpoint and therefore no URL
     /// anywhere, so it can never be resumed: it is not imported as a
-    /// job (Slice 7a, Gemini 15d). The file itself is left on disk
+    /// job. The file itself is left on disk
     /// untouched. Before the fix this imported an Interrupted row with
     /// an empty URL whose Resume button could only fail.
     #[test]
@@ -2329,7 +2329,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // M-11: recurring scheduler tests. Day 20_000 since the epoch is
+    // Recurring scheduler tests. Day 20_000 since the epoch is
     // 2024-10-04, a Friday (weekday 5); 09:00 UTC is 32_400_000 ms
     // into the day. Pure next-occurrence tests use that fixed
     // anchor; store tests use a future anchor (tomorrow 09:00 UTC)
