@@ -45,7 +45,7 @@ async fn inspect_video_url(url: String, referer: Option<String>) -> Result<Vec<t
     inspect_video(&url, session.as_ref()).await.map_err(|error| error_text(&error))
 }
 
-/// Site grabber (Slice 7): fetch one page and list its media links.
+/// Site grabber: fetch one page and list its media links.
 /// Best effort only — the desktop has no browser session, so pages that
 /// need a login or load media with JavaScript may come back empty. The
 /// extension's live-DOM scan is the full path for those pages.
@@ -79,7 +79,7 @@ fn job_controls() -> &'static Mutex<HashMap<String, watch::Sender<DownloadContro
     JOB_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// C1 (belt-and-braces): registers a job's control channel, refusing
+/// Registers a job's control channel, refusing
 /// when the job already has a LIVE one. A stale sender whose task ended
 /// (receivers dropped — e.g. a Paused job waiting for resume) does not
 /// count as live, so a resume re-registers cleanly; a second start
@@ -122,7 +122,7 @@ fn job_has_live_task(job_id: &str) -> bool {
 /// Jobs that already finished successfully, with the time they completed.
 /// `cancel_download` consults this before deleting anything: a cancel that
 /// arrives after the download completed (a UI row that has not refreshed
-/// yet) must not delete the finished file (D9). Entries are kept for the
+/// yet) must not delete the finished file. Entries are kept for the
 /// whole app session — a time-based expiry would re-open the hole for a
 /// late cancel — and the map is capped at 4096 entries (oldest evicted),
 /// so memory stays bounded no matter how many downloads complete.
@@ -147,7 +147,7 @@ fn job_completed(job_id: &str) -> bool {
     completed_jobs().lock().map(|jobs| jobs.contains_key(job_id)).unwrap_or(false)
 }
 
-/// P1-23: whether the DURABLE row for this job is Completed. The
+/// Whether the DURABLE row for this job is Completed. The
 /// in-memory `COMPLETED_JOBS` map only covers this app session — a
 /// restart (or a completion recorded by another path) leaves the row
 /// Completed in the store while the map is empty, so `cancel_download`
@@ -158,7 +158,7 @@ fn job_store_completed(job_id: &str) -> bool {
     store.get(job_id).map(|record| matches!(record.state, JobState::Completed)).unwrap_or(false)
 }
 
-/// Durable job database (Slice 5): one `jobs.json` in the app-data
+/// Durable job database: one `jobs.json` in the app-data
 /// directory, holding every job, desktop-started and browser-started
 /// alike. Initialized in `setup`; if the app-data directory is
 /// unavailable the store stays unset and every helper below becomes a
@@ -257,7 +257,7 @@ fn job_is_live(job_id: &str) -> bool {
 
 /// Whether a cancel that finds no live task may delete the target's
 /// files. A live recording's partial file is never deleted, and a
-/// finished file is never deleted (D9) — only a paused/failed VOD
+/// finished file is never deleted, only a paused/failed VOD
 /// job's checkpoint goes.
 fn cancel_may_delete_target(is_live: bool, completed: bool) -> bool {
     !is_live && !completed
@@ -277,7 +277,7 @@ fn job_target_path(job_id: &str) -> Option<PathBuf> {
 /// task's own reserved target. The target here is the task's, not a
 /// frontend-supplied path, but the same guards apply: never a live
 /// recording, never a finished file, and never a path that escaped the
-/// download directory. M-21: "finished" is consulted in both the
+/// download directory. "Finished" is consulted in both the
 /// in-memory map and the durable store, mirroring `cancel_download` —
 /// the map only covers this app session, so a store row already
 /// Completed (restart, a second writer) while
@@ -343,7 +343,7 @@ async fn delete_desktop_resume_files(target: &Path) {
 /// Reports the final outcome of a desktop download task.
 /// `cancelled_while_finishing` is the control channel's value read after
 /// the engine call returned: a cancel that arrived while the download was
-/// finishing must not delete a completed file (D9), but it does turn a
+/// finishing must not delete a completed file, but it does turn a
 /// Paused/Error finish into Cancelled so no checkpoint is left behind.
 /// Completed always wins — the file is whole, so a racing cancel is
 /// ignored and the completion event is what the UI sees.
@@ -459,7 +459,7 @@ fn valid_local_datetime_shape(value: &str) -> bool {
         })
 }
 
-// P3: only the Windows scheduler path calls this — on other
+// Only the Windows scheduler path calls this, on other
 // platforms it is dead code, and the unconditional unit test below
 // still needs it, so the lint is silenced there instead of cfg-ing
 // the function (and its test) away.
@@ -798,7 +798,7 @@ async fn cancel_app_wake(job_id: String, app: tauri::AppHandle) -> Result<(), St
     }
 }
 
-/// Re-arms a recurring schedule after one occurrence fired (M-11).
+/// Re-arms a recurring schedule after one occurrence fired.
 /// Returns the next fire time (ms since epoch), or None when there
 /// is no next run — the job is one-shot, unknown, or its series
 /// ended. Called by the frontend dispatcher before the occurrence
@@ -817,7 +817,7 @@ async fn advance_schedule(job_id: String, fired_at_ms: u64) -> Result<Option<u64
         .map_err(|error| error.to_string())
 }
 
-/// Records a failed scheduled start for a recurring series (M-11).
+/// Records a failed scheduled start for a recurring series.
 /// Returns the next fire time while the series continues, or None
 /// when the retry cap stopped it (or the job is not a recurring
 /// series). Called by the frontend dispatcher when the start
@@ -836,7 +836,7 @@ async fn note_schedule_failure(job_id: String) -> Result<Option<u64>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Re-queues a recurring job whose occurrence finished (M-11).
+/// Re-queues a recurring job whose occurrence finished.
 /// Returns the next fire time, or None when the row is not a
 /// finished recurring series or the series has ended. Called by
 /// the frontend when a recurring occurrence completes or fails.
@@ -916,7 +916,7 @@ fn is_within_download_dir(target: &Path) -> bool {
     }
 }
 
-/// P1-20: a frontend-supplied resume target is only trusted inside
+/// A frontend-supplied resume target is only trusted inside
 /// the download directory — a path outside it (or a bare filename
 /// that escapes via `..`) is refused instead of written to.
 fn validated_resume_target(target_path: &str) -> Result<PathBuf, String> {
@@ -939,18 +939,18 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
     };
     let actively_running = sender.map(|sender| sender.send(DownloadControl::Cancelled).is_ok()).unwrap_or(false);
     if !actively_running {
-        // D9: the task already finished. If it completed, the target is a
+        // The task already finished. If it completed, the target is a
         // finished file and must not be deleted — the completion event
         // already told (or will tell) the UI, so there is nothing to flip
         // and nothing to emit. This is the one early return that stays:
         // flipping a Completed row to Cancelled would corrupt it.
-        // P1-23: the in-memory map only covers this app session — the
+        // The in-memory map only covers this app session, the
         // durable row may already be Completed after a restart, so
         // consult the store too.
         if job_completed(&job_id) || job_store_completed(&job_id) {
             return Ok(());
         }
-        // M-20: the delete target is the row's stored target — the
+        // The delete target is the row's stored target, the
         // path the backend itself reserved. The frontend-supplied
         // path is only a hint and never authorizes a delete of
         // itself, so it is not consulted here at all: a supplied
@@ -983,7 +983,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
                     // job_completed check above and this delete. If it
                     // did, the target is a finished file: delete
                     // nothing, leave the row Completed, and emit no
-                    // cancel for it. (P1-23: the durable row counts
+                    // cancel for it. (the durable row counts
                     // here too, not just the in-memory map.)
                     if job_completed(&job_id) || job_store_completed(&job_id) {
                         return Ok(());
@@ -1020,21 +1020,19 @@ async fn start_download(
     }
     let name = safe_filename(&filename, "download.bin");
     let target = match target_path {
-        // P1-20: a resume target comes from the frontend — refuse it
+        // A resume target comes from the frontend, refuse it
         // when it points outside the download directory.
         Some(path) => validated_resume_target(&path)?,
         None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
     };
-    // Slice 7b (Gemini claim 7): the setting is real now — the queue
-    // passes the user's choice in and the engine segments the file at
-    // that count (1..=16 clamped inside). Before this slice the value
-    // was dropped here and the engine always used 8.
+    // The queue passes the user's choice in and the engine segments
+    // the file at that count (1..=16 clamped inside).
     let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // C1: refuse a second live task for the same job — the
+    // Refuse a second live task for the same job, the
     // frontend dispatcher guards this too, but the backend is the
     // last line of defence against a double start.
     register_job_control(&job_id, control_tx)?;
-    // Record the job in the durable store (Slice 5) so a restart
+    // Record the job in the durable store so a restart
     // restores it — Downloading rows are flipped to Interrupted on the
     // next startup and resumed from the checkpoint.
     let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Direct, Some(&target));
@@ -1055,14 +1053,14 @@ async fn start_download(
     // Keep a second receiver alive in the task until the outcome is
     // reported: a cancel that arrives while the download is finishing
     // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed (D9).
+    // its cleanup branch for a job that just completed.
     let transition_rx = control_rx.clone();
 
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let limit = rate_limiter();
     let task_target = target.clone();
-    // P2: the progress task drains a buffered channel — after the
+    // The progress task drains a buffered channel, after the
     // engine returns it could still emit stale progress events after
     // the terminal event below. The flag stops it the moment the
     // transfer is done; the receiver is dropped with the task.
@@ -1111,26 +1109,26 @@ async fn start_hls_download(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
-    // Slice 4 (Gemini claim 4): the HLS selection travels with the job.
+    // The HLS selection travels with the job.
     // `url` is the MASTER playlist URL (the frontend passes videoUrl);
     // the chosen variant's identity is its media playlist URL, which the
     // frontend stores in representationId — HLS variants carry no
     // representation id of their own. Empty strings mean "no choice".
-    // Built here, before the Slice 7c extension probe below, because
+    // Built here, before the extension probe below, because
     // the probe needs it (Rust locals are not hoisted — E0425 if used
     // before this definition).
     let selection = HlsSelection {
         media_url: representation_id.clone().filter(|value| !value.trim().is_empty()),
         audio_group: audio_representation_id.clone().filter(|value| !value.trim().is_empty()),
     };
-    // Slice 7c (Gemini claim 6): resolve the container extension first
+    // Resolve the container extension first
     // (ts for plain TS playlists, mp4 for fMP4) so the reserved target
     // gets the right name — reserving from the caller's filename alone
     // misnamed every TS stream as .mp4. Mirrors start_dash_download
     // and the link download path. The session is loaded
     // up front because the fresh-job extension probe needs it.
     //
-    // P1-19: the control channel is registered and the job recorded
+    // The control channel is registered and the job recorded
     // BEFORE the probe below. A Cancel during the probe then finds a
     // live control (so cancel_download routes through it instead of
     // flipping a row this start overwrites), and the start aborts
@@ -1182,7 +1180,7 @@ async fn start_hls_download(
             return Err(error_text);
         }
     };
-    // P1-19: a Cancel that landed during the probe already flipped
+    // A Cancel that landed during the probe already flipped
     // the control to Cancelled — abort before spawning anything, so
     // no bytes are written. The row flips to Cancelled and the event
     // fires here; the frontend's dispatcher ignores this exact error
@@ -1210,12 +1208,12 @@ async fn start_hls_download(
     // Keep a second receiver alive in the task until the outcome is
     // reported: a cancel that arrives while the download is finishing
     // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed (D9).
+    // its cleanup branch for a job that just completed.
     let transition_rx = control_rx.clone();
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
-    // P2: stop the progress task the moment the transfer is done, so
+    // Stop the progress task the moment the transfer is done, so
     // buffered progress events cannot land after the terminal event.
     let progress_done = Arc::new(AtomicBool::new(false));
     let progress_done_for_task = progress_done.clone();
@@ -1247,7 +1245,7 @@ async fn start_hls_download(
     Ok(target.to_string_lossy().to_string())
 }
 
-/// Slice 6: a live HLS recording. Mirrors start_hls_download, but
+/// A live HLS recording. Mirrors start_hls_download, but
 /// the engine records the live window as it arrives instead of
 /// downloading a fixed VOD playlist — so there is no checkpoint and
 /// no resume: a pause or cancel keeps the partial .ts file, because
@@ -1269,7 +1267,7 @@ async fn start_hls_live_download(
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
     let raw = safe_filename(&filename, "video.ts");
-    // Slice 7c (Gemini claim 9): only a known media extension is
+    // Only a known media extension is
     // replaced, so "my.video" keeps its name ("my.video.ts").
     let name = with_extension(&raw, "ts");
     let selection = HlsSelection {
@@ -1277,13 +1275,13 @@ async fn start_hls_live_download(
         audio_group: audio_representation_id.clone().filter(|value| !value.trim().is_empty()),
     };
     let target = match target_path {
-        // P1-20: a resume target comes from the frontend — refuse it
+        // A resume target comes from the frontend, refuse it
         // when it points outside the download directory.
         Some(path) => validated_resume_target(&path)?,
         None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
     };
     let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // C1: refuse a second live task for the same job — the
+    // Refuse a second live task for the same job, the
     // frontend dispatcher guards this too, but the backend is the
     // last line of defence against a double start.
     register_job_control(&job_id, control_tx)?;
@@ -1291,7 +1289,7 @@ async fn start_hls_live_download(
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = representation_id.clone();
     record.audio_representation_id = audio_representation_id.clone();
-    // Slice 6 fix (MAJOR): a live recording's durable row carries the
+    // A live recording's durable row carries the
     // live flag, so cancel_download can tell it apart from a VOD job
     // and get_jobs can return it to the frontend.
     record.live = true;
@@ -1303,7 +1301,7 @@ async fn start_hls_live_download(
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
-    // P2: stop the progress task the moment the transfer is done, so
+    // Stop the progress task the moment the transfer is done, so
     // buffered progress events cannot land after the terminal event.
     let progress_done = Arc::new(AtomicBool::new(false));
     let progress_done_for_task = progress_done.clone();
@@ -1373,7 +1371,7 @@ async fn start_hls_live_download(
     Ok(target.to_string_lossy().to_string())
 }
 
-/// Slice 6: a one-shot subtitle download. A direct subtitle file
+/// A one-shot subtitle download. A direct subtitle file
 /// (vtt/ttml/srt) is just a direct download and goes through
 /// start_download; this command is only for an HLS subtitle playlist
 /// (.m3u8), which the engine assembles into one .vtt file. No job
@@ -1385,7 +1383,7 @@ async fn download_subtitles(playlist_url: String, filename: String) -> Result<St
         return Err("Only HTTP and HTTPS subtitle URLs are supported".into());
     }
     let raw = safe_filename(&filename, "subtitles.vtt");
-    // Slice 7c (Gemini claim 9): only a known extension is replaced,
+    // Only a known extension is replaced,
     // so "my.video" keeps its name ("my.video.vtt").
     let name = with_extension(&raw, "vtt");
     let target = reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?;
@@ -1464,7 +1462,7 @@ async fn start_dash_download(
     // desktop job). Loaded up front because the fresh-job extension
     // probe below needs it before start_job runs.
     //
-    // P1-19: the control channel is registered and the job recorded
+    // The control channel is registered and the job recorded
     // BEFORE the probe below — a Cancel during the probe then finds a
     // live control, and the start aborts after the probe instead of
     // writing to disk. The record carries no target yet and is
@@ -1486,7 +1484,7 @@ async fn start_dash_download(
     // so the frontend learns it at start and can offer Pause/Cancel while
     // the job is running.
     let target = match target_path {
-        // P1-20: a resume target comes from the frontend — refuse it
+        // A resume target comes from the frontend, refuse it
         // when it points outside the download directory.
         Some(path) => match validated_resume_target(&path) {
             Ok(target) => target,
@@ -1534,7 +1532,7 @@ async fn start_dash_download(
             }
         }
     };
-    // P1-19: a Cancel that landed during the probe already flipped
+    // A Cancel that landed during the probe already flipped
     // the control to Cancelled — abort before spawning anything, so
     // no bytes are written. The row flips to Cancelled and the event
     // fires here; the frontend's dispatcher ignores this exact error
@@ -1560,12 +1558,12 @@ async fn start_dash_download(
     // Keep a second receiver alive in the task until the outcome is
     // reported: a cancel that arrives while the download is finishing
     // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed (D9).
+    // its cleanup branch for a job that just completed.
     let transition_rx = control_rx.clone();
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
-    // P2: stop the progress task the moment the transfer is done, so
+    // Stop the progress task the moment the transfer is done, so
     // buffered progress events cannot land after the terminal event.
     let progress_done = Arc::new(AtomicBool::new(false));
     let progress_done_for_task = progress_done.clone();
@@ -1600,7 +1598,7 @@ async fn start_dash_download(
     Ok(target.to_string_lossy().to_string())
 }
 
-// --- Slice 3: yt-dlp routing for YouTube/social pages (option b) ---
+// --- yt-dlp routing for YouTube/social pages ---
 // Neither tool is bundled with the installer: yt-dlp and Deno live in
 // %LOCALAPPDATA%\ThunderLoad\tools and are fetched on first use, only
 // after the user taps the direct download button — the tap is the
@@ -1685,13 +1683,13 @@ async fn start_ytdlp_download(
     // Resume reuses the paused job's target so yt-dlp finds its .part
     // files; a fresh job reserves a new target, as before.
     let target = match target_path {
-        // P1-20: a resume target comes from the frontend — refuse it
+        // A resume target comes from the frontend, refuse it
         // when it points outside the download directory.
         Some(path) => validated_resume_target(&path)?,
         None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
     };
     let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // C1: refuse a second live task for the same job — the
+    // Refuse a second live task for the same job, the
     // frontend dispatcher guards this too, but the backend is the
     // last line of defence against a double start.
     register_job_control(&job_id, control_tx)?;
@@ -1706,7 +1704,7 @@ async fn start_ytdlp_download(
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
-    // P2: stop the progress task the moment the transfer is done, so
+    // Stop the progress task the moment the transfer is done, so
     // buffered progress events cannot land after the terminal event.
     let progress_done = Arc::new(AtomicBool::new(false));
     let progress_done_for_task = progress_done.clone();
@@ -1865,7 +1863,7 @@ async fn set_ffmpeg_path(path: String, app: tauri::AppHandle) -> Result<String, 
     if !result.status.success() {
         return Err(format!("FFmpeg returned a non-zero exit code when checking '{value}'."));
     }
-    // P1-20: exit code 0 alone proves nothing — any binary can exit 0.
+    // Exit code 0 alone proves nothing, any binary can exit 0.
     // The output must actually identify itself as FFmpeg before the
     // path is saved and the binary is executed for real work.
     let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
@@ -1933,7 +1931,7 @@ async fn job_is_saved(job_id: String) -> Result<bool, String> {
 
 /// One frontend queue item as sent by `sync_jobs` — the shape the
 /// frontend already keeps in local storage. Only rows the store does
-/// not know yet are inserted (migration for pre-Slice-5 history and for
+/// not know yet are inserted (migration for older history and for
 /// queued jobs that never started); existing rows are never overwritten.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1967,7 +1965,7 @@ struct SyncJob {
     detail: String,
     #[serde(default)]
     error: Option<String>,
-    /// A live HLS recording (Slice 6 fix): carried so a live row
+    /// A live HLS recording : carried so a live row
     /// re-seeded from the frontend keeps its live routing instead of
     /// falling through to the VOD start path, which rejects live
     /// playlists. Absent for rows sent by older frontends.
@@ -1978,7 +1976,7 @@ struct SyncJob {
     /// keeps the count instead of coming back unset.
     #[serde(default)]
     connections: Option<usize>,
-    /// Recurring schedule (M-11), carried like `live` so a
+    /// Recurring schedule, carried like `live` so a
     /// re-seeded row keeps its series. Unknown words are ignored
     /// (one-shot); a weekday outside 0-6 is dropped by the mapper
     /// below, and the engine falls back to the anchor's weekday.
@@ -2016,7 +2014,7 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         _ => JobState::Queued,
     };
     let now = thunderload_engine::now_ms();
-    // Recurring schedule (M-11): only a known word becomes a series,
+    // Recurring schedule: only a known word becomes a series,
     // and the end / cap ride along only with one.
     let recurrence = match job.recurrence.as_deref() {
         Some("daily") => Some(Recurrence::Daily),
@@ -2118,7 +2116,7 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
 }
 
 /// Deletes one durable row (used when the user removes a job from the
-/// queue). M-20: the row removal also deletes the row's stored resume
+/// queue). The row removal also deletes the row's stored resume
 /// files. The frontend's remove path calls `cancel_download` first,
 /// but if that call failed or was skipped the checkpoint and partial
 /// would survive the row removal and the next startup's orphan import
@@ -2167,7 +2165,7 @@ async fn remove_job(job_id: String) -> Result<(), String> {
 }
 
 /// Marks a queued job Cancelled in the store. Only queued rows change.
-/// C2: once `start_job` has run the row is Downloading, not Queued —
+/// Once `start_job` has run the row is Downloading, not Queued,
 /// cancelling it through here would leave a live task running while the
 /// row says Cancelled, so a started job is REFUSED (Err) and must go
 /// through `cancel_download` instead. A missing row is still Ok: the
@@ -2259,9 +2257,8 @@ fn link_session(
     Some(session)
 }
 
-/// The yt-dlp format selector for a link download, with the same
-/// M-34 collapse: a given formatSelector
-/// passes through untouched (the fallback chain depends on it), an
+/// The yt-dlp format selector for a link download. A given
+/// formatSelector passes through untouched (the fallback chain depends on it), an
 /// empty representation with an audio id collapses to the bare
 /// audio id instead of building "+140".
 fn link_format_selector(
@@ -2867,7 +2864,7 @@ async fn link_pairing_decision(id: String, allow: bool) -> Result<(), String> {
     }
 }
 
-/// Slice 3: the thunderload:// protocol. The installer registers
+/// The thunderload:// protocol. The installer registers
 /// it so the browser extension can open the closed app with one
 /// click. Only the bare URL and thunderload://open mean
 /// anything, and all they mean is "come forward": no download
@@ -2920,13 +2917,13 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        // C7: one running instance. A second launch (scheduled wake,
+        // One running instance. A second launch (scheduled wake,
         // double-clicked installer shortcut, file association) hands
         // off to the instance already running instead of opening a
         // second window with its own queue — the running window is
         // shown and focused.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            // Slice 3: a thunderload://open launch lands here
+            // A thunderload://open launch lands here
             // when the app is already running; it focuses this
             // instance and never starts a second window or link
             // server. Unknown protocol paths are ignored.
@@ -2944,13 +2941,13 @@ fn main() {
                     if let Ok(limit) = value.trim().parse::<u64>() { rate_limiter().set_limit(limit); }
                 }
             }
-            // Slice 5: open the durable job database in the app-data
+            // Open the durable job database in the app-data
             // directory (never next to the downloads). Jobs that were
             // Downloading when the app last exited become Interrupted and
             // resumable; checkpoint files with no row are imported as
             // Interrupted jobs. A failure here only loses durability for
             // this run — the frontend's local history still covers the UI.
-            // M-22: an unavailable app-data directory used to leave the
+            // An unavailable app-data directory used to leave the
             // store unset with no trace at all, so every later
             // `with_job_store` write vanished silently. Log it once here
             // instead of on every call.
@@ -2966,7 +2963,7 @@ fn main() {
                         Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
                         Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
                     }
-                    // M-11: recurring series whose occurrence finished
+                    // Recurring series whose occurrence finished
                     // while the app was closed go back to the queue for
                     // their next run (and series that ended meanwhile
                     // lose their schedule). Heals the gap where the app
@@ -3035,7 +3032,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
     app.run(|_app_handle, _event| {
-        // Slice 3, macOS: protocol URLs arrive as an Opened
+        // macOS: protocol URLs arrive as an Opened
         // event, not as a launch argument. Only the bare and
         // open URLs bring the window forward; anything else is
         // ignored, exactly as on Windows and Linux.
@@ -3267,7 +3264,7 @@ mod live_job_tests {
         // whether or not the job also completed.
         assert!(!cancel_may_delete_target(true, false));
         assert!(!cancel_may_delete_target(true, true));
-        // VOD: a finished file is never deleted (D9); only a
+        // VOD: a finished file is never deleted; only a
         // paused/failed VOD job's checkpoint goes.
         assert!(!cancel_may_delete_target(false, true));
         assert!(cancel_may_delete_target(false, false));
@@ -3275,7 +3272,7 @@ mod live_job_tests {
 
     #[test]
     fn finish_never_deletes_a_store_completed_target() {
-        // M-21: the finish path must consult the durable store as well
+        // The finish path must consult the durable store as well
         // as the in-memory map — a row Completed in the store while the
         // map is empty (restart, a second writer)
         // is a finished file and must never be deleted from a finish
@@ -3340,7 +3337,7 @@ mod live_job_tests {
             !finish_may_delete_target("m21-store-completed", &target),
             "a store-Completed file must never be deleted from a finish path even when the map is empty"
         );
-        // Map says Completed, store does not: the original D9 case.
+        // Map says Completed, store does not: the original case.
         mark_job_completed("m21-map-completed", &target);
         assert!(
             !finish_may_delete_target("m21-map-completed", &target),
