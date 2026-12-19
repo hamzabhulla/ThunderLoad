@@ -100,7 +100,20 @@ function engineErrorMessage(message) {
 // engine, and what to do about it.
 const BROWSER_FALLBACK_MESSAGE = "Downloaded in the browser. Connect the desktop app for engine downloads.";
 
+// URLs of browser downloads this extension started itself. The
+// interceptor skips a marked URL once, so a fallback or subtitle
+// download is never cancelled and re-routed to the app. Chrome
+// leaves byExtensionId empty on the onCreated snapshot, so this
+// mark is the only guard that works there. It is added before the
+// download starts because onCreated can fire before the download
+// call resolves; the timeout clears a mark whose onCreated never
+// fires, so a later manual download of the same URL is skipped
+// for a minute at most, and skipping only means it downloads in
+// the browser anyway.
+const fallbackUrls = new Set();
+
 async function browserDownload(url, filename) {
+  fallbackUrls.add(url);
   const options = { url, filename: filename || undefined, saveAs: false, conflictAction: "uniquify" };
   try {
     if (globalThis.browser && typeof globalThis.browser.downloads?.download === "function") {
@@ -117,6 +130,8 @@ async function browserDownload(url, filename) {
     return { ok: true, browserDownloadId: downloadId };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
+  } finally {
+    setTimeout(() => fallbackUrls.delete(url), 60000);
   }
 }
 // H7: Firefox MV3 <all_urls> host access is granted at install (FF
@@ -584,15 +599,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
   async function browserFallbackDownload(candidate, fallbackName) {
-    // The intercept guard reads byExtensionId, but Chrome leaves
-    // that empty on the onCreated snapshot (verified live: a probe
-    // download showed byExtensionId null at creation, and the
-    // interceptor cancelled it). The fallbackUrls mark is the only
-    // guard that works here, so mark the URL BEFORE the download
-    // starts, exactly as tryIntercept does for its own fallback.
-    fallbackUrls.add(candidate);
     const downloaded = await browserDownload(candidate, fallbackName);
-    setTimeout(() => fallbackUrls.delete(candidate), 60000);
     if (!downloaded?.ok) {
       recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR });
       return { ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR };
@@ -718,11 +725,10 @@ async function interceptDownload(downloadItem) {
   await interceptReady;
   if (!interceptEnabled) return;
   if (!downloadItem || typeof downloadItem.id !== "number") return;
-  // Fallback-once guard (see tryIntercept): this download was started
-  // by our own fallback, so it must never be re-intercepted. The mark
-  // is consumed here (one-shot); the byExtensionId check below stays
-  // as the second line of defence for every other extension-started
-  // download (subtitles, context menu).
+  // This download was started by the extension itself (browserDownload
+  // marks every URL it starts), so it must never be re-intercepted.
+  // The mark is consumed here, one-shot; the byExtensionId check
+  // below is only the second line of defence.
   if (fallbackUrls.has(downloadItem.url)) { fallbackUrls.delete(downloadItem.url); return; }
   if (downloadItem.byExtensionId && downloadItem.byExtensionId === api.runtime.id) return;
   if (!/^https?:\/\//i.test(downloadItem.url || "")) return;
@@ -753,8 +759,8 @@ if (api.downloads?.onCreated) {
 // the last resort. That "exactly once" used to rest only on
 // interceptDownload's byExtensionId check, but a failed engine
 // download was observed looping back into the queue and downloading
-// in the browser again and again — so the fallback now also marks
-// its URL in fallbackUrls before starting the download, and
+// in the browser again and again — so browserDownload marks its
+// URL in fallbackUrls before starting the download, and
 // interceptDownload skips a marked URL one-shot. The mark is the
 // guarantee; byExtensionId is only the second line of defence. The
 // queue is flushed when the event stream reconnects and every
@@ -762,17 +768,6 @@ if (api.downloads?.onCreated) {
 // closed starts once the app opens.
 const INTERCEPT_RETRY_DELAYS_MS = [5000, 15000, 30000];
 const interceptQueue = new Map();
-// URLs of downloads our own fallback just started (see tryIntercept).
-// A marked URL is skipped one-shot by interceptDownload, so the
-// fallback can never loop back into the queue. The mark is added
-// BEFORE downloads.download is called: the download's own onCreated
-// event can fire before that call resolves, so an id recorded after
-// the call would race. A mark is consumed on first sight; the 60 s
-// timeout clears one whose onCreated never fires, so a later manual
-// download of the same URL is skipped for one minute at most — and
-// skipping only means it downloads in the browser, which is the
-// fallback outcome anyway.
-const fallbackUrls = new Set();
 // Slice 6: the queue survives a service-worker restart. A plain
 // in-memory Map would silently drop a download intercepted while the
 // desktop app was down the moment the worker was killed — the exact
@@ -860,9 +855,7 @@ async function tryIntercept(entry) {
     clearTimeout(entry.timer);
     interceptQueue.delete(entry.url);
     persistInterceptQueue();
-    fallbackUrls.add(entry.url);
     const downloaded = await browserDownload(entry.url, entry.filename);
-    setTimeout(() => fallbackUrls.delete(entry.url), 60000);
     if (downloaded?.ok) {
       recordDownloadNotice({ kind: "intercept-fallback", url: entry.url, filename: entry.filename, ok: true, message: BROWSER_FALLBACK_MESSAGE });
     } else {
