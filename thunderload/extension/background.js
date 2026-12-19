@@ -96,9 +96,11 @@ function engineErrorMessage(message) {
 
 // PR 2 fallback, shared sentence: every browser-fallback outcome
 // (panel, intercept queue, context menu) reports this same line,
-// so the user always knows the file came from the browser, not the
-// engine, and what to do about it.
-const BROWSER_FALLBACK_MESSAGE = "Downloaded in the browser. Connect the desktop app for engine downloads.";
+// so the user always knows the file is coming from the browser,
+// not the engine, and what to do about it. It says downloading,
+// not downloaded: browserDownload resolves when Chrome creates
+// the download, and it can still fail or be cancelled after that.
+const BROWSER_FALLBACK_MESSAGE = "Downloading in the browser. Connect the desktop app for engine downloads.";
 
 // URLs of browser downloads this extension started itself. The
 // interceptor skips a marked URL once, so a fallback or subtitle
@@ -801,7 +803,16 @@ function clearDownloadNotice() {
   try { api.storage?.local?.remove(LAST_DOWNLOAD_NOTICE_KEY).catch(() => {}); } catch (_) { /* Best-effort. */ }
 }
 async function readDownloadNotice() {
-  try { return (await api.storage?.local?.get(LAST_DOWNLOAD_NOTICE_KEY))?.[LAST_DOWNLOAD_NOTICE_KEY] || null; } catch (_) { return null; }
+  try {
+    const notice = (await api.storage?.local?.get(LAST_DOWNLOAD_NOTICE_KEY))?.[LAST_DOWNLOAD_NOTICE_KEY] || null;
+    // Notices stored by older builds claim the browser download
+    // finished. All that was ever known is that it started, so
+    // report the current wording instead of the stored claim.
+    if (notice?.ok && typeof notice.message === "string" && notice.message.startsWith("Downloaded in the browser")) {
+      notice.message = BROWSER_FALLBACK_MESSAGE;
+    }
+    return notice;
+  } catch (_) { return null; }
 }
 async function clearDownloadNoticeForJob(jobId) {
   const notice = await readDownloadNotice();
@@ -1817,8 +1828,8 @@ api.contextMenus?.onClicked.addListener(async (info, tab) => {
   // down downloaded the raw playlist/fragment in the browser. The
   // fallback goes through the same isSingleFileUrl gate the panel
   // path uses (mayBrowserFallback): a manifest or segment is
-  // refused, never browser-downloaded, and no "Downloaded in the
-  // browser" notice is recorded for it. The refusal error is the
+  // refused, never browser-downloaded, and no "Downloading in
+  // the browser" notice is recorded for it. The refusal error is the
   // same one the panel path returns for the same case
   // (engineErrorMessage: the not-connected message when the app is
   // down), so the user is told the desktop app is needed.

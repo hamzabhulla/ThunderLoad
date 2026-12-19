@@ -397,6 +397,7 @@ function renderSubtitleRows(list, variants) {
 }
 async function downloadSubtitle(subtitle) {
   try {
+    let browserStarted = false;
     if (subtitle.format === "m3u8") {
       // A subtitle tap is a user action: it may pair first, so
       // the wait covers the Allow prompt plus the background's
@@ -416,8 +417,11 @@ async function downloadSubtitle(subtitle) {
         filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + "." + (subtitle.format || "vtt"))
       }, 30000);
       if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
+      browserStarted = true;
     }
-    showToast("Subtitles saved.");
+    // The m3u8 path returns after the app assembled the file, so
+    // saved is true there. A browser download has only started.
+    showToast(browserStarted ? "Subtitle download started in the browser." : "Subtitles saved.");
   } catch (error) {
     showToast(engineErrorMessage(error));
   }
@@ -1147,7 +1151,7 @@ async function scanActiveTab() {
       // matched against this tab's page URL or its sources, not the
       // page URL alone. A notice with no URL still shows, as before.
       const noticeForThisTab = !storedNotice.url || storedNotice.url === pageUrl || sources.some((source) => source.url === storedNotice.url);
-      if (noticeForThisTab && !lastFallbackNotice) lastFallbackNotice = storedNotice.ok ? (storedNotice.message || "Downloaded in the browser.") : ("Browser download failed: " + (storedNotice.error || "Unknown error."));
+      if (noticeForThisTab && !lastFallbackNotice) lastFallbackNotice = storedNotice.ok ? (storedNotice.message || "Downloading in the browser.") : ("Browser download failed: " + (storedNotice.error || "Unknown error."));
     }
     if (result.ytdlp) {
       // An inspect already ran for this tab (this popup session or
@@ -1290,7 +1294,11 @@ api.runtime.onMessage.addListener((message) => {
     renderLinkStatus();
     renderLinkJobs();
   }
-  if (message?.type === "CONTEXT_DOWNLOAD_RESULT" && !message.result?.ok) showToast(message.result?.error || "Download failed");
+  // An ok context result only comes from the browser fallback, so
+  // the download has started, not finished.
+  if (message?.type === "CONTEXT_DOWNLOAD_RESULT") {
+    showToast(message.result?.ok ? "Downloading in the browser." : (message.result?.error || "Download failed"));
+  }
 });
 loadInterceptToggle();
 scanActiveTab();
