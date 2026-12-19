@@ -252,7 +252,7 @@ const refusedStart = await stubClient(async () => { throw new TypeError("Failed 
   .requestMapped("download.start", ThunderLink.mapActionToLink("download.start", { url: "https://x.test/f.mp4" }), 1000);
 check("refused start stays app-not-running", refusedStart.cause, "app-not-running");
 
-// Slice 3: the Open ThunderLoad button and its bounded poll.
+// The Open ThunderLoad button and its bounded poll.
 // The button shows only when nothing is answering; every other
 // state already has its own next step (Connect or the connected
 // line).

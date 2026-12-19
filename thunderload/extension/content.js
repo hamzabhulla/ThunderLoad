@@ -3,7 +3,7 @@
   globalThis.__thunderLoadScannerInstalled = true;
 
   // Same alias as popup.js/background.js: `browser` in Firefox,
-  // `chrome` in Chrome. (Slice 7c, Gemini claim 9 — consistency only.)
+  // `chrome` in Chrome.
   const api = globalThis.browser ?? chrome;
 
   const found = new Map();
@@ -28,7 +28,7 @@
         && YOUTUBE_SERVICE_PATH.test(parsed.pathname);
     } catch (_) { return false; }
   }
-  // Slice 3: pages yt-dlp knows how to extract — same host list as
+  // Pages yt-dlp knows how to extract, same host list as
   // background.js YTDLP_HOSTS. On these pages the pill prefers the
   // yt-dlp panel over a bare sniffed manifest.
   const YTDLP_HOSTS = ["youtube.com", "youtu.be", "instagram.com", "tiktok.com", "twitter.com", "x.com", "facebook.com", "fb.watch", "reddit.com", "twitch.tv", "vimeo.com"];
@@ -54,7 +54,7 @@
     const normalized = Array.isArray(tool) ? (tool[0] || "ytdlp") : tool;
     return normalized === "deno" ? "Deno" : "yt-dlp";
   }
-  // X7: every awaited runtime.sendMessage races against a timeout
+  // Every awaited runtime.sendMessage races against a timeout
   // (same shape as popup.js sendMessageTimeout). A background
   // that never answers, a stuck worker or a dead listener, used to
   // hang the UI on "Getting formats…", "Checking qualities…" or a
@@ -87,7 +87,7 @@
   // scan() recomputes `truncated` from this set at its end, so the
   // flag is exact for the current DOM even when `found` is already
   // full from an earlier scan (duplicates would otherwise never hit
-  // the cap check in add() again — R1 follow-up).
+  // the cap check in add() again).
   let currentScanUrls = null;
   // The cap flag must actually reach the background: add() returns
   // early once the cap is hit, so no later item message can carry it.
@@ -101,8 +101,8 @@
   let scanScheduled = false;
   let activeVideo = null;
   let hideTimer = null;
-  // Slice 1b: the pill auto-hides a few seconds after appearing.
-  // PILL_AUTO_HIDE_MS is the default (Hamza's number if he corrects).
+  // The pill auto-hides a few seconds after appearing.
+  // PILL_AUTO_HIDE_MS is the default.
   const PILL_AUTO_HIDE_MS = 3000;
   let autoHideTimer = null;
   let buttonHost = null;
@@ -257,7 +257,7 @@
       const target = activeVideo;
       if (!target) { showStatus("Move your pointer over a video first."); return; }
       const candidates = candidateSources(target);
-      // Slice 3: on a YouTube/social page the sniffed DASH manifest
+      // On a YouTube/social page the sniffed DASH manifest
       // alone is not a usable result — yt-dlp formats are the primary
       // path, the manifest is only the fallback. Only REAL media
       // counts: a playlist, a non-YouTube manifest, or a direct
@@ -270,7 +270,7 @@
         return;
       }
       if (!candidates.length) {
-        // Slice 1b: the panel still opens — with the reason plus the
+        // The panel still opens, with the reason plus the
         // connect button when disconnected, so the permission
         // prompt is reachable even when nothing is detected.
         openEmptyPanel(target);
@@ -297,18 +297,18 @@
   // the inspect is in flight, [] when nothing downloadable exists).
   // panelInspectError carries the inspect failure text (e.g. the
   // login label for a gated manifest) so the panel can show it
-  // instead of the generic empty text — Slice 5 fix: the panel used
+  // instead of the generic empty text. The panel used
   // to swallow the error and go dead-end.
   let panelPrimary = null;
   let panelOthers = [];
   let panelTarget = null;
   let panelVariants = null;
   let panelInspectError = null;
-  // X4: the raw detail for the inspect failure above (one engine
+  // The raw detail for the inspect failure above (one engine
   // stderr / transport line), rendered under the label in the panel.
   let panelInspectDetail = null;
 
-  // Slice 1b follow-up: the last connect result, re-applied whenever
+  // The last connect result, re-applied whenever
   // the connect fragment is rebuilt — so an in-flight inspect
   // resolving after a click does not wipe the feedback.
   let lastConnectNote = "";
@@ -322,7 +322,7 @@
   let appDisconnected = false;
   let appEverConnected = false;
 
-  // M3: which panel the last render built ("empty", "ytdlp", or
+  // Which panel the last render built ("empty", "ytdlp", or
   // "direct"), so the disconnect handler can re-render the same
   // one instead of guessing from the panel state.
   let panelKind = null;
@@ -354,7 +354,7 @@
     }
     return panelLinkStatus;
   }
-  // Slice 3: the Open ThunderLoad tap in the panel. The opening
+  // The Open ThunderLoad tap in the panel. The opening
   // flag covers the background's bounded poll after the protocol
   // attempt; the error is the plain failure line when the app
   // never answered. link.js owns the same strings for the popup;
@@ -550,7 +550,7 @@
 
   // Quality label from a real variant only: "{height}p" (+ " HD" at
   // 720p and up), "Audio" for audio-only streams, otherwise the
-  // engine's own quality string. Slice 6: a live row is prefixed
+  // engine's own quality string. A live row is prefixed
   // "Live · ", and the frame rate rides next to the quality when the
   // source carries it — shown only when present, never guessed.
   function qualityLabel(variant) {
@@ -564,7 +564,7 @@
     return label;
   }
 
-  // Slice 6: subtitle tracks the engine surfaced for the first
+  // Subtitle tracks the engine surfaced for the first
   // variant (they ride on every variant). One row per language with
   // its own Download button — the format is what the source carries.
   function subtitleSection(variants, target) {
@@ -593,7 +593,7 @@
     return section;
   }
 
-  // Slice 6: one subtitle download. An HLS subtitle playlist
+  // One subtitle download. An HLS subtitle playlist
   // (format "m3u8") goes to the host, which assembles it into one
   // .vtt; a single file (vtt/ttml/srt) downloads directly in the
   // browser. Success shows as a completed progress state, failure
@@ -605,7 +605,7 @@
     progressSection();
     try {
       if (subtitle.format === "m3u8") {
-        // X7: the background waits 180 s for subtitle assembly
+        // The background waits 180 s for subtitle assembly
         // and a first tap may pair before it (Allow prompt, up
         // to 60 s), so 260 s here or this side would time out
         // first and a retry would assemble a second copy.
@@ -632,7 +632,7 @@
     }
   }
 
-  // Slice 6: a note when downloads intercepted while the desktop app
+  // A note when downloads intercepted while the desktop app
   // was down are still waiting for the handoff — the user should know
   // the file is queued, not lost. Appended after Connect; guarded
   // against duplicates across re-renders.
@@ -651,7 +651,7 @@
     }).catch(() => {});
   }
 
-  // Slice 1b: a long (often gibberish) filename is shown short —
+  // A long (often gibberish) filename is shown short,
   // truncated with … — never the full hash. The full name stays in
   // the row's title attribute for hover.
   const OTHER_NAME_MAX = 26;
@@ -734,7 +734,7 @@
     return row;
   }
 
-  // Shared panel header: the video/page title at the top (Slice 5,
+  // Shared panel header: the video/page title at the top (
   // IDM-style) + a clean close control. The title truncates with an
   // ellipsis — long page titles never push the panel wider. Closing
   // the panel restarts the pill's auto-hide clock.
@@ -761,7 +761,7 @@
     close.setAttribute("aria-label", "Close");
     close.addEventListener("click", () => {
       panelEl()?.classList.remove("show");
-      // Slice 5 fix: a finished download's state never survives the
+      // A finished download's state never survives the
       // panel being closed — reopening starts clean.
       if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error") {
         panelDownloadState = null;
@@ -774,7 +774,7 @@
     return head;
   }
 
-  // Slice 5: live in-panel progress for a download started from
+  // Live in-panel progress for a download started from
   // this panel. The background returns the jobId at start; the
   // app then reports download.progress/complete/error events
   // with the same jobId, forwarded as ENGINE_EVENTs. The panel
@@ -802,7 +802,7 @@
   }
   let panelDownloadSource = null; // URL of the download the panel is tracking, or null
 
-  // X6: watchdog for a panel download gone quiet. A download that
+  // Watchdog for a panel download gone quiet. A download that
   // started sets phase "preparing" and only a matching ENGINE_EVENT
   // ever moves it; a service-worker restart wipes the background's
   // jobTabById, after which no progress, complete or error event
@@ -869,7 +869,7 @@
     }
   }
 
-  // Slice 5 fix: progress state belongs to one download on one
+  // Progress state belongs to one download on one
   // source. A terminal state (complete/error) never carries over to
   // the next panel open, and an in-flight download's progress never
   // follows the panel to a different video — reopening the panel for
@@ -938,7 +938,7 @@
   // whole panel. Returns the section, or null when no download is
   // in flight for this panel.
   function progressSection() {
-    // X6: progressSection runs after every state change, so this
+    // progressSection runs after every state change, so this
     // is the one place the watchdog stays in sync with the state.
     syncPanelDownloadWatchdog();
     const panel = panelEl();
@@ -1016,16 +1016,16 @@
     if (!notice) return;
     if (notice.url && sourceUrl && notice.url !== sourceUrl) return;
     if (notice.kind === "download-error") {
-      // F4: a direct panel renders its row as the fresh state, so a
+      // A direct panel renders its row as the fresh state, so a
       // stored failure is old news by the time this fetch resolves.
       // Other kinds show the stored failure until a fresh inspect
       // that succeeds clears it; a direct panel runs no inspect.
       if (panelPrimary?.kind === "Direct media") return;
       panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
     } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback") {
-      // F7: a fallback notice has no tabId, so it is matched by URL
+      // A fallback notice has no tabId, so it is matched by URL
       // instead, and shown with the same sentence the popup uses.
-      // F4: a failed fallback is a stored failure like any other,
+      // A failed fallback is a stored failure like any other,
       // so a direct panel skips it too; a fallback that succeeded
       // is a completed outcome, not a stale error, so it shows.
       if (!notice.ok && panelPrimary?.kind === "Direct media") return;
@@ -1034,9 +1034,9 @@
     if (isPanelOpen()) progressSection();
   }
 
-  // Slice 1b: the reconnect action. Callers append it only when
+  // The reconnect action. Callers append it only when
   // panelNeedsConnect says the panel is disconnected; a healthy
-  // panel never shows it (M3). The note below it reports the
+  // panel never shows it. The note below it reports the
   // result and stays in the panel so the user can retry.
   // Returns a fragment (button + note) for the caller to append.
   // onRetry (optional) re-runs the check that failed, e.g. the
@@ -1094,11 +1094,11 @@
     return frag;
   }
 
-  // Slice 1b: the no-media panel. The pill click used to show only
+  // The no-media panel. The pill click used to show only
   // a status message here, which left no way to retry from here:
   // the popup has no Download button when nothing is detected. The
   // panel opens instead, with the reason plus the connect button
-  // when disconnected (M3).
+  // when disconnected.
   function openEmptyPanel(target) {
     void fetchPanelLinkStatus();
     panelPrimary = null;
@@ -1110,14 +1110,14 @@
     panelYtDlp = null;
     resetPanelDownloadStateFor(null);
     renderEmptyPanel();
-    // Slice 6: GenericIE fallback. Nothing was detected, so ask
+    // GenericIE fallback. Nothing was detected, so ask
     // yt-dlp's generic extractor what the page itself exposes. If it
     // finds formats the panel becomes the formats panel; if not (or
     // the user closed the panel meanwhile) the empty panel stays.
     tryGenericInspect(target);
   }
 
-  // M3: the no-media panel on its own, so a failed generic inspect
+  // The no-media panel on its own, so a failed generic inspect
   // or a host disconnect can re-render it without resetting the
   // state openEmptyPanel already set up.
   function renderEmptyPanel() {
@@ -1131,7 +1131,7 @@
     empty.className = "p-empty";
     empty.textContent = "No downloadable media URL is exposed by this player. DRM or protected streams may not be accessible.";
     panel.append(empty);
-    // M3: the button is the way to retry when the app is not
+    // The button is the way to retry when the app is not
     // connected, so it shows here only then. A connected app with
     // nothing detected shows no button: there is nothing to connect
     // to. The retry re-runs the generic inspect: it is what failed
@@ -1152,12 +1152,12 @@
     const inspectedUrl = location.href;
     let result;
     try {
-      // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+      // Background waits 90 s for a yt-dlp inspect; 100 s here.
       result = await sendMessageTimeout({ type: "YTDLP_INSPECT_GENERIC", pageUrl: inspectedUrl }, 100000);
     } catch (_) { return; }
     if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target || panelPrimary !== null || !panelEl()?.classList.contains("show")) return;
     if (!result?.ok) {
-      // M3: the generic inspect failed with a connection failure,
+      // The generic inspect failed with a connection failure,
       // so the empty panel gains the connect button it hid while
       // the inspect was in flight. The panelKind guard keeps this
       // off the yt-dlp error panel, which runs the same fallback
@@ -1168,7 +1168,7 @@
       }
       return;
     }
-    // M3: a live inspect answered, so the app is back. A cached
+    // A live inspect answered, so the app is back. A cached
     // answer proves nothing about the host: the background serves
     // it with zero host contact, so it must not clear a disconnect
     // flag set by a host death.
@@ -1176,7 +1176,7 @@
     if (!result.cached) appEverConnected = true;
     const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
     if (!variants.length) {
-      // M3: connected, but the page exposes nothing. Clear the
+      // Connected, but the page exposes nothing. Clear the
       // connection error the empty panel showed and re-render so
       // the button hides. The yt-dlp error panel runs this same
       // fallback, so only the empty panel is touched here.
@@ -1192,7 +1192,7 @@
     renderYtDlpPanel();
   }
 
-  // Slice 3: yt-dlp panel state. null = inspect in flight;
+  // yt-dlp panel state. null = inspect in flight;
   // { variants, title } after a successful inspect;
   // { toolsMissing } when yt-dlp/Deno is not installed yet;
   // { error } when the inspect failed.
@@ -1256,12 +1256,12 @@
       downloadBtn.disabled = true;
       note.classList.remove("show");
       try {
-        // X7: background waits 600 s for a tool download; 630 s here.
+        // Background waits 600 s for a tool download; 630 s here.
         const result = await sendMessageTimeout({ type: "YTDLP_ENSURE_TOOL", tool: toolId }, 630000);
         if (result?.ok) {
           if (typeof onDone === "function") onDone();
         } else {
-          // 1b m-2: a connection failure shows its cause message
+          // A connection failure shows its cause message
           // (host died, timeout, not installed), not the raw host
           // error. Other errors pass through unchanged.
           note.textContent = engineConnectionMessage(result?.error || "Download failed.");
@@ -1290,10 +1290,10 @@
     if (!panel) return;
     panelKind = "ytdlp";
     panel.replaceChildren();
-    // Slice 5: the video title at the top, the quality list as the
+    // The video title at the top, the quality list as the
     // primary rows (best first, one Download per row), live progress
     // under the header, Connect at the bottom only while
-    // disconnected (M3). The layout matches
+    // disconnected. The layout matches
     // thunderload/extension/panel-mockup.html.
     panel.append(panelHead(panelYtDlp?.title || undefined));
     progressSection();
@@ -1317,7 +1317,7 @@
       empty.className = "p-empty";
       empty.textContent = panelYtDlp.error;
       panel.append(empty);
-      // X4: the raw detail (one yt-dlp stderr line) under the label,
+      // The raw detail (one yt-dlp stderr line) under the label,
       // so a TLS, DNS, or 429 failure does not read the same as any
       // other failure.
       if (panelYtDlp.detail) {
@@ -1338,7 +1338,7 @@
         // A retry re-runs the inspect for this panel, the same
         // onDone pattern as the tool-download fragment, so the
         // stale connection error clears and the formats load.
-        // M3: a media failure shows no button at all here:
+        // A media failure shows no button at all here:
         // connecting cannot fix it, and the app is connected.
         panel.append(connectButton(() => {
           if (panelTarget) openYtDlpPanel(panelTarget);
@@ -1363,7 +1363,7 @@
         list.className = "p-qualities";
         for (const [index, variant] of variants.entries()) list.append(ytdlpVariantRow(variant, panelTarget, index === 0));
         scroll.append(list);
-        // Slice 6: subtitle tracks ride on the first variant.
+        // Subtitle tracks ride on the first variant.
         const subs = subtitleSection(variants, panelTarget);
         if (subs) scroll.append(subs);
       } else {
@@ -1383,7 +1383,7 @@
         }));
       }
       if (scroll.childElementCount) panel.append(scroll);
-      // M3: formats listed means the inspect succeeded, so the app
+      // Formats listed means the inspect succeeded, so the app
       // is connected and the button stays hidden, unless the host
       // died after the formats loaded. The retry re-runs the panel:
       // without an onRetry the button would stay after a
@@ -1416,7 +1416,7 @@
     const inspectedUrl = location.href;
     (async () => {
       try {
-        // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+        // Background waits 90 s for a yt-dlp inspect; 100 s here.
         const result = await sendMessageTimeout({ type: "YTDLP_INSPECT", pageUrl: inspectedUrl }, 100000);
         if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target || !panelEl()?.classList.contains("show")) return;
         if (!result?.ok) {
@@ -1424,7 +1424,7 @@
           panelYtDlp = missingTool
             ? { toolsMissing: missingTool }
             : { error: engineConnectionMessage(result?.error || "Could not inspect this page."), detail: result?.detail || null };
-          // Slice 6 fix (MINOR 1): the normal inspect found nothing
+          // The normal inspect found nothing
           // usable — try the GenericIE fallback before settling on
           // the error state. toolsMissing is the exception: generic
           // needs the same yt-dlp binary, so it cannot run either.
@@ -1432,7 +1432,7 @@
         } else {
           const variants = (result.variants || []).filter((item) => item?.downloadable && item?.url);
           variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
-          // M3: a live inspect answered, so the app is back: a
+          // A live inspect answered, so the app is back: a
           // disconnect flag from an earlier host death no longer
           // applies, even if this inspect found no formats. A
           // cached answer proves nothing about the host, so it
@@ -1442,7 +1442,7 @@
           panelYtDlp = { variants, title: result.title || "" };
           if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
           if (!variants.length) {
-            // Slice 6 fix (MINOR 1): no usable formats from the normal
+            // No usable formats from the normal
             // inspect — try the GenericIE fallback.
             tryGenericInspect(target);
           } else {
@@ -1450,7 +1450,7 @@
             // means YouTube fell back to fewer formats — offer the
             // download right here instead of failing silently.
             try {
-              // X7: background waits 30 s for an engine call; 45 s here.
+              // Background waits 30 s for an engine call; 45 s here.
               const toolStatus = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
               if (run !== ytdlpInspectRun || location.href !== inspectedUrl || panelTarget !== target) return;
               if (toolStatus?.ok && toolStatus.deno && toolStatus.deno.present === false) ytdlpDenoMissing = true;
@@ -1467,9 +1467,9 @@
           // PR 2: keep the real failure text (e.g. the host's
           // yt-dlp error) instead of the generic string, so the
           // panel shows why the inspect failed and it stays.
-          // X3: a connection failure maps to its cause message.
+          // A connection failure maps to its cause message.
           panelYtDlp = { error: engineConnectionMessage(error?.message || "Could not inspect this page.") };
-          // Slice 6 fix (MINOR 1): a failed inspect is not the end —
+          // A failed inspect is not the end,
           // try the GenericIE fallback before settling on the error.
           tryGenericInspect(target);
         }
@@ -1493,7 +1493,7 @@
 
   async function startYtDlpDownload(variant, target) {
     if (!variant || !target || !button) return;
-    // Slice 5: the panel stays open with live progress instead of
+    // The panel stays open with live progress instead of
     // closing to a status toast. The start response carries the
     // jobId; download.progress/complete/error events for that
     // jobId update the section (see the ENGINE_EVENT handler).
@@ -1516,7 +1516,7 @@
           ? variant.representationId + "+" + variant.audioRepresentationId
           : variant.representationId);
       const filename = panelYtDlp?.title ? panelYtDlp.title + ".mp4" : "video.mp4";
-      // X7: background waits 30 s for the start call; 120 s
+      // Background waits 30 s for the start call; 120 s
       // here because a first download may pair first (Allow
       // prompt in the app, up to 60 s).
       const result = await sendMessageTimeout({
@@ -1539,7 +1539,7 @@
         const label = result?.error || "Could not start the download.";
         throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
       }
-      // M3: the host accepted the download, so it is back.
+      // The host accepted the download, so it is back.
       appDisconnected = false;
       appEverConnected = true;
       panelDownloadJobId = result.jobId || null;
@@ -1569,19 +1569,19 @@
     const panel = panelEl();
     if (!panel || !panelPrimary) return;
     panelKind = "direct";
-    // F4: a direct panel renders its row as the fresh state, so a
+    // A direct panel renders its row as the fresh state, so a
     // stored failure from an earlier open is old news here. Other
     // kinds clear fromNotice when an inspect succeeds; a direct
     // panel runs no inspect, so the row render clears it before
     // the progress section below is built. Only a failure is
     // cleared: a completed fallback outcome is a fact about the
-    // past, not a stale error, so it stays (see F7).
+    // past, not a stale error, so it stays.
     if (panelPrimary.kind === "Direct media" && panelDownloadState?.fromNotice && panelDownloadState.phase === "error") { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
     panel.replaceChildren();
-    // Slice 5: the video/page title at the top, the quality list as
+    // The video/page title at the top, the quality list as
     // the primary rows (best first, one Download per row), live
     // progress under the header, Connect at the bottom only while
-    // disconnected (M3). Header + progress stay visible; only the
+    // disconnected. Header + progress stay visible; only the
     // lists scroll, inside the panel, so the panel fits one
     // viewport. The layout matches
     // thunderload/extension/panel-mockup.html.
@@ -1599,7 +1599,7 @@
         loading.textContent = "Checking qualities…";
         list.append(loading);
       } else if (!panelVariants.length) {
-        // Slice 5 fix: this manifest WAS detected — a failed or
+        // This manifest WAS detected, a failed or
         // empty inspect is not "no media". Show the inspect error
         // (e.g. the login label for a gated manifest) and offer
         // "Download anyway": the old primary's fallback, starting
@@ -1610,7 +1610,7 @@
         empty.className = "p-empty";
         empty.textContent = panelInspectError || "No downloadable qualities are exposed.";
         list.append(empty);
-        // X4: the raw detail under the label.
+        // The raw detail under the label.
         if (panelInspectDetail) {
           const detail = document.createElement("div");
           detail.className = "p-empty";
@@ -1638,7 +1638,7 @@
         for (const [index, variant] of panelVariants.entries()) list.append(variantRow(variant, panelTarget, index === 0));
       }
       scroll.append(list);
-      // Slice 6: subtitle tracks ride on the first variant.
+      // Subtitle tracks ride on the first variant.
       const subs = subtitleSection(panelVariants, panelTarget);
       if (subs) scroll.append(subs);
     } else {
@@ -1696,7 +1696,7 @@
       // Same stale-error pattern as the yt-dlp panel: a manifest
       // inspect that failed for lack of the connection leaves its
       // error text here, so a successful retry re-runs that inspect,
-      // only when an inspect error is actually showing. M3: formats
+      // only when an inspect error is actually showing. Formats
       // listed, or a media failure, shows no button at all: the app
       // is connected, or connecting cannot fix the failure. The
       // retry re-proves the connection instead of keeping a button
@@ -1731,7 +1731,7 @@
 
   async function inspectPanelVariants(source, target) {
     try {
-      // X7: background waits 30 s for an engine call; 45 s here.
+      // Background waits 30 s for an engine call; 45 s here.
       const result = await sendMessageTimeout({
         type: "INSPECT_MEDIA",
         url: source.url,
@@ -1741,7 +1741,7 @@
       if (panelPrimary !== source) return;
       const variants = (result?.variants || []).filter((item) => item?.downloadable && item?.url);
       if (!result?.ok || !variants.length) {
-        // Slice 5 fix: the inspect failed (or returned no usable
+        // The inspect failed (or returned no usable
         // qualities) for a manifest we DID detect. Keep the error
         // text so renderPanel can show it with the "Download
         // anyway" fallback instead of the generic empty text.
@@ -1749,7 +1749,7 @@
         panelVariants = [];
         panelInspectError = !result?.ok ? engineConnectionMessage(result?.error || "Could not inspect this stream.") : null;
         panelInspectDetail = !result?.ok ? (result?.detail || null) : null;
-        // M3: INSPECT_MEDIA is uncached, so any ok here is live
+        // INSPECT_MEDIA is uncached, so any ok here is live
         // contact: the app is back even when the manifest exposes
         // no usable qualities. Clear the flag here too, mirroring
         // the other inspect paths.
@@ -1763,7 +1763,7 @@
       variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
       panelVariants = variants;
       if (panelDownloadState?.fromNotice) { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
-      // M3: the inspect answered, so the app is back.
+      // The inspect answered, so the app is back.
       appDisconnected = false;
       appEverConnected = true;
       if (panelEl()?.classList.contains("show")) renderPanel();
@@ -1779,7 +1779,7 @@
 
   async function startDownload(source, target) {
     if (!source || !target || !button) return;
-    // Slice 5: the panel stays open with live progress instead of
+    // The panel stays open with live progress instead of
     // closing to a status toast (same shape as startYtDlpDownload).
     const label = source.selectedVariant
       ? qualityLabel(source.selectedVariant)
@@ -1792,7 +1792,7 @@
     button.disabled = true;
     setPanelRowButtonsDisabled(true);
     try {
-      // X7: quickDownloadMedia can run two 30 s calls back to
+      // quickDownloadMedia can run two 30 s calls back to
       // back (inspect, then start), and a first download may pair
       // before them (Allow prompt, up to 60 s), so 150 s here.
       const result = await sendMessageTimeout({
@@ -1808,7 +1808,7 @@
         const label = result?.error || "Could not start the download.";
         throw new Error(result?.detail ? label + " (" + result.detail + ")" : label);
       }
-      // M3: the host accepted the download, so it is back. The
+      // The host accepted the download, so it is back. The
       // browser fallback does not count: it runs exactly when the
       // app is not connected.
       if (!result.browserDownload) appDisconnected = false;
@@ -1892,7 +1892,7 @@
   function isPanelOpen() {
     return !!panelEl()?.classList.contains("show");
   }
-  // Slice 1b: the pill hides a few seconds after appearing and
+  // The pill hides a few seconds after appearing and
   // reappears on cursor-over-video; the clock restarts on mouse
   // movement (show() and the pointermove handler both reschedule).
   // The pill never hides while the download panel is open.
@@ -1911,7 +1911,7 @@
       // A playing video keeps its button: the control is for the
       // video being watched, not only for the hovered one.
       if (activeVideo && !activeVideo.paused) return;
-      // Slice 1b: never hide under an open panel.
+      // Never hide under an open panel.
       if (isPanelOpen()) return;
       if (overlayRoot?.wrap) overlayRoot.wrap.style.display = "none";
       activeVideo = null;
@@ -1954,7 +1954,7 @@
   }
 
   function scan() {
-    // Recompute truncation from the current DOM on every scan (R1):
+    // Recompute truncation from the current DOM on every scan:
     // a page that shrank below both caps must stop reporting truncated.
     // The recompute at the end uses the distinct URLs this scan saw,
     // not `found` (which is accumulative), so a repeat scan of an
@@ -1966,7 +1966,7 @@
     const videos = Array.from(document.querySelectorAll("video"));
     videos.forEach(attachVideo);
     // Count video sources for this scan even when attachVideo
-    // early-returns for already-attached videos (R1 follow-up):
+    // early-returns for already-attached videos:
     // add() dedups against `found`, so re-adding is free, and the
     // per-scan set is what the truncation recompute reads.
     videos.forEach((video, index) => {
@@ -2066,7 +2066,7 @@
       }
       return false;
     }
-    // Slice 3: tool-download progress forwarded by the background
+    // Tool-download progress forwarded by the background
     // (ENGINE_EVENT ytdlp.tool_progress over the link stream).
     // The line names the tool, per the FINAL requirement.
     if (message?.type === "ENGINE_EVENT" && message.event?.event === "ytdlp.tool_progress") {
@@ -2081,7 +2081,7 @@
       }
       return false;
     }
-    // Slice 5: live in-panel progress for a download started from
+    // Live in-panel progress for a download started from
     // this panel. The app reports download.progress/complete/error
     // with the jobId; only the matching download updates
     // this panel, and only while it is open. A completed or failed
@@ -2104,7 +2104,7 @@
           phase: "downloading"
         };
         if (isPanelOpen()) progressSection();
-        // X6: a progress event resets the silence clock even with
+        // A progress event resets the silence clock even with
         // the panel closed (progressSection above only runs open).
         syncPanelDownloadWatchdog();
       } else if (event.event === "download.paused") {
@@ -2122,7 +2122,7 @@
         panelDownloadJobId = null;
         syncPanelDownloadWatchdog();
       } else if (event.event === "download.error") {
-        // X4: the host's detail rides on the event beside the label.
+        // The host's detail rides on the event beside the label.
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "error", text: (event.error || "Download failed.") + (event.detail ? " (" + event.detail + ")" : "") };
         if (isPanelOpen()) progressSection();
         panelDownloadJobId = null;
@@ -2170,7 +2170,7 @@
   window.addEventListener("resize", () => {
     if (activeVideo) positionOverlay(activeVideo);
   }, { passive: true });
-  // Slice 2: MAIN-world hook bridge. The hook (hook.js, world MAIN,
+  // MAIN-world hook bridge. The hook (hook.js, world MAIN,
   // document_start) sees MediaSource/blob/fetch URLs the isolated
   // world cannot. Findings arrive via window.postMessage guarded by
   // a per-page random token the hook announces in a HELLO handshake.
@@ -2181,7 +2181,7 @@
   // become sources.
   let hookToken = null;
   let hookHelloReceived = false;
-  // Slice 3 MINOR (a): the HELLO must echo the nonce of the latest
+  // The HELLO must echo the nonce of the latest
   // PING. The first HELLO no longer wins unconditionally — a hostile
   // page that answers the first PING before the real hook is undone
   // by the next re-PING, when the real hook echoes the fresh nonce
@@ -2272,7 +2272,7 @@
   window.addEventListener("message", handleHookMessage);
   // Ping the hook for its token; one retry covers a late hook
   // install, and a 30 s re-PING re-latches on the real hook's HELLO
-  // if a hostile page ever won the first race (Slice 3 MINOR (a)).
+  // if a hostile page ever won the first race.
   // Without a HELLO the bridge stays silent and detection degrades
   // to the DOM scan + webRequest paths.
   hookPost("THUNDERLOAD_HOOK_PING");

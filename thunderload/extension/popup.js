@@ -7,12 +7,12 @@ const interceptRow = document.getElementById("interceptRow");
 let pageUrl = "";
 let activeTabId = null;
 let sources = [];
-// H7: false when the browser reports <all_urls> host access revoked
+// False when the browser reports <all_urls> host access revoked
 // (about:addons toggle) — content scripts and webRequest silently
 // stop, so the popup must say so instead of "No media found".
 let hostPermissionGranted = true;
 let scanRun = 0;
-// Slice 7c (Gemini claim 8): the background caps the list at
+// The background caps the list at
 // MAX_SOURCES_PER_TAB and reports it as `truncated` — the popup must
 // say so instead of silently showing a partial list.
 let sourcesTruncated = false;
@@ -21,7 +21,7 @@ let sourcesTruncated = false;
 // automatically on scan — no "Other qualities" click needed.
 let primarySource = null;
 let primaryVariants = null;
-// Slice 3: yt-dlp formats for this tab's page. null = no inspect has
+// yt-dlp formats for this tab's page. null = no inspect has
 // run (or it returned nothing usable yet); an array (possibly empty)
 // means an inspect ran. The popup auto-inspects a YouTube/social
 // page; the background cache stops a re-open from re-spawning yt-dlp.
@@ -34,11 +34,11 @@ let ytdlpInspecting = false;
 // text is what the app returned; a later successful inspect (or
 // the generic fallback finding formats) clears it.
 let ytdlpInspectError = null;
-// X4: the raw detail for the inspect failure above (one yt-dlp
+// The raw detail for the inspect failure above (one yt-dlp
 // stderr line, capped in the engine), rendered under the label on
 // the card. Null when the host sent no detail.
 let ytdlpInspectDetail = null;
-// 1b M-A1: the last download-job failure, kept on the popup
+// The last download-job failure, kept on the popup
 // persistently like the inspect error above instead of a 4.2 s
 // toast that leaves no trace of why it failed. The label is the
 // app's error text; the detail is the raw underlying cause when
@@ -85,7 +85,7 @@ function engineErrorMessage(error) {
   }
   return text || APP_NOT_CONNECTED_ERROR;
 }
-// X7: every awaited runtime.sendMessage races against a timeout
+// Every awaited runtime.sendMessage races against a timeout
 // (same shape as content.js sendMessageTimeout). A background that never answers, a stuck worker
 // or a dead listener, used to hang the popup on "Scanning this
 // tab…" or a disabled button forever. Each call passes the
@@ -115,7 +115,7 @@ function showToast(text) {
   showToast.timer = window.setTimeout(() => toast.classList.remove("show"), 4200);
 }
 async function requestEngineAction(action, payload, userInitiated = false) {
-  // X7: the background waits per action (30 s, or 180 s for the
+  // The background waits per action (30 s, or 180 s for the
   // long-running subtitles and yt-dlp update calls); this wait
   // stays longer so the background answer normally wins. A
   // user-initiated call may pair first (the Allow prompt waits up
@@ -142,7 +142,7 @@ function filenameFromUrl(url, fallback) {
   } catch (_) { return fallback; }
 }
 
-// Slice 7c (Gemini claim 9): only a KNOWN media/subtitle extension is
+// Only a KNOWN media/subtitle extension is
 // replaced — the old `filename.replace(/\.[^.]+$/, "")` stripped
 // whatever followed the last dot, so "my.video" became "my.mp4". A name
 // with no extension, or one ending in something that is not a media
@@ -160,7 +160,7 @@ function withExtension(name, extension) {
 // Quality label from a real variant only: "{height}p" (+ " HD" at
 // 720p and up), "Audio" for audio-only streams, otherwise the
 // engine's own quality string ("Adaptive" for an HLS master).
-// Slice 6: a live row is prefixed "Live · ", and the frame rate rides
+// A live row is prefixed "Live · ", and the frame rate rides
 // next to the quality when the source carries it — never guessed.
 function qualityLabel(variant) {
   const height = variant?.height || 0;
@@ -199,7 +199,7 @@ const linkJobsEl = document.getElementById("linkJobs");
 let linkStatus = null;
 let linkJobs = [];
 let linkPairError = null;
-// Slice 3: the Open ThunderLoad tap. linkOpening covers the
+// The Open ThunderLoad tap. linkOpening covers the
 // bounded poll after the protocol attempt; linkOpenError is the
 // plain failure line when the app never answered.
 let linkOpening = false;
@@ -375,7 +375,7 @@ async function controlLinkJob(jobId, action, button) {
   }
 }
 
-// Slice 6: subtitle tracks the engine surfaced for the first variant
+// Subtitle tracks the engine surfaced for the first variant
 // (they ride on every variant). One row per language with its own
 // Download button — the format is what the source carries.
 function renderSubtitleRows(list, variants) {
@@ -423,7 +423,7 @@ async function downloadSubtitle(subtitle) {
   }
 }
 
-// Slice 6: downloads intercepted while the desktop app was down are
+// Downloads intercepted while the desktop app was down are
 // still waiting for the handoff — the popup says so instead of
 // leaving the user wondering where the file went.
 let pendingIntercepts = [];
@@ -434,7 +434,7 @@ function appendInterceptNote() {
       ? "1 download is waiting for the desktop app."
       : pendingIntercepts.length + " downloads are waiting for the desktop app."));
 }
-// H7: when host access was revoked, detection is silently dead —
+// When host access was revoked, detection is silently dead,
 // the notice names the cause and offers a re-enable tap. The request
 // runs directly from this click handler first, so the user gesture
 // survives; the background REQUEST_HOST_PERMISSION message is the
@@ -454,7 +454,7 @@ function appendHostPermissionNote() {
       }
     } catch (_) { /* Fall through to the background path. */ }
     try {
-      // X7: a permission prompt waits on the user, so this race
+      // A permission prompt waits on the user, so this race
       // is long; it only fires when the background itself never
       // answers.
       const result = await sendMessageTimeout({ type: "REQUEST_HOST_PERMISSION" }, 120000);
@@ -471,7 +471,7 @@ function appendTruncatedNote() {
   sourceList.append(el("div", "truncated-note",
     "Showing the first " + sources.length + " of more media on this page."));
 }
-// 1b M-A1: a failed download stays visible (label, plus the raw
+// A failed download stays visible (label, plus the raw
 // detail on its own line) until another download completes. A
 // toast alone vanished after 4.2 s and left no trace of the cause.
 function appendDownloadErrorNote() {
@@ -549,7 +549,7 @@ function render() {
   appendHostPermissionNote();
   appendDownloadErrorNote();
   appendFallbackNote();
-  // M-31: the inspected quality list belongs to the primary source
+  // The inspected quality list belongs to the primary source
   // it was inspected from. A re-render must not wipe it: a download
   // completing or erroring, a late ping success, or a host-permission
   // re-check re-renders with the same source objects, so the list
@@ -563,7 +563,7 @@ function render() {
     : null;
   if (nextPrimary !== primarySource) primaryVariants = null;
   primarySource = nextPrimary;
-  // Slice 3: a yt-dlp page gets the yt-dlp card as its primary —
+  // A yt-dlp page gets the yt-dlp card as its primary,
   // loading, consent, or formats — with the sniffed sources below
   // it (already suppressed by the background when formats exist;
   // the sniffed manifest stays as the fallback when they do not).
@@ -593,7 +593,7 @@ function render() {
     card.append(list);
   }
   sourceList.append(card);
-  // M-31: the card above is rebuilt from scratch on every render,
+  // The card above is rebuilt from scratch on every render,
   // so a preserved list must be painted back into it — otherwise
   // the rebuild shows "Checking qualities…" forever. null still
   // means no inspect has returned yet, so the placeholder stays
@@ -621,7 +621,7 @@ function renderYtDlpCard() {
   }
   // PR 2: the inspect failed and the generic fallback found nothing
   // either. Keep the host's error text on the card instead of the
-  // generic "No downloadable formats" line. X4: the raw detail
+  // generic "No downloadable formats" line. The raw detail
   // rides under the label on its own line, so a TLS, DNS, or 429
   // failure does not read the same as any other failure.
   if (ytdlpInspectError) {
@@ -699,7 +699,7 @@ function ytdlpToolDownloadButton(tool, onDone) {
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
-      // X7: background waits 600 s for a tool download; 630 s here.
+      // Background waits 600 s for a tool download; 630 s here.
       const result = await sendMessageTimeout({ type: "YTDLP_ENSURE_TOOL", tool: toolId }, 630000);
       if (!result?.ok) throw new Error(result?.error || "Download failed.");
       if (typeof onDone === "function") onDone();
@@ -726,7 +726,7 @@ async function startYtDlpVariant(variant) {
       ? variant.representationId + "+" + variant.audioRepresentationId
       : variant.representationId);
   const filename = ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4";
-  // X7: background waits 30 s for the start call; 120 s here
+  // Background waits 30 s for the start call; 120 s here
   // because a first download may pair first (Allow prompt, 60 s).
   const result = await sendMessageTimeout({ type: "YTDLP_DOWNLOAD", pageUrl, formatSelector, filename }, 120000);
   if (!result?.ok) {
@@ -748,14 +748,14 @@ async function inspectYtDlpPage() {
   ytdlpInspectError = null;
   ytdlpInspectDetail = null;
   try {
-    // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+    // Background waits 90 s for a yt-dlp inspect; 100 s here.
     const result = await sendMessageTimeout({ type: "YTDLP_INSPECT", pageUrl, tabId: activeTabId }, 100000);
     if (!result?.ok) {
       ytdlpToolsMissing = normalizeMissingTool(result?.toolsMissing);
       // PR 2: keep the host's error text for the card instead of a
       // toast that vanishes while the card says something else.
-      // X3: the error is mapped to its cause here (the background
-      // maps it too; double-mapping is a no-op). X4: the detail
+      // The error is mapped to its cause here (the background
+      // maps it too; double-mapping is a no-op). The detail
       // rides alongside it for the card.
       if (!ytdlpToolsMissing) {
         ytdlpInspectError = engineErrorMessage(result?.error || "Could not inspect this page.");
@@ -763,7 +763,7 @@ async function inspectYtDlpPage() {
       }
       ytdlpVariants = null;
       ytdlpGeneric = false;
-      // Slice 6 fix (MINOR 1): the normal inspect found nothing
+      // The normal inspect found nothing
       // usable — try the GenericIE fallback. toolsMissing is the
       // exception: generic needs the same yt-dlp binary, so it
       // cannot run either.
@@ -795,7 +795,7 @@ async function inspectYtDlpPage() {
 }
 async function checkYtDlpDeno() {
   try {
-    // X7: background waits 30 s for an engine call; 45 s here.
+    // Background waits 30 s for an engine call; 45 s here.
     const status = await sendMessageTimeout({ type: "YTDLP_TOOLS_STATUS" }, 45000);
     if (status?.ok && status.deno && status.deno.present === false) {
       ytdlpDenoMissing = true;
@@ -839,7 +839,7 @@ async function downloadOne(source) {
   // other-media rows. Returns a result instead of touching the UI,
   // so the caller can summarize.
   //
-  // M-28: every kind is inspected with video.inspect BEFORE anything
+  // Every kind is inspected with video.inspect BEFORE anything
   // is downloaded. Previously only HLS/DASH rows were inspected and
   // a Direct-media row went straight to download.start, which
   // downloads the URL as-is (the host checks only http(s) and
@@ -880,7 +880,7 @@ async function downloadOne(source) {
     return { ok: false, error: engineErrorMessage(error) };
   }
 }
-// M-28: a URL shaped like one fragment of a streamed video, not a
+// A URL shaped like one fragment of a streamed video, not a
 // file of its own. Mirrors the background's checks: a googlevideo
 // segment carries its media type in query params (mime=audio/mp4 vs
 // mime=video/mp4, itag=140 for audio-only AAC), and other CDNs
@@ -904,7 +904,7 @@ function isMediaSegmentUrl(candidate) {
     return false;
   } catch (_) { return false; }
 }
-// M-10: one-click Download All. The items are exactly what the
+// One-click Download All. The items are exactly what the
 // popup lists: the primary video's best variant plus every
 // other-media row. Each item runs through its own existing per-row
 // download function — downloadOne for a sniffed source (which
@@ -1065,7 +1065,7 @@ async function startVariant(variant, source, action) {
   const filename = filenameFromUrl(source.url, "video");
   const result = await requestEngineAction(action, {
     url: variant.url,
-    // Slice 4: the master playlist URL, so the engine can re-resolve it
+    // The master playlist URL, so the engine can re-resolve it
     // with the selected variant + audio instead of downloading the child
     // media playlist alone (which drops the audio track).
     masterUrl: source.url,
@@ -1073,7 +1073,7 @@ async function startVariant(variant, source, action) {
     filename: variant.kind === "hls" || variant.kind === "dash" ? withExtension(filename, "mp4") : filename,
     representationId: variant.representationId,
     audioRepresentationId: variant.audioRepresentationId || "",
-    // Slice 6: a live row records the stream as it arrives.
+    // A live row records the stream as it arrives.
     live: !!(variant.isLive || variant.is_live)
   }, true);
   if (!result?.ok) {
@@ -1111,7 +1111,7 @@ async function scanActiveTab() {
     // pairing-needed, or app-not-running with its Open button.
     await refreshLinkStatus();
     if (run !== scanRun) return;
-    // X7: the scan injects a script, waits 250 ms, then pulls
+    // The scan injects a script, waits 250 ms, then pulls
     // results; 30 s bounds a scan whose background never answers.
     const result = await sendMessageTimeout({ type: "GET_ACTIVE_SOURCES" }, 30000);
     if (run !== scanRun) return;
@@ -1120,10 +1120,10 @@ async function scanActiveTab() {
     activeTabId = result.tabId ?? null;
     sources = result.sources || [];
     sourcesTruncated = result.truncated === true;
-    // H7: undefined (an older background without the field) means
+    // Undefined (an older background without the field) means
     // granted — only an explicit false counts as revoked.
     hostPermissionGranted = result.hostPermissionGranted !== false;
-    // Slice 6: downloads intercepted while the desktop app was down.
+    // Downloads intercepted while the desktop app was down.
     pendingIntercepts = Array.isArray(result.pendingIntercepts) ? result.pendingIntercepts : [];
     // m6: the stored failure/fallback from a previous open. A live
     // error already on screen wins over the stored one.
@@ -1134,7 +1134,7 @@ async function scanActiveTab() {
         lastDownloadDetail = storedNotice.detail || null;
       }
     } else if (storedNotice) {
-      // N1: a fallback carries no tabId, so the background passes it
+      // A fallback carries no tabId, so the background passes it
       // through for every tab. Match it against this tab first, or a
       // fallback recorded for a video on tab A would show in the
       // popup on tab B. The notice URL is the download URL, so it is
@@ -1152,7 +1152,7 @@ async function scanActiveTab() {
       ytdlpToolsMissing = null;
       ytdlpGeneric = false;
       render();
-      // Slice 6 fix (MINOR 1): a cached inspect that found nothing
+      // A cached inspect that found nothing
       // usable is not the end — try the GenericIE fallback.
       if (!ytdlpVariants.length) void inspectGenericPage(++genericInspectRun);
       else void checkYtDlpDeno();
@@ -1172,7 +1172,7 @@ async function scanActiveTab() {
       ytdlpToolsMissing = null;
       render();
       autoInspectPrimary();
-      // Slice 6: GenericIE fallback — sniffing found nothing usable
+      // GenericIE fallback, sniffing found nothing usable
       // for this page, so ask yt-dlp's generic extractor what the
       // page itself exposes. A stale result (user rescanned while
       // the inspect ran) is dropped by the run guard.
@@ -1191,13 +1191,13 @@ async function scanActiveTab() {
     if (run === scanRun) rescanBtn.disabled = bulkRunning;
   }
 }
-// Slice 6: the GenericIE fallback inspect for the popup. Runs only
+// The GenericIE fallback inspect for the popup. Runs only
 // when the scan found nothing; the run guard drops results from a
 // superseded scan.
 let genericInspectRun = 0;
 async function inspectGenericPage(run) {
   try {
-    // X7: background waits 90 s for a yt-dlp inspect; 100 s here.
+    // Background waits 90 s for a yt-dlp inspect; 100 s here.
     const result = await sendMessageTimeout({ type: "YTDLP_INSPECT_GENERIC", pageUrl }, 100000);
     if (run !== genericInspectRun) return;
     if (!result?.ok) return;
@@ -1216,7 +1216,7 @@ async function inspectGenericPage(run) {
   } catch (_) { /* A failed generic inspect leaves the empty state. */ }
 }
 async function loadInterceptToggle() {
-  // M12: no flicker. The toggle ships hidden + disabled with NO
+  // No flicker. The toggle ships hidden + disabled with NO
   // hardcoded checked state (popup.html) and is only revealed once
   // the stored value is applied below — the user never sees it flip
   // from the hardcoded `checked` to the stored false. An inline
@@ -1252,7 +1252,7 @@ api.runtime.onMessage.addListener((message) => {
       render();
     }
     if (event?.event === "download.error") {
-      // 1b M-A1: keep the label and the detail on the popup, not
+      // Keep the label and the detail on the popup, not
       // just in the toast. The host sends the detail beside the
       // label for direct, HLS, DASH and yt-dlp job failures.
       lastDownloadError = event.error || "Download failed.";
@@ -1266,7 +1266,7 @@ api.runtime.onMessage.addListener((message) => {
     if (event?.ok === false && typeof event?.error === "string") {
       showToast(event.error);
     }
-    // Slice 3: tool-download progress — the line names the tool.
+    // Tool-download progress, the line names the tool.
     if (event?.event === "ytdlp.tool_progress") {
       const tool = event.tool === "deno" ? "Deno" : "yt-dlp";
       ytdlpToolProgressText = tool + " download ho raha hai"
