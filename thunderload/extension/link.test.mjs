@@ -248,9 +248,46 @@ check("start timeout says check the app", /may have already started/.test(startT
 const inspectTimeout = await stubClient(hangingFetch).requestMapped("video.inspect",
   ThunderLink.mapActionToLink("video.inspect", { url: "https://x.test/v.m3u8" }), 30);
 check("inspect timeout stays app-not-running", inspectTimeout.cause, "app-not-running");
-const refusedStart = await stubClient(async () => { throw new TypeError("Failed to fetch"); })
-  .requestMapped("download.start", ThunderLink.mapActionToLink("download.start", { url: "https://x.test/f.mp4" }), 1000);
-check("refused start stays app-not-running", refusedStart.cause, "app-not-running");
+// A start is only sent after the app answered a fresh health
+// check, so a connection that then drops may have been dropped
+// after the app accepted it. Fetch cannot tell that from a
+// refusal, so every start action reports outcome-unknown and no
+// caller may fall back to a browser copy. A closed app is
+// caught by the health check before any start is sent, which
+// is where app-not-running (and the fallback) comes from.
+const droppedFetch = async () => { throw new TypeError("Failed to fetch"); };
+for (const action of ["download.start", "video.download", "dash.download", "ytdlp.download"]) {
+  const dropped = await stubClient(droppedFetch)
+    .requestMapped(action, ThunderLink.mapActionToLink(action, { url: "https://x.test/f.mp4" }), 1000);
+  check("dropped " + action + " outcome unknown", dropped.cause, "outcome-unknown");
+  check("dropped " + action + " says check the app", /may have already started/.test(dropped.error), true);
+}
+// Subtitle assembly runs to completion inside the call, so a
+// timeout or a dropped connection may mean the file is already
+// saved, and a retry would assemble a second copy.
+const subtitleTimeout = await stubClient(hangingFetch).requestMapped("hls.subtitles.download",
+  ThunderLink.mapActionToLink("hls.subtitles.download", { playlistUrl: "https://x.test/s.m3u8", filename: "en.vtt" }), 30);
+check("subtitle timeout outcome unknown", subtitleTimeout.cause, "outcome-unknown");
+check("subtitle timeout says check downloads", /may have already saved/.test(subtitleTimeout.error), true);
+const subtitleDropped = await stubClient(droppedFetch).requestMapped("hls.subtitles.download",
+  ThunderLink.mapActionToLink("hls.subtitles.download", { playlistUrl: "https://x.test/s.m3u8", filename: "en.vtt" }), 1000);
+check("dropped subtitles outcome unknown", subtitleDropped.cause, "outcome-unknown");
+// Read-only actions start nothing, so a dropped connection
+// keeps app-not-running and the closed-app fallback it earns.
+const inspectDropped = await stubClient(droppedFetch).requestMapped("video.inspect",
+  ThunderLink.mapActionToLink("video.inspect", { url: "https://x.test/v.m3u8" }), 1000);
+check("dropped inspect stays app-not-running", inspectDropped.cause, "app-not-running");
+const toolsDropped = await stubClient(droppedFetch).requestMapped("ytdlp.tools_status",
+  ThunderLink.mapActionToLink("ytdlp.tools_status", {}), 1000);
+check("dropped tools status stays app-not-running", toolsDropped.cause, "app-not-running");
+// The background uses the same list to decide which actions
+// need a fresh health check before anything is sent.
+for (const action of ["download.start", "video.download", "dash.download", "ytdlp.download", "hls.subtitles.download"]) {
+  check("starts work " + action, ThunderLink.startsWork(action), true);
+}
+for (const action of ["video.inspect", "ytdlp.inspect", "ytdlp.tools_status", "ping", "", undefined]) {
+  check("read only " + String(action), ThunderLink.startsWork(action), false);
+}
 
 // The Open ThunderLoad button and its bounded poll.
 // The button shows only when nothing is answering; every other

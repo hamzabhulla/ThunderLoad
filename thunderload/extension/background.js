@@ -473,7 +473,14 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
   if (!linkClient || !mappedProbe) {
     return { ok: false, cause: "unsupported", error: "This action is not available in this build.", path: "link" };
   }
-  const health = await refreshLinkHealth();
+  // A work-starting action gets a fresh health check, never the
+  // cached one. Once a start is sent, a lost answer can only be
+  // reported as outcome-unknown, so the closed-app answer (and
+  // the browser fallback it earns) has to be settled here,
+  // before anything is sent. A cached "app is up" from before
+  // the app closed would send the start into a dead port and
+  // lose that fallback for no reason.
+  const health = await refreshLinkHealth(ThunderLink.startsWork(action));
   const hasToken = await linkClient.hasToken();
   linkTokenKnown = hasToken;
   const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true });
@@ -680,7 +687,8 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
       ? "Downloading " + selected.quality + " in ThunderLoad."
       : "Download started in ThunderLoad." };
   }
-  // PR 2: the app stopped between the inspect and the start. A direct
+  // The app closed between the inspect and the start, and the
+  // health check caught it before the start was sent. A direct
   // single-file start (download.start, never an HLS/DASH action,
   // kind Direct media, no selected variant) may fall back to the
   // browser; anything else keeps the error.

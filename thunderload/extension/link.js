@@ -162,6 +162,18 @@
     return ENGINE_TIMEOUT_MS;
   }
 
+  // Actions that start work in the app: the four download starts
+  // and subtitle assembly, which runs to completion inside the
+  // call. Everything else only reads (inspect, tools status), so
+  // losing its answer starts nothing. The background checks this
+  // before sending, and the client checks it when an answer is
+  // lost, so the list lives in one place.
+  function startsWork(action) {
+    return action === "download.start" || action === "video.download"
+      || action === "dash.download" || action === "ytdlp.download"
+      || action === "hls.subtitles.download";
+  }
+
   function cleanOptional(value) {
     return typeof value === "string" && value.trim() ? value : undefined;
   }
@@ -635,16 +647,26 @@
       await loadToken();
       const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
       if (result.networkError) {
-        // A start that timed out may already have been accepted
-        // by the app; its outcome is unknown, not "app closed".
-        // Callers must not retry it or fall back to a browser
-        // download, or the file downloads twice. A refused or
-        // dropped connection and an inspect timeout keep the
-        // app-not-running cause: nothing was started there.
-        const isStart = action === "download.start" || action === "video.download"
-          || action === "dash.download" || action === "ytdlp.download";
-        if (result.timedOut && isStart) {
-          return { ok: false, cause: "outcome-unknown", error: "The ThunderLoad app did not answer in time. It may have already started this download, so check the app before trying again." };
+        // A work-starting call that loses its answer, by timeout
+        // or by a dropped connection, may already have been
+        // accepted by the app. Fetch cannot tell a refused
+        // connection from one the app dropped after accepting,
+        // and a health check afterwards proves nothing either
+        // way: a silent app may have accepted the start before
+        // dying, and an answering app may have dropped this one
+        // connection after accepting. So the outcome is unknown,
+        // not "app closed", and callers must not retry it or
+        // fall back to a browser download, or the file downloads
+        // twice. A closed app never reaches this code: the
+        // background's health check reports app-not-running
+        // before anything is sent, and that is what earns the
+        // browser fallback. Read-only actions start nothing, so
+        // they keep the app-not-running cause.
+        if (startsWork(action)) {
+          const error = action === "hls.subtitles.download"
+            ? "The ThunderLoad app did not confirm these subtitles. It may have already saved them, so check your downloads before trying again."
+            : "The ThunderLoad app did not confirm this download. It may have already started it, so check the app before trying again.";
+          return { ok: false, cause: "outcome-unknown", error };
         }
         return { ok: false, cause: "app-not-running", error: "The ThunderLoad app stopped answering. Open the app, then try again." };
       }
@@ -805,6 +827,7 @@
     ENGINE_TIMEOUT_MS,
     LONG_ENGINE_TIMEOUT_MS,
     engineTimeoutMs,
+    startsWork,
     mapActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,
