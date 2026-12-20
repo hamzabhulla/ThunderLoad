@@ -512,6 +512,19 @@
   // value such as ?id=2) and an audio file next to a video file
   // never merge. A different host never merges either: a mirror
   // copy is left alone rather than guessed at.
+  //
+  // A bare number is an identity, not a quality: /course/360.mp4
+  // and /course/480.mp4 are two lessons until proven otherwise,
+  // and the same goes for a bare quality stem on a direct file
+  // (720p.mp4 against 1080p.mp4). A number only reads as quality
+  // with stronger evidence around it: a named stem carrying it as
+  // a suffix (movie_720 against movie_1080), or a rendition
+  // playlist name (720p.m3u8, media_720.m3u8) sitting in the same
+  // directory as the master it belongs to. A format directory
+  // segment is likewise only dropped when the rest of the path
+  // still names the media, so /hls/master.m3u8 and
+  // /dash/manifest.mpd on one host stay two rows: with nothing
+  // else in the path, they could be any two videos.
   const SIGNATURE_PARAMS = new Set([
     "sig", "signature", "token", "access_token", "auth", "authorization",
     "expires", "expire", "expiry", "exp", "policy", "key-pair-id",
@@ -549,14 +562,27 @@
       return host + parsed.pathname + query;
     }
     const mediaClass = AUDIO_EXTS.has(ext) ? "audio" : "video";
-    const directory = segments.slice(0, -1)
-      .filter((segment) => !/^(?:hls|dash)$/i.test(segment))
-      .join("/");
+    const parentSegments = segments.slice(0, -1);
+    const namedSegments = parentSegments
+      .filter((segment) => !/^(?:hls|dash)$/i.test(segment));
+    // Dropping the format segment must leave a path that still
+    // names the media. /hls/abc against /dash/abc is one video
+    // in two formats; a bare /hls against /dash names nothing,
+    // so those segments stay and the rows stay apart.
+    const directory = (namedSegments.length ? namedSegments : parentSegments).join("/");
     let stem = (dot > 0 ? filename.slice(0, dot) : filename).toLowerCase();
-    if (GENERIC_STEMS.has(stem) || /^(?:\d{3,4}p?|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|high|medium|low)$/.test(stem)) {
+    const isManifest = ext === "m3u8" || ext === "mpd";
+    if (GENERIC_STEMS.has(stem)
+      || (isManifest && /^(?:\d{3,4}p|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|high|medium|low)$/.test(stem))) {
+      // A generic manifest name, or a rendition playlist named
+      // only by its quality: the directory is the identity.
       stem = "";
     } else {
-      stem = stem.replace(/[-_](?:\d{3,4}p|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|hls|dash)$/, "");
+      // A named stem carrying a quality suffix is one media at
+      // two qualities. A bare standard height counts here, since
+      // the name in front of it is the evidence a bare numeric
+      // stem does not have.
+      stem = stem.replace(/[-_](?:\d{3,4}p|\d{3,4}x\d{3,4}|144|240|360|480|540|720|1080|1440|2160|hd|sd|fhd|uhd|hls|dash)$/, "");
       if (GENERIC_STEMS.has(stem)) stem = "";
     }
     return host + "/" + directory + "/" + stem + "|" + mediaClass + query;
@@ -564,18 +590,69 @@
   function isManifestItem(item) {
     return item?.kind === "HLS playlist" || item?.kind === "DASH manifest";
   }
+  // Shapes a planned Download All list into run rows. Every
+  // planned item comes back as a row, so the run total always
+  // matches the count the user tapped: a runnable item is
+  // pending, an item that cannot run as planned (a yt-dlp card
+  // with no format to ask for, a row with no usable URL) is
+  // skipped with the reason on the row, and a runnable item past
+  // the run limit is not started with the reason on the row.
+  // Nothing is sliced away or dropped for its shape.
+  function prepareDownloadAllItems(items, limit) {
+    const rows = [];
+    let runnable = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      const label = String(item?.label || "Download").slice(0, 180);
+      let row = null;
+      if (item?.type === "ytdlp") {
+        if (typeof item.formatSelector === "string" && item.formatSelector) {
+          row = {
+            type: "ytdlp", label, formatSelector: item.formatSelector,
+            filename: String(item.filename || "video.mp4").slice(0, 180), state: "pending"
+          };
+        } else {
+          row = {
+            type: "ytdlp", label, state: "skipped",
+            error: "No downloadable format was listed for this video."
+          };
+        }
+      } else if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) {
+        row = {
+          type: "source", label, url: item.url,
+          kind: typeof item.kind === "string" ? item.kind : "Direct media", state: "pending"
+        };
+      } else {
+        row = {
+          type: "source", label, state: "skipped",
+          error: "This row has no downloadable address."
+        };
+      }
+      if (row.state === "pending") {
+        runnable += 1;
+        if (typeof limit === "number" && runnable > limit) {
+          row.state = "not-started";
+          row.error = "Over the Download all limit of " + limit + " items, so it was not started.";
+        }
+      }
+      rows.push(row);
+    }
+    return rows;
+  }
   // Drops rows that are the same media as an earlier row. A
   // manifest replaces a direct file for the same media, since the
   // inspect can pick its best quality; the first row otherwise
   // wins, so the primary the popup chose stays first. Rows with
   // no media URL (the yt-dlp card item) are never merged here;
   // the popup already keeps sniffed copies of that video out.
+  // Settled rows (skipped or over the limit) pass through as
+  // they are: they are already counted, and one must never
+  // replace a pending row for the same media.
   function dedupeDownloadAllItems(items) {
     const kept = [];
     const indexByKey = new Map();
     let skippedDuplicates = 0;
     for (const item of Array.isArray(items) ? items : []) {
-      if (!item?.url) { kept.push(item); continue; }
+      if (!item?.url || (item.state && item.state !== "pending")) { kept.push(item); continue; }
       const key = mediaIdentityKey(item.url);
       const existing = indexByKey.get(key);
       if (existing === undefined) {
@@ -606,6 +683,7 @@
       else if (item?.state === "browser") counts.browserStarted += 1;
       else if (item?.state === "failed") counts.failed += 1;
       else if (item?.state === "not-started") counts.notStarted += 1;
+      else if (item?.state === "skipped") counts.skipped += 1;
       else counts.remaining += 1;
     }
     counts.done = counts.total - counts.remaining;
@@ -620,6 +698,7 @@
     if (counts.failed) parts.push(counts.failed + " failed");
     if (counts.notStarted) parts.push(counts.notStarted + " not started");
     if (counts.remaining) parts.push(counts.remaining + " remaining");
+    if (run?.persistError) parts.push("progress could not be saved");
     return "Download all: " + parts.join(", ") + ".";
   }
 
@@ -965,6 +1044,7 @@
     jobProgressText,
     pairErrorMessage,
     mediaIdentityKey,
+    prepareDownloadAllItems,
     dedupeDownloadAllItems,
     summarizeDownloadAll,
     downloadAllSummaryText,

@@ -978,6 +978,16 @@ api.storage?.local?.get(INTERCEPT_QUEUE_KEY)
 const DOWNLOAD_ALL_KEY = "thunderload.downloadAll.v1";
 let downloadAllRun = null;
 let downloadAllRunning = false;
+function downloadAllProblemLines(run) {
+  // Failed items, plus the settled rows that carry their own
+  // reason (skipped, or over the run limit). The not-started
+  // tail of a pairing stop has no per-item reason; the stop
+  // reason and the summary count cover it.
+  return run.items
+    .filter((item) => item.state === "failed"
+      || ((item.state === "skipped" || item.state === "not-started") && item.error))
+    .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download."));
+}
 function publicDownloadAllRun() {
   if (!downloadAllRun || !ThunderLink) return null;
   const counts = ThunderLink.summarizeDownloadAll(downloadAllRun);
@@ -988,38 +998,43 @@ function publicDownloadAllRun() {
     finishedAt: downloadAllRun.finishedAt || null,
     summary: ThunderLink.downloadAllSummaryText(downloadAllRun),
     stopReason: downloadAllRun.stopReason || null,
-    failures: downloadAllRun.items
-      .filter((item) => item.state === "failed")
-      .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download.")),
+    persistError: downloadAllRun.persistError || null,
+    failures: downloadAllProblemLines(downloadAllRun),
     ...counts
   };
 }
-function persistDownloadAllRun() {
-  if (!downloadAllRun) return;
+// Saves the run and waits for the write. Callers await this
+// before replying that a run was taken, before sending a start,
+// and before launching a resumed run, so the stored copy is
+// never behind a start the app may already have accepted. The
+// write is a plain storage call that never waits on the run, so
+// awaiting it cannot deadlock the loop; it only costs the write
+// itself. A failed write does not stop the run in this worker,
+// but it is kept on the run and named in the summary instead of
+// being swallowed, since a worker restart would then lose the
+// items that had not started. The stored copy never carries the
+// error: it describes this worker's last write, and a copy that
+// landed is by definition saved.
+async function persistDownloadAllRun() {
+  const run = downloadAllRun;
+  if (!run) return false;
+  const snapshot = {
+    ...run,
+    items: run.items.map((item) => ({ ...item })),
+    persistError: null
+  };
   try {
-    api.storage?.local?.set({ [DOWNLOAD_ALL_KEY]: downloadAllRun })?.catch(() => {});
-  } catch (_) { /* The run still continues in this worker. */ }
+    if (typeof api.storage?.local?.set !== "function") throw new Error("storage unavailable");
+    await api.storage.local.set({ [DOWNLOAD_ALL_KEY]: snapshot });
+    run.persistError = null;
+    return true;
+  } catch (_) {
+    run.persistError = "Download all progress could not be saved. If the browser restarts, the items that have not started may be lost.";
+    return false;
+  }
 }
 function broadcastDownloadAll() {
   api.runtime.sendMessage({ type: "DOWNLOAD_ALL_CHANGED", run: publicDownloadAllRun() }).catch(() => {});
-}
-function cleanDownloadAllItems(items) {
-  const cleaned = [];
-  for (const item of Array.isArray(items) ? items.slice(0, MAX_SOURCES_PER_TAB) : []) {
-    const label = String(item?.label || "Download").slice(0, 180);
-    if (item?.type === "ytdlp" && typeof item.formatSelector === "string" && item.formatSelector) {
-      cleaned.push({
-        type: "ytdlp", label, formatSelector: item.formatSelector,
-        filename: String(item.filename || "video.mp4").slice(0, 180), state: "pending"
-      });
-    } else if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) {
-      cleaned.push({
-        type: "source", label, url: item.url,
-        kind: typeof item.kind === "string" ? item.kind : "Direct media", state: "pending"
-      });
-    }
-  }
-  return cleaned;
 }
 async function startYtDlpDownload(message, { pairingBudget = null } = {}) {
   const result = await requestEngine("ytdlp.download", {
@@ -1041,7 +1056,7 @@ async function runDownloadAllItems(run) {
   for (const item of run.items) {
     if (item.state !== "pending") continue;
     item.state = "starting";
-    persistDownloadAllRun();
+    await persistDownloadAllRun();
     broadcastDownloadAll();
     let result;
     try {
@@ -1084,28 +1099,30 @@ async function runDownloadAllItems(run) {
         }
       }
     }
-    persistDownloadAllRun();
+    await persistDownloadAllRun();
     broadcastDownloadAll();
   }
   run.finishedAt = Date.now();
+  // The running flag drops only after the final save lands, so
+  // a new run cannot start and save over this one mid-write.
+  await persistDownloadAllRun();
   downloadAllRunning = false;
-  persistDownloadAllRun();
   const counts = ThunderLink.summarizeDownloadAll(run);
   const summary = ThunderLink.downloadAllSummaryText(run);
-  const failures = run.items
-    .filter((item) => item.state === "failed")
-    .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download."));
+  const failures = downloadAllProblemLines(run);
   recordDownloadNotice({
     kind: "download-all", tabId: run.tabId, url: run.pageUrl,
-    ok: counts.failed === 0 && counts.notStarted === 0,
+    ok: counts.failed === 0 && counts.notStarted === 0 && !run.persistError,
     message: summary, error: summary,
     detail: failures.length ? failures.join(" · ") : null
   });
   broadcastDownloadAll();
 }
+// The caller has already saved the run and set the running
+// flag, so a second start or resume arriving during that save
+// sees the run as taken instead of launching it twice.
 function launchDownloadAll(run) {
   downloadAllRunning = true;
-  persistDownloadAllRun();
   broadcastDownloadAll();
   runDownloadAllItems(run).catch(() => {
     downloadAllRunning = false;
@@ -1114,17 +1131,25 @@ function launchDownloadAll(run) {
 }
 async function startDownloadAll(message) {
   await downloadAllReady;
+  // A stored run from before a worker restart gets its resume
+  // first, so a fast tap cannot overwrite items that had not
+  // started yet. The resume only launches; it does not wait for
+  // the run to finish.
+  await resumeDownloadAll();
   if (!ThunderLink) return { ok: false, error: "This action is not available in this build." };
   if (downloadAllRunning) {
     return { ok: false, alreadyRunning: true, error: "Download all is already running.", run: publicDownloadAllRun() };
   }
   const pageUrl = typeof message.pageUrl === "string" ? message.pageUrl : "";
-  const cleaned = cleanDownloadAllItems(message.items);
+  // Sniffed sources are capped per tab and the yt-dlp card sits
+  // on top of that list, so the run limit is one past the source
+  // cap: a full popup plan runs whole. Anything past the limit,
+  // and anything that cannot run as planned, stays in the run
+  // as a counted row with its reason instead of vanishing here.
+  const prepared = ThunderLink.prepareDownloadAllItems(message.items, MAX_SOURCES_PER_TAB + 1);
   // The popup already deduped its list; doing it again here keeps
   // the counts honest whatever list a caller hands over.
-  const plan = ThunderLink
-    ? ThunderLink.dedupeDownloadAllItems(cleaned)
-    : { items: cleaned, skippedDuplicates: 0 };
+  const plan = ThunderLink.dedupeDownloadAllItems(prepared);
   if (!plan.items.length) return { ok: false, error: "Nothing to download." };
   downloadAllRun = {
     id: Date.now(),
@@ -1136,22 +1161,29 @@ async function startDownloadAll(message) {
     skipped: Number.isFinite(message.skipped) ? Math.max(0, Math.floor(message.skipped)) : 0,
     pairingAttempted: false,
     stopReason: null,
+    persistError: null,
     finishedAt: null
   };
+  downloadAllRunning = true;
+  await persistDownloadAllRun();
   launchDownloadAll(downloadAllRun);
   return { ok: true, run: publicDownloadAllRun() };
 }
-// Resume after a worker restart. Pairing is never re-attempted
-// from here: if the app is up but this browser is not paired, the
-// remaining items stop as not started and the summary says why,
-// instead of an Allow prompt appearing with nobody watching. A
-// closed app still runs, so single files get their browser
-// fallback and the rest fail with the app-closed reason.
+// Resume after a worker restart. Nobody is watching a resumed
+// run, so it never pairs: the pairing budget is marked spent
+// and saved before the run launches, whatever the app and token
+// look like at this moment. That one mark covers every way
+// pairing could otherwise appear mid-run. A revoked token earns
+// a pairing-needed answer instead of a fresh Allow prompt, and
+// an app that was closed at resume and opens later, unpaired,
+// stops the remaining items as not started instead of prompting
+// then. A closed app still runs the whole list, so single files
+// keep their browser fallback and the rest fail with the
+// app-closed reason.
 async function resumeDownloadAll() {
   await downloadAllReady;
   const run = downloadAllRun;
   if (!run || downloadAllRunning || run.finishedAt) return;
-  if (!run.items.some((item) => item.state === "pending" || item.state === "starting")) return;
   downloadAllRunning = true;
   for (const item of run.items) {
     if (item.state === "starting") {
@@ -1159,25 +1191,16 @@ async function resumeDownloadAll() {
       item.error = "The ThunderLoad app did not confirm this download. It may have already started it, so check the app before trying again.";
     }
   }
-  const health = await refreshLinkHealth(true);
-  const hasToken = linkClient ? await linkClient.hasToken() : false;
-  if (health.ok && !hasToken) {
-    run.stopReason = ThunderLink.LINK_STATUS_TEXT["pairing-needed"];
-    for (const item of run.items) {
-      if (item.state === "pending") item.state = "not-started";
-    }
-    downloadAllRunning = false;
+  if (!run.items.some((item) => item.state === "pending")) {
+    // Every item settled but the finish stamp never landed.
     run.finishedAt = Date.now();
-    persistDownloadAllRun();
-    const summary = ThunderLink.downloadAllSummaryText(run);
-    recordDownloadNotice({
-      kind: "download-all", tabId: run.tabId, url: run.pageUrl, ok: false,
-      message: summary, error: summary, detail: run.stopReason
-    });
+    await persistDownloadAllRun();
+    downloadAllRunning = false;
     broadcastDownloadAll();
     return;
   }
-  downloadAllRunning = false;
+  run.pairingAttempted = true;
+  await persistDownloadAllRun();
   launchDownloadAll(run);
 }
 const downloadAllReady = (async () => {

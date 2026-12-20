@@ -458,6 +458,100 @@ function fakeClock() {
       items: [{ state: "started" }, { state: "browser" }, { state: "failed" }, { state: "not-started" }]
     }),
     "Download all: 1 started, 1 started in the browser, 2 duplicates skipped, 1 failed, 1 not started.");
+
+  // A bare number is an identity, not a quality: numbered
+  // lessons in one directory are different media, and so are
+  // direct files named only by a quality.
+  check("bare numeric stems stay apart",
+    key("https://cdn.test/course/360.mp4") === key("https://cdn.test/course/480.mp4"), false);
+  check("bare height stems stay apart",
+    key("https://cdn.test/course/720.mp4") === key("https://cdn.test/course/1080.mp4"), false);
+  check("bare numeric playlist stays apart from the master",
+    key("https://cdn.test/course/720.m3u8") === key("https://cdn.test/course/master.m3u8"), false);
+  check("quality-only direct files stay apart",
+    key("https://cdn.test/course/720p.mp4") === key("https://cdn.test/course/1080p.mp4"), false);
+  const lessons = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/course/360.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/480.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/720.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/1080.mp4", kind: "Direct media" }
+  ]);
+  check("numbered lessons all queue", [lessons.items.length, lessons.skippedDuplicates], [4, 0]);
+  // The same number as a suffix on a named stem is quality
+  // evidence, and rendition playlist names still belong to
+  // their master.
+  check("named stem with height suffix matches",
+    key("https://cdn.test/movie_720.mp4"), key("https://cdn.test/movie_1080.mp4"));
+  check("rendition playlist with height suffix matches the master",
+    key("https://cdn.test/videos/abc/media_720.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+  check("chunklist rendition matches the master",
+    key("https://cdn.test/videos/abc/chunklist_1080p.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+
+  // A format directory only drops out when the rest of the path
+  // names the media. Bare hls and dash directories on one host
+  // could be any two videos, so they never merge.
+  check("bare hls and dash directories stay apart",
+    key("https://cdn.test/hls/master.m3u8") === key("https://cdn.test/dash/manifest.mpd"), false);
+  const bareFormats = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/hls/master.m3u8", kind: "HLS playlist" },
+    { url: "https://cdn.test/dash/manifest.mpd", kind: "DASH manifest" }
+  ]);
+  check("bare format manifests both queue", [bareFormats.items.length, bareFormats.skippedDuplicates], [2, 0]);
+  check("format directory under a named path still merges",
+    key("https://cdn.test/videos/abc/hls/master.m3u8"), key("https://cdn.test/videos/abc/dash/manifest.mpd"));
+  check("different videos under format directories stay apart",
+    key("https://cdn.test/hls/video1/master.m3u8") === key("https://cdn.test/dash/video2/manifest.mpd"), false);
+  check("different parents under format directories stay apart",
+    key("https://cdn.test/a/hls/master.m3u8") === key("https://cdn.test/b/dash/manifest.mpd"), false);
+
+  // Every planned item is accounted: a full popup plan (the
+  // yt-dlp card over a capped source list) runs whole, items
+  // past the limit are not started with a reason, and an item
+  // that cannot run as planned is skipped with a reason.
+  const fullPlan = [{ type: "ytdlp", label: "This video", formatSelector: "best", filename: "video.mp4" }];
+  for (let i = 0; i < 100; i += 1) {
+    fullPlan.push({ type: "source", label: "clip" + i + ".mp4", url: "https://cdn.test/clips/clip" + i + ".mp4", kind: "Direct media" });
+  }
+  const preparedFull = ThunderLink.prepareDownloadAllItems(fullPlan, 101);
+  check("full plan keeps every item", preparedFull.length, 101);
+  check("full plan runs whole", preparedFull.every((item) => item.state === "pending"), true);
+  check("full plan total matches the button count",
+    ThunderLink.summarizeDownloadAll({ items: preparedFull }).total, 101);
+  const overPlan = ThunderLink.prepareDownloadAllItems(
+    fullPlan.concat([{ type: "source", label: "extra.mp4", url: "https://cdn.test/extra.mp4", kind: "Direct media" }]), 101);
+  check("over-limit item stays in the run", overPlan.length, 102);
+  check("over-limit item is not started with a reason",
+    [overPlan[101].state, /limit of 101/.test(overPlan[101].error)], ["not-started", true]);
+  const overCounts = ThunderLink.summarizeDownloadAll({ items: overPlan });
+  check("over-limit accounting adds up",
+    [overCounts.total, overCounts.remaining, overCounts.notStarted], [102, 101, 1]);
+  const noSelector = ThunderLink.prepareDownloadAllItems([
+    { type: "ytdlp", label: "This video", filename: "video.mp4" },
+    { type: "source", label: "clip.mp4", url: "https://cdn.test/clip.mp4", kind: "Direct media" }
+  ], 101);
+  check("missing format selector is skipped, not dropped",
+    [noSelector.length, noSelector[0].state, /No downloadable format/.test(noSelector[0].error)],
+    [2, "skipped", true]);
+  check("skipped row counts in the summary",
+    ThunderLink.downloadAllSummaryText({ items: [{ state: "started" }, noSelector[0]] }),
+    "Download all: 1 started, 1 skipped.");
+  const noAddress = ThunderLink.prepareDownloadAllItems([
+    { type: "source", label: "mystery", kind: "Direct media" }
+  ], 101);
+  check("row without an address is skipped with a reason",
+    [noAddress[0].state, /no downloadable address/.test(noAddress[0].error)], ["skipped", true]);
+  // A settled row never merges with or replaces a pending row
+  // for the same media during dedupe.
+  const settledKept = ThunderLink.dedupeDownloadAllItems([
+    { type: "source", label: "movie.mp4", url: "https://cdn.test/v/movie.mp4", kind: "Direct media", state: "pending" },
+    { type: "source", label: "master.m3u8", url: "https://cdn.test/v/master.m3u8", kind: "HLS playlist", state: "not-started", error: "Over the limit." }
+  ]);
+  check("settled manifest does not replace the pending file",
+    [settledKept.items.length, settledKept.items[0].state, settledKept.skippedDuplicates],
+    [2, "pending", 0]);
+  check("unsaved progress is named in the summary",
+    ThunderLink.downloadAllSummaryText({ items: [{ state: "started" }], persistError: "nope" }),
+    "Download all: 1 started, progress could not be saved.");
 }
 
 console.log(passed + " passed, " + failed + " failed");
