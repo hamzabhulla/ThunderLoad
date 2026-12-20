@@ -81,13 +81,12 @@ be green on all three platforms.
 - Update the docs (`thunderload/README.md`, `thunderload/docs/`, or
   `CHANGELOG.md`) when behaviour changes.
 
-## Review rule: independent audit before delivery
+## Reviewing changes
 
-Every change gets an independent audit before it is delivered: the original
-issue is re-tested, the legitimate flows around it are regression-checked,
-neighbouring code is checked for the same mistake, and the full build is
-run. A change advances only on a pass. Do not merge your own work without
-that check, and do not skip it because a fix looks small.
+Before merging, re-test the issue the change fixes, run the flows around
+it to check for regressions, and look at neighbouring code for the same
+mistake. Run the full test suite and build, and wait for CI to go green
+on all three platforms. Small fixes get the same treatment as large ones.
 
 ## Things that are still true (do not paper over them)
 
