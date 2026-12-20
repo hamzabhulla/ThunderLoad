@@ -906,27 +906,37 @@ function urlWithoutCredentials(url) {
 // crosses webRequest (those are skipped by byExtensionId), a
 // custom header a service worker or another extension added is
 // not recognised, and a worker restart between the request and
-// the download forgets the observation. Basic auth is its own
-// case: the browser answers the challenge below webRequest, so
-// no Authorization header is ever observed for it. Credentials
+// the download forgets the observation. Sign-in challenges are
+// observed separately below: the browser answers a challenge
+// below webRequest, so the credentials the user types never
+// appear here, but the challenge itself does, and the
+// challenged address is remembered the same way. Credentials
 // carried in the download address itself are visible and are
-// checked at the decision; credentials the user typed into the
-// browser prompt are not visible anywhere here.
+// checked at the decision as well.
 const ORIGINAL_REQUEST_TTL_MS = 10 * 60 * 1000;
 const ORIGINAL_REQUEST_MAX = 200;
 const originalRequestUrls = new Map();
 const originalRequestIds = new Map();
-function rememberOriginalRequest(url, requestId) {
+function rememberOriginalRequest(url, requestId, authChallenged = false) {
   const now = Date.now();
-  for (const [key, at] of originalRequestUrls) {
-    if (now - at >= ORIGINAL_REQUEST_TTL_MS) originalRequestUrls.delete(key);
+  for (const [key, entry] of originalRequestUrls) {
+    if (now - entry.at >= ORIGINAL_REQUEST_TTL_MS) originalRequestUrls.delete(key);
   }
-  while (originalRequestUrls.size >= ORIGINAL_REQUEST_MAX) {
-    const oldest = originalRequestUrls.keys().next().value;
-    if (oldest === undefined) break;
-    originalRequestUrls.delete(oldest);
+  const key = url ? urlWithoutCredentials(url) : "";
+  const existing = key ? originalRequestUrls.get(key) : null;
+  if (key && !existing) {
+    while (originalRequestUrls.size >= ORIGINAL_REQUEST_MAX) {
+      const oldest = originalRequestUrls.keys().next().value;
+      if (oldest === undefined) break;
+      originalRequestUrls.delete(oldest);
+    }
   }
-  if (url) originalRequestUrls.set(urlWithoutCredentials(url), now);
+  // The sign-in flag survives a later plain re-observation of
+  // the same address, so the stored notice can still name the
+  // reason the browser kept the download.
+  if (key) {
+    originalRequestUrls.set(key, { at: now, auth: authChallenged || existing?.auth === true });
+  }
   if (requestId) {
     while (originalRequestIds.size >= ORIGINAL_REQUEST_MAX) {
       const oldest = originalRequestIds.keys().next().value;
@@ -940,8 +950,17 @@ function needsOriginalRequest(url, finalUrl) {
   const now = Date.now();
   for (const candidate of [url, finalUrl]) {
     if (!candidate) continue;
-    const at = originalRequestUrls.get(urlWithoutCredentials(candidate));
-    if (at && now - at < ORIGINAL_REQUEST_TTL_MS) return true;
+    const entry = originalRequestUrls.get(urlWithoutCredentials(candidate));
+    if (entry && now - entry.at < ORIGINAL_REQUEST_TTL_MS) return true;
+  }
+  return false;
+}
+function wasAuthChallenged(url, finalUrl) {
+  const now = Date.now();
+  for (const candidate of [url, finalUrl]) {
+    if (!candidate) continue;
+    const entry = originalRequestUrls.get(urlWithoutCredentials(candidate));
+    if (entry?.auth && now - entry.at < ORIGINAL_REQUEST_TTL_MS) return true;
   }
   return false;
 }
@@ -960,12 +979,42 @@ if (api.webRequest?.onSendHeaders) {
     }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] }, ["requestHeaders"]);
   } catch (_) { /* A permission error must never kill the worker. */ }
 }
+// A sign-in challenge (401 or 407) means the request needs
+// credentials only the browser holds: typed into its prompt,
+// saved in its password store, or supplied for a proxy. The
+// app has none of them, so the challenged address is
+// remembered like any other request it cannot repeat, and a
+// matching download stays with the browser instead of being
+// cancelled here and failing with 401 in the app. This
+// listener only observes: it is registered without a blocking
+// option, so it cannot supply credentials or cancel the
+// challenge in either browser, and it reads only the address
+// and the request id. Firefox reuses the request id when the
+// authenticated request restarts and Chrome assigns a new one,
+// so a redirect hop after a challenge is matched by the
+// remembered address as well as by id, in onBeforeRedirect
+// below. Where the decision runs before the request is sent
+// (the Firefox media-navigation path), a first challenge on
+// that navigation is still unseen when the decision is made;
+// the observation helps there only when an earlier challenge
+// for the same address is already remembered. Where the
+// decision runs after the response arrives, as it does for a
+// browser download, the challenge has already been observed.
+if (api.webRequest?.onAuthRequired) {
+  try {
+    api.webRequest.onAuthRequired.addListener((details) => {
+      try {
+        rememberOriginalRequest(details.url, details.requestId, true);
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
 if (api.webRequest?.onBeforeRedirect) {
   try {
     api.webRequest.onBeforeRedirect.addListener((details) => {
       try {
         if (originalRequestIds.has(details.requestId) || needsOriginalRequest(details.url, "")) {
-          rememberOriginalRequest(details.redirectUrl, details.requestId);
+          rememberOriginalRequest(details.redirectUrl, details.requestId, wasAuthChallenged(details.url, ""));
         }
       } catch (_) { /* Observation is best-effort. */ }
     }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
@@ -981,13 +1030,14 @@ for (const eventName of ["onCompleted", "onErrorOccurred"]) {
 }
 
 const INTERCEPT_SKIPPED_MESSAGE = "Download started in the browser. This download needs the original browser request, so ThunderLoad cannot repeat it in the app.";
-function recordInterceptSkipped(url, filename) {
+const INTERCEPT_AUTH_SKIPPED_MESSAGE = "Download started in the browser. This download needed sign-in credentials, so ThunderLoad cannot repeat it in the app.";
+function recordInterceptSkipped(url, filename, message = INTERCEPT_SKIPPED_MESSAGE) {
   recordDownloadNotice({
     kind: "intercept-skipped",
     url: urlWithoutCredentials(url),
     filename,
     ok: true,
-    message: INTERCEPT_SKIPPED_MESSAGE
+    message
   });
 }
 
@@ -995,8 +1045,42 @@ function recordInterceptSkipped(url, filename) {
 // callback where the browser offers one and a no-op otherwise;
 // every path answers exactly once, and a download the browser
 // keeps is answered as soon as the decision is made.
+//
+// The decision holds the download while it runs: Chrome waits
+// for the filename suggestion, so a storage or downloads call
+// that never settles would hold the download with it. The
+// watchdog bounds the whole decision and answers with no
+// suggestion on expiry, leaving the download with the browser.
+// Expiry is checked after every await and before queueing, and
+// queueing and answering happen in one synchronous step, so a
+// download answered by the watchdog is never also queued. If
+// expiry lands after the cancel was issued and the cancel
+// still takes effect, the browser copy is interrupted and
+// nothing is queued; that download waits for the user to retry
+// it, which is the same outcome as the held download it
+// replaces, without the hold. A cancel that never takes
+// effect leaves the browser to finish the file, and no
+// duplicate is queued either way.
+const TAKEOVER_DEADLINE_MS = 5000;
 const handledDownloadIds = new Set();
-async function takeOverDownload(downloadItem, answer) {
+async function takeOverDownload(downloadItem, rawAnswer) {
+  const decision = { answered: false, expired: false };
+  const answer = (suggestion) => {
+    if (decision.answered) return;
+    decision.answered = true;
+    rawAnswer(suggestion);
+  };
+  const watchdog = setTimeout(() => {
+    decision.expired = true;
+    answer();
+  }, TAKEOVER_DEADLINE_MS);
+  try {
+    await decideDownload(downloadItem, answer, decision);
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+async function decideDownload(downloadItem, answer, decision) {
   if (!downloadItem || typeof downloadItem.id !== "number") { answer(); return; }
   if (handledDownloadIds.has(downloadItem.id)) { answer(); return; }
   handledDownloadIds.add(downloadItem.id);
@@ -1019,6 +1103,7 @@ async function takeOverDownload(downloadItem, answer) {
   if (!/^https?:\/\//i.test(downloadItem.url || "")) { answer(); return; }
   if (downloadItem.state === "complete" || downloadItem.incognito) { answer(); return; }
   await interceptReady;
+  if (decision.expired) return;
   if (!interceptEnabled) { answer(); return; }
   // Interception only takes a download over when this browser
   // is paired: an automatic action must never pop the Allow
@@ -1032,15 +1117,18 @@ async function takeOverDownload(downloadItem, answer) {
       new Promise((resolve) => setTimeout(() => resolve(false), 2000))
     ])
     : false;
+  if (decision.expired) return;
   if (!paired) { answer(); return; }
   const originalUrl = downloadItem.url;
   const finalUrl = /^https?:\/\//i.test(downloadItem.finalUrl || "")
     ? downloadItem.finalUrl
     : originalUrl;
   const filename = downloadFilename(downloadItem, finalUrl);
-  if (needsOriginalRequest(originalUrl, finalUrl)
-    || urlHasCredentials(originalUrl) || urlHasCredentials(finalUrl)) {
-    recordInterceptSkipped(originalUrl, filename);
+  const signIn = wasAuthChallenged(originalUrl, finalUrl)
+    || urlHasCredentials(originalUrl) || urlHasCredentials(finalUrl);
+  if (needsOriginalRequest(originalUrl, finalUrl) || signIn) {
+    recordInterceptSkipped(originalUrl, filename,
+      signIn ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
     answer();
     return;
   }
@@ -1049,9 +1137,12 @@ async function takeOverDownload(downloadItem, answer) {
   // Either way the browser's outcome stands and nothing is
   // queued on top of it.
   const before = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (decision.expired) return;
   if (!before || before.state !== "in_progress") { answer(); return; }
   try { await downloadsCancel(downloadItem.id); } catch (_) { /* Checked again below. */ }
+  if (decision.expired) return;
   const after = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (decision.expired) return;
   if (!after || after.state !== "interrupted") {
     // The cancel did not take, so the browser still owns this
     // download. Queueing it as well would download it twice.
@@ -1552,16 +1643,22 @@ if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
       if (!/^https?:\/\//i.test(details.url || "")) return {};
       if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
       // A submission to a media address carries a body the app
-      // cannot repeat, so the browser keeps it. An Authorization
-      // header on this very request is not visible yet at this
-      // point, only one remembered from an earlier request to
-      // the same address, so a first basic-auth navigation can
-      // still be taken over here. That is a Firefox limit of
-      // deciding before the request is sent.
+      // cannot repeat, so the browser keeps it. This decision
+      // runs before the request is sent, so a sign-in challenge
+      // or an Authorization header on this very navigation is
+      // not visible yet; only an earlier request to the same
+      // address, remembered from its challenge or its headers,
+      // keeps it with the browser. A first typed sign-in on a
+      // media navigation can therefore still be taken over here
+      // and fail in the app. That is a Firefox limit of deciding
+      // before the request is sent; the download decision does
+      // not have it, because there the challenge comes first.
       const method = String(details.method || "GET").toUpperCase();
+      const signIn = wasAuthChallenged(details.url, "") || urlHasCredentials(details.url);
       if ((method !== "GET" && method !== "HEAD") || needsOriginalRequest(details.url, "")
-        || urlHasCredentials(details.url)) {
-        recordInterceptSkipped(details.url, safeFilenameFromUrl(details.url, "download.bin"));
+        || signIn) {
+        recordInterceptSkipped(details.url, safeFilenameFromUrl(details.url, "download.bin"),
+          signIn ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
         return {};
       }
       queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
