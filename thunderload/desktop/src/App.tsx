@@ -12,12 +12,12 @@ type SubtitleVariant = { language: string; name?: string; url: string; format: s
 type Variant = { kind: string; quality: string; width?: number; height?: number; bandwidth?: number; url: string; downloadable: boolean; note?: string; representationId?: string; audioRepresentationId?: string; audioOnly?: boolean; isLive?: boolean; fps?: number; subtitles?: SubtitleVariant[]; formatSelector?: string; sizeBytes?: number; sizeEstimated?: boolean };
 type GrabItem = { url: string; kind: string; name: string };
 type GrabResult = { items: GrabItem[]; truncated: boolean; pagesVisited?: number };
-// P1-10: no `phase` field — the backend emits one, but it only
+// No `phase` field, the backend emits one, but it only
 // duplicates the row status and the download-complete /
 // download-paused events this handler already uses, so nothing
 // reads it. (It was declared and never read.)
 type Progress = { downloaded: number; total?: number; percent?: number; segments_done?: number; segments_total?: number };
-// M-11: a recurring scheduled download. `kind` is the repeat, `weekday`
+// A recurring scheduled download. `kind` is the repeat, `weekday`
 // (0 = Sunday .. 6 = Saturday) is the weekly repeat day, derived from
 // the first start time — weekly always repeats on the first start's
 // weekday. `endMs` is the series end: no occurrence at or after it
@@ -125,7 +125,7 @@ function readItems(): Item[] {
             ? { ...item, status: "Queued", detail: "Recovering saved partial download…" }
             : { ...item, status: "Interrupted", detail: "App closed before a resumable checkpoint was created" }
           : item))
-      // P1 slice 1 audit follow-up: rows saved before the P1 #10 fix
+      // Rows saved by older builds
       // carried a NaN percent in memory, which JSON stores as null —
       // without this guard the table renders "null%". A null or
       // non-finite stored percent comes back as 0.
@@ -174,8 +174,8 @@ function storedJobToItem(row: StoredJob): Item {
       detail = "App closed before a resumable checkpoint was created";
     }
   }
-  // Same guard as readItems (P1 slice 1 audit follow-up): a NaN
-  // percent saved before the P1 #10 fix round-trips through JSON as
+  // Same guard as readItems: a NaN
+  // percent saved by an older build round-trips through JSON as
   // null — treat a null/non-finite stored percent as unknown and fall
   // back to the downloaded/total ratio, or 0.
   const storedPercent = row.percent;
@@ -197,7 +197,7 @@ function storedJobToItem(row: StoredJob): Item {
     // after an app restart silently takes the live setting instead
     // of the count the job started with.
     connections: row.connections,
-    // M-11: restore the recurring schedule, or a re-seeded row loses
+    // Restore the recurring schedule, or a re-seeded row loses
     // its series. Only the two known words count; a bad weekday is
     // dropped and the backend falls back to the anchor's weekday.
     recurrence: row.recurrence === "daily" || row.recurrence === "weekly" ? row.recurrence : undefined,
@@ -222,7 +222,7 @@ function itemToSyncJob(item: Item) {
     // durable store, or a row synced before its first backend start
     // comes back without one.
     connections: item.connections ?? null,
-    // M-11: carry the recurring schedule, or a queued series loses
+    // Carry the recurring schedule, or a queued series loses
     // it on the first sync (sync_jobs only inserts rows the store
     // does not know yet, so this is the row's only write).
     recurrence: item.recurrence ?? null,
@@ -280,7 +280,7 @@ function fileTypeOf(item: Item): FileType {
 // this fix — must not bring it back onto the Scheduler page.
 function forgetStaleSchedule(item: Item): Item {
   if (item.scheduledAt === undefined) return item;
-  // M-11: a recurring series keeps its next run while it is still
+  // A recurring series keeps its next run while it is still
   // waiting (Queued) or paused — the schedule belongs to the series,
   // not to the occurrence that already fired. A paused series only
   // fires again once the user resumes it; a Queued one with a
@@ -325,7 +325,7 @@ export default function App() {
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
   const [scheduleAt, setScheduleAt] = useState("");
-  // M-11: repeat for the Add dialog's "Start later". Shown only when
+  // Repeat for the Add dialog's "Start later". Shown only when
   // a start time is set — a repeat needs a first start. Weekly
   // repeats on the first start's weekday; the end is optional.
   const [scheduleRepeat, setScheduleRepeat] = useState<"off" | "daily" | "weekly">("off");
@@ -340,7 +340,7 @@ export default function App() {
   const [variants, setVariants] = useState<Variant[]>([]);
   const [inspecting, setInspecting] = useState(false);
   const [notice, setNotice] = useState("Ready.");
-  // M-27: ids the durable store refused to save. A durable-store
+  // Ids the durable store refused to save. A durable-store
   // write must never fail silently: sync_jobs reports the ids it
   // could not save and remove_job rejects when the row could not be
   // dropped, so every caller below awaits the write and names the
@@ -356,7 +356,7 @@ export default function App() {
   function markUnsaved(ids: string[]) {
     setUnsavedIds((current) => [...current, ...ids.filter((id) => !current.includes(id))]);
   }
-  // M-27: the other half of markUnsaved. Only ever called with ids a
+  // The other half of markUnsaved. Only ever called with ids a
   // durable write has just confirmed — never on assumption — so a
   // cleared mark means the store holds the row.
   function clearUnsaved(ids: string[]) {
@@ -370,7 +370,7 @@ export default function App() {
   function isUnsaved(item: Item) {
     return unsavedIds.includes(item.id) && !["Downloading", "Pausing", "Cancelling"].includes(item.status);
   }
-  // M-27: one sync_jobs call with its failure detected, never
+  // One sync_jobs call with its failure detected, never
   // swallowed. Returns the ids the store refused (all of them when
   // the command itself rejects); an empty return means every job is
   // durable. Callers await this instead of fire-and-forget,
@@ -393,7 +393,7 @@ export default function App() {
       return ids;
     }
   }
-  // M-27: a start supersedes a failed add-time sync — start_job
+  // A start supersedes a failed add-time sync, start_job
   // upserts the row — but the start commands discard the store
   // result, so a resolved start alone proves nothing about the
   // write. Ask the store whether it holds the row and clear the mark
@@ -418,14 +418,14 @@ export default function App() {
   const [grabbing, setGrabbing] = useState(false);
   const [addingUrl, setAddingUrl] = useState(false);
   const [downloadingGrabbed, setDownloadingGrabbed] = useState(false);
-  // P1-21: the Video Grabber variant Download button in flight
+  // The Video Grabber variant Download button in flight
   // (variant key) — the button shows its own busy state and the
   // add() result lands in the modal's videoNotice, not only in the
   // global notice behind the dialog.
   const [grabberVariantBusy, setGrabberVariantBusy] = useState<string | null>(null);
   const [grabNotice, setGrabNotice] = useState("");
   const [grabScheduleAt, setGrabScheduleAt] = useState("");
-  // M-11: same repeat controls for the site grabber's "Start later".
+  // Same repeat controls for the site grabber's "Start later".
   const [grabScheduleRepeat, setGrabScheduleRepeat] = useState<"off" | "daily" | "weekly">("off");
   const [grabScheduleEnd, setGrabScheduleEnd] = useState("");
   // Site crawl: off by default, so the grab behaves exactly as before
@@ -446,7 +446,7 @@ export default function App() {
   const [clipboardWatch, setClipboardWatch] = useState(() => localStorage.getItem(CLIPBOARD_WATCH_KEY) === "1");
   const [grabbedLinks, setGrabbedLinks] = useState<string[]>([]);
   const [linkGrabberOpen, setLinkGrabberOpen] = useState(false);
-  // P2: the LinkGrabber Download button in flight (its URL), and the
+  // The LinkGrabber Download button in flight (its URL), and the
   // dialog's own error line — a failed add must say so in the dialog,
   // not only in the Add form's notice behind it.
   const [linkGrabberBusy, setLinkGrabberBusy] = useState<string | null>(null);
@@ -491,19 +491,19 @@ export default function App() {
   // anything that is not actively downloading shows a blank cell.
   // `rate: null` means no window exists yet so the rate is unknown.
   const speedSamples = useRef(new Map<string, SpeedSample>());
-  // C1/C2: ids with a start_* call in flight — set before the await,
+  // Ids with a start_* call in flight, set before the await,
   // cleared when the target path lands (or the start fails). The
   // dispatcher skips them so a job can never start twice, and cancel()
   // routes them through cancel_download even though the frontend has
   // no target path yet.
   const startingIds = useRef(new Set<string>());
-  // P1-25: ids with a resume() call in flight — a double-click (or a
+  // Ids with a resume() call in flight, a double-click (or a
   // keyboard P plus a button tap) must not hand the same checkpoint
   // over twice.
   const resumingIds = useRef(new Set<string>());
-  // P2: subtitle URLs with a downloadSubtitle() call in flight.
+  // Subtitle URLs with a downloadSubtitle() call in flight.
   const downloadingSubtitles = useRef(new Set<string>());
-  // P2: pending throttled history write (see the HISTORY_KEY effect).
+  // Pending throttled history write (see the HISTORY_KEY effect).
   const historyWriteTimer = useRef<number | null>(null);
   // Ids with a cancel()/remove() call in flight — the row ×, the
   // context-menu Remove and keyboard Delete stay disabled until the
@@ -616,7 +616,7 @@ export default function App() {
   const aggregateLabel = downloadingCount > 0 && !hasKnownRate ? "–" : aggregateSpeed === 0 ? "0 B/s" : bytes(aggregateSpeed) + "/s";
   const title = pageInfo(page);
 
-  // P2: history writes are throttled (trailing, 500 ms) and guarded —
+  // History writes are throttled (trailing, 500 ms) and guarded,
   // every progress event re-renders items, and an unthrottled
   // JSON.stringify + setItem on each one stalls the UI; a full
   // localStorage (or a denied write) must never throw out of a render
@@ -655,7 +655,7 @@ export default function App() {
   useEffect(() => { localStorage.setItem(CLIPBOARD_WATCH_KEY, clipboardWatch ? "1" : "0"); }, [clipboardWatch]);
   // The Tauri clipboard-manager plugin, not the webview's
   // navigator.clipboard — polling the web clipboard every 2 s with
-  // only a focus guard is what the audit flagged. The plugin read is
+  // only a focus guard was missing. The plugin read is
   // an explicit, user-opted-in capability
   // (clipboard-manager:allow-read-text) and returns "" when the
   // clipboard holds no text. No npm package is needed: this is the
@@ -679,7 +679,7 @@ export default function App() {
       }
       if (fresh.length) {
         setGrabbedLinks((current) => [...current, ...fresh.filter((url) => !current.includes(url))]);
-        // P1-11: a notice from the last visit ("That link could not
+        // A notice from the last visit ("That link could not
         // be queued") must not still be showing when the dialog
         // reopens — nothing about it was cleared on close.
         setLinkGrabberNotice("");
@@ -696,7 +696,7 @@ export default function App() {
   // the separate 15 s schedule tick (see the dispatcher), so the
   // dispatcher and the schedule input's minimum do not re-run every
   // second.
-  // P1-22: a stale rate only ever shows on a Downloading row
+  // A stale rate only ever shows on a Downloading row
   // (jobSpeed returns early otherwise), so when nothing is
   // downloading the tick has nothing to update — skip the setClock
   // instead of re-rendering the whole app every second while idle.
@@ -769,14 +769,14 @@ export default function App() {
     void invoke<Array<StoredJob>>("get_jobs").then(async (rows) => {
       const stored = rows.map(storedJobToItem);
       const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
-      // Ids whose stored row the C1 skip below dropped. The local row
+      // Ids whose stored row the skip below dropped. The local row
       // wins in memory, but the stored row is authoritative — skipped ids
       // stay out of the sync_jobs payload below as belt-and-braces (the
       // backend already skips ids it knows, so the echo could not
       // overwrite them; this guards a future sync_jobs change).
       const skipped = new Set<string>();
       for (const item of stored) {
-        // C1: never overwrite a row the dispatcher/engine already
+        // Never overwrite a row the dispatcher/engine already
         // moved into an active or transitional state — the seed
         // resolves once at startup and can land after the dispatcher
         // flipped a local row to Downloading, Pausing or Cancelling;
@@ -831,7 +831,7 @@ export default function App() {
           recordSpeedSample(speedSamples.current, payload.jobId, payload.progress.downloaded, Date.now());
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
-            // P1-10: a tick may omit total, and may carry a non-finite
+            // A tick may omit total, and may carry a non-finite
             // percent (NaN from a 0/0 division upstream) — keep the
             // row's total and percent in those cases, and store the
             // percent rounded, so the table and inspector never render
@@ -864,14 +864,14 @@ export default function App() {
           // Terminal state: the rate sample is done, and a schedule
           // that fired long ago must not linger on the Scheduler page.
           speedSamples.current.delete(payload.jobId);
-          // C1/C2: the start settled — the id leaves the in-flight and
+          // The start settled, the id leaves the in-flight and
           // busy sets so a later cancel routes by status again.
           startingIds.current.delete(payload.jobId);
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
             if (item.recurrence && item.scheduledAt) {
-              // M-11: the series continues — back to the queue for
+              // The series continues, back to the queue for
               // the armed next run, as a fresh download (the finished
               // file stays on disk, the row no longer points at it,
               // so a later Cancel cannot delete it). The backend
@@ -887,7 +887,7 @@ export default function App() {
                     : entry));
                   return;
                 }
-                // M-11 audit: the backend recomputes the next run
+                // The backend recomputes the next run
                 // when the armed time is stale (a run longer than the
                 // interval, or a failed advance), so apply the
                 // returned time — the armed time this row was queued
@@ -945,7 +945,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
             if (item.recurrence && item.scheduledAt) {
-              // M-11: a failed transfer still counts as an occurrence
+              // A failed transfer still counts as an occurrence
               // — the series re-queues for its next run (it does not
               // consume a retry; the cap is for starts that never
               // launched). Same confirm-and-correct as the complete
@@ -957,7 +957,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
                     : entry));
                   return;
                 }
-                // M-11 audit: same as the complete handler above —
+                // Same as the complete handler above,
                 // apply the returned next run, not the armed time,
                 // and move the OS wake with it when it differs.
                 // Only while the row is still waiting: a row the user
@@ -1036,7 +1036,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // browser-started included: those jobs run in this app too,
     // so they consume a parallel slot like any other.
     const slots = Math.max(0, parallel - activeDesktop);
-    // C1: skip ids with a start already in flight. The optimistic flip
+    // Skip ids with a start already in flight. The optimistic flip
     // below is not enough on its own: the effect can re-run before the
     // flip commits (StrictMode double effects, a schedule re-run), and
     // the Set — stable across renders — closes that window. Due times
@@ -1048,7 +1048,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     next.forEach((item) => startingIds.current.add(item.id));
     setItems((current) => current.map((item) => ids.has(item.id) ? { ...item, status: "Downloading", detail: "Starting transfer…" } : item));
     next.forEach(async (item) => {
-      // M-11: a recurring series re-arms BEFORE this occurrence
+      // A recurring series re-arms BEFORE this occurrence
       // starts — the next run is armed in the durable row first, so
       // a crash mid-download cannot lose the series, and the advance
       // is idempotent: a second dispatcher pass for the same
@@ -1150,12 +1150,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections: startConnections } : entry));
         }
       } catch (error) {
-        // P1-19: the backend aborted a start whose Cancel landed
+        // The backend aborted a start whose Cancel landed
         // during the extension probe — it already flipped the row to
         // Cancelled and emitted download-cancelled, so the row must
         // not flip to Failed here.
         if (String(error) === "Download cancelled before it started.") return;
-        // M-11: a failed scheduled start counts against the series
+        // A failed scheduled start counts against the series
         // retry cap — the series stays armed for its next run until
         // the cap is hit.
         if (item.scheduledAt && item.recurrence && !seriesEnded) {
@@ -1163,7 +1163,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           try { kept = await invoke<number | null>("note_schedule_failure", { jobId: item.id }); }
           catch { kept = undefined; }
           if (kept) {
-            // M-11 audit: the backend recomputes the next run when
+            // The backend recomputes the next run when
             // the armed time is stale, so the OS wake registered for
             // the armed time moves with it (schedule_app_wake
             // replaces the same job's wake).
@@ -1189,10 +1189,10 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           ? { ...entry, status: "Failed", detail: "Could not start", error: String(error) }
           : entry));
       } finally {
-        // C1/C2: the start settled (target landed or failed) — the id
+        // The start settled (target landed or failed), the id
         // leaves the in-flight set so cancel() routes by status again.
         startingIds.current.delete(item.id);
-        // M-27: the start settled too, so ask the store whether the
+        // The start settled too, so ask the store whether the
         // row landed — a start whose start_job upsert succeeded clears
         // the unsaved mark, one whose write failed (or never ran)
         // leaves it. Runs on every settle path, including the
@@ -1223,7 +1223,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setNotice("Choose a future start time, or clear the schedule field.");
       return false;
     }
-    // M-11: a repeat needs a first start, and the series end must be
+    // A repeat needs a first start, and the series end must be
     // after it. The weekly repeat day is the first start's weekday.
     let recurrence: ScheduleRecurrence | undefined;
     if (scheduleRecurrence) {
@@ -1248,7 +1248,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     }
     let resolvedRepId = representationId;
     let resolvedAudioRepId = audioRepresentationId;
-    // P1-9: the paste path derives live from the inspected variants
+    // The paste path derives live from the inspected variants
     // below (a live playlist has no URL-suffix tell); callers that
     // pass live already classified it.
     let resolvedLive = live;
@@ -1257,7 +1257,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setAddOpen(false);
       setScheduleAt("");
       setLinkGrabberOpen(false);
-      // P1-11: the LinkGrabber notice must not outlive the dialog it
+      // The LinkGrabber notice must not outlive the dialog it
       // was shown in — it resurfaces stale on the next reopen.
       setLinkGrabberNotice("");
       setGrabbedLinks((current) => current.filter((entry) => entry !== clean && entry.trim() !== clean));
@@ -1280,7 +1280,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (!requestedKind) {
       if (isYtDlpPageUrl(clean)) {
         openInVideoGrabber(true);
-        // P1-11: the grabber opened — the request was handled, not
+        // The grabber opened, the request was handled, not
         // failed. Returning false here made the LinkGrabber show
         // "That link could not be queued" for a YouTube URL.
         return true;
@@ -1291,7 +1291,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // accept a same-origin referer, and the desktop has no better
         // one. The engine validates it before use.
         const inspected = await invoke<Variant[]>("inspect_video_url", { url: clean, referer: clean });
-        // P1-9: kind + live come from the inspected variants, not the
+        // Kind + live come from the inspected variants, not the
         // URL suffix. An extensionless HLS/DASH URL has no suffix to
         // read (it used to queue as "direct" and download raw
         // playlist text), and a live playlist looks identical to a
@@ -1413,7 +1413,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setNotice(String(error));
     }
   }
-  // P1-25: in-flight guard — a double Resume (double-click, keyboard
+  // In-flight guard, a double Resume (double-click, keyboard
   // P plus a button tap) must not hand the same checkpoint over twice.
   async function resume(item: Item) {
     if (resumingIds.current.has(item.id)) return;
@@ -1452,11 +1452,11 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       await invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
       // A cancelled schedule is no longer waiting: forget it so the job
       // leaves the Scheduler page instead of lingering there as Cancelled.
-      // M-11: cancelling a series ends it — the backend clears the
+      // Cancelling a series ends it, the backend clears the
       // recurrence with the Cancelled state, so clear it locally too.
       setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
     }
-    // C2: route by state, not by targetPath. A job that started — or
+    // Route by state, not by targetPath. A job that started, or
     // is starting, its target not yet landed in the frontend — cancels
     // through the backend, which owns the live task and the checkpoint.
     // Only a job that never started cancels locally. The row is marked
@@ -1751,7 +1751,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   // direct subtitle file (vtt/ttml/srt) is just a direct download and
   // queues like any other file.
   async function downloadSubtitle(subtitle: SubtitleVariant) {
-    // P2: in-flight guard — a double-click must not save the same
+    // In-flight guard, a double-click must not save the same
     // track twice.
     if (downloadingSubtitles.current.has(subtitle.url)) return;
     downloadingSubtitles.current.add(subtitle.url);
@@ -1774,7 +1774,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       downloadingSubtitles.current.delete(subtitle.url);
     }
   }
-  // P1-21 + P1-24: one Video Grabber variant's Download button. The
+  // One Video Grabber variant's Download button. The
   // add() result is awaited and surfaced in the modal: success shows
   // confirmation, failure shows the error — never a success for an
   // add() that returned false. The filename comes from the variant
@@ -1820,7 +1820,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (downloadingGrabbed) return;
     const chosen = grabbed.filter((item) => grabChecked[item.url]);
     if (!chosen.length) return;
-    // M-11: the grabber's repeat applies to every item it queues.
+    // The grabber's repeat applies to every item it queues.
     const grabRecurrence = grabScheduleRepeat === "off" || !grabScheduleAt ? undefined : { kind: grabScheduleRepeat, endMs: grabScheduleEnd ? new Date(grabScheduleEnd).getTime() : undefined };
     setDownloadingGrabbed(true);
     setGrabNotice("Queueing " + chosen.length + " item(s)…");
@@ -2082,7 +2082,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             {grabbedLinks.map((url) => <div className="variant" key={url}>
               <div><strong title={url}>{url.length > 64 ? url.slice(0, 64) + "…" : url}</strong></div>
               <button className="secondary-button" disabled={linkGrabberBusy === url} onClick={async () => {
-                // P2: double-click guard — one add per link at a time —
+                // Double-click guard, one add per link at a time,
                 // and a failed add says so here in the dialog.
                 if (linkGrabberBusy !== null) return;
                 setLinkGrabberBusy(url);
@@ -2114,7 +2114,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   function grabberDialog() {
     if (!grabberOpen) return null;
     const closeGrabber = () => { setGrabberOpen(false); setGrabScheduleAt(""); };
-    // P2: subtitles come from ALL inspected variants, deduplicated by
+    // Subtitles come from ALL inspected variants, deduplicated by
     // URL — the old code only showed variants[0]'s tracks.
     const allSubtitles = Array.from(new Map(variants.flatMap((variant) => variant.subtitles ?? []).map((subtitle) => [subtitle.url, subtitle])).values());
     return <div className="dialog-overlay" role="dialog" aria-label="Video grabber" onClick={closeGrabber}>

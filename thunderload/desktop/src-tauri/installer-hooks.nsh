@@ -11,7 +11,7 @@
 ;    update uninstalls never show the page at all, so an upgrade or a
 ;    scripted uninstall can never wipe the components by accident.
 ;
-; 2. The thunderload:// protocol registration (Slice 3), so the
+; 2. The thunderload:// protocol registration, so the
 ;    browser extension can open the closed app with one click.
 ;    NSIS_HOOK_POSTINSTALL writes the per-user HKCU classes key
 ;    pointing at the installed exe; no admin rights are involved,
