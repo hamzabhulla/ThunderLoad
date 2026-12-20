@@ -23,6 +23,51 @@ const MAX_SOURCES_PER_TAB = 100;
 // here instead of merging back into the new page's list.
 const tabNavigatedAt = new Map();
 function basePageUrl(url) { return String(url || "").split("#")[0]; }
+// The base page URL each tab was last seen on. Recorded from
+// every observation of the tab (navigation events, popup reads,
+// content messages, network lookups, storage rehydrate), not
+// only tabs.onUpdated: after a worker restart the first SPA
+// navigation would otherwise look like a first sighting and the
+// previous page's list would survive into the new page.
+const lastTabBaseUrl = new Map();
+// Records the page a tab is on now. A different page than the
+// one recorded clears the tab's list, so media found on the
+// page the tab left cannot merge into the new page's list.
+// With nothing recorded yet, a list whose entries are all
+// stamped for other pages is just as stale, so it clears too;
+// a list stamped for this page is kept, which is the worker
+// restart case where the tab never moved.
+function noteTabPage(tabId, url) {
+  const base = basePageUrl(url);
+  if (typeof tabId !== "number" || !base) return false;
+  const prev = lastTabBaseUrl.get(tabId);
+  if (prev === base) return false;
+  lastTabBaseUrl.set(tabId, base);
+  const existing = sourcesByTab.get(tabId) || [];
+  const stale = prev !== undefined
+    || (existing.length > 0 && !existing.some((item) => basePageUrl(item.tabPage) === base));
+  if (!stale) return false;
+  tabNavigatedAt.set(tabId, Date.now());
+  sourcesByTab.delete(tabId);
+  truncatedByTab.delete(tabId);
+  ytdlpByTab.delete(tabId);
+  removePersistedTabSources(tabId);
+  return true;
+}
+// Drops entries stamped for a page other than the given one
+// from the tab's list and returns what is left. Entries carry
+// the tab page they were found on (tabPage, stamped at merge
+// time); an entry without a stamp has no page evidence against
+// it and stays. This is the backstop on every read and write,
+// so a list is only ever returned or persisted for its page.
+function scopeTabSources(tabId, url) {
+  const base = basePageUrl(url);
+  const list = sourcesByTab.get(tabId) || [];
+  if (!base) return list;
+  const kept = list.filter((item) => !item.tabPage || basePageUrl(item.tabPage) === base);
+  if (kept.length !== list.length) sourcesByTab.set(tabId, kept);
+  return kept;
+}
 
 // Slice 3: yt-dlp routing for YouTube/social pages (option b —
 // neither tool is bundled; both download on first use from Settings).
@@ -1252,6 +1297,13 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "VIDEO_SOURCES_FOUND") {
     const tabId = sender.tab?.id;
     if (typeof tabId === "number") {
+      // The sender tab's URL is the page the tab is on now,
+      // even when this message's findings are stale ones from
+      // the page it left, so record it before filtering. A
+      // top-frame message names its page when the tab URL is
+      // not visible; a sub-frame message cannot.
+      const observedUrl = sender.tab?.url || (sender.frameId === 0 ? message.pageUrl : "");
+      noteTabPage(tabId, observedUrl);
       // Drop findings that do not belong to the tab's current
       // page: a top-frame finding tagged with the page the tab
       // just left, one tagged with a different page than the
@@ -1282,7 +1334,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // must not mark the new page truncated.
       const truncatedFlag = sources.length ? message.truncated
         : (!message.sources?.length && !messageStale ? message.truncated : false);
-      mergeTabSources(tabId, sources, truncatedFlag);
+      mergeTabSources(tabId, sources, truncatedFlag, basePageUrl(observedUrl) || lastTabBaseUrl.get(tabId));
       persistTabSources(tabId, sender.tab?.url);
     }
     sendResponse({ ok: true });
@@ -1294,6 +1346,11 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await downloadAllReady;
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         if (!tab?.id) return sendResponse({ ok: false, error: "No active tab" });
+        // Record the page before anything merges: a popup read
+        // may be the first sighting of this tab since a worker
+        // restart, and without the record the next SPA
+        // navigation would not clear this page's list.
+        noteTabPage(tab.id, tab.url);
         // Rehydrate persisted detections for this exact page first,
         // so a restarted worker still shows sources even if the live
         // scan below finds nothing new. The return value carries the
@@ -1369,7 +1426,12 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (!scanned.topFrame && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
             return true;
           });
-          if (mergeTabSources(tab.id, scannedSources, scanned.truncated)) mergedTruncated = true;
+          // An answer whose entries were all dropped as stale
+          // says nothing about this page's truncation, the
+          // same rule as VIDEO_SOURCES_FOUND.
+          const scannedTruncated = scannedSources.length ? scanned.truncated
+            : (!scanned.sources.length ? scanned.truncated : false);
+          if (mergeTabSources(tab.id, scannedSources, scannedTruncated, basePageUrl(tab.url))) mergedTruncated = true;
         }
         // Slice 2: merge service-worker (tabId === -1) sources that
         // match this tab's page — exact Referer first, initiator
@@ -1399,7 +1461,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const ytdlpEntry = ytdlpByTab.get(tab.id);
         const ytdlpForPage = ytdlpEntry && ytdlpEntry.pageUrl === (tab.url || "") ? ytdlpEntry : null;
         const hasYtDlpFormats = !!(ytdlpForPage && Array.isArray(ytdlpForPage.variants) && ytdlpForPage.variants.length);
-        let sources = sortSources(sourcesByTab.get(tab.id) || []);
+        let sources = sortSources(scopeTabSources(tab.id, tab.url));
         if (hasYtDlpFormats) {
           sources = sources.filter((item) => !isGoogleVideoRow(item) && !item.isYouTubeDash);
         }
@@ -1777,11 +1839,26 @@ function parseGoogleVideoSegment(url) {
 // drop non-http(s) and YouTube service URLs, re-enrich, sort, cap.
 // Returns true when the merged list is truncated (cap overflow or the
 // caller's truncated flag), so the caller can set the flag exactly.
-function mergeTabSources(tabId, items, truncatedFlag) {
+function mergeTabSources(tabId, items, truncatedFlag, tabPageBase) {
   if (typeof tabId !== "number") return false;
-  const map = new Map((sourcesByTab.get(tabId) || []).map((item) => [item.url, item]));
+  // A merge aimed at a page the tab has already left (an async
+  // lookup that resolved after navigation) merges nothing.
+  const recordedBase = lastTabBaseUrl.get(tabId);
+  if (tabPageBase && recordedBase && tabPageBase !== recordedBase) return false;
+  const current = tabPageBase ? scopeTabSources(tabId, tabPageBase) : (sourcesByTab.get(tabId) || []);
+  const map = new Map(current.map((item) => [item.url, item]));
   for (const item of (items || [])) {
     if (!item?.url || !/^https?:\/\//i.test(item.url)) continue;
+    // An entry stamped for another page never merges into this
+    // page's list. An unstamped entry whose own page tag names
+    // another page is a stored entry from before stamping, or
+    // a stale top-frame finding. Fresh sub-frame findings
+    // carry their frame's page tag and no storage marker, so
+    // the tag is not held against them; they are stamped with
+    // the tab page below like everything else.
+    if (tabPageBase && item.tabPage && basePageUrl(item.tabPage) !== tabPageBase) continue;
+    if (tabPageBase && !item.tabPage && item.pageUrl && basePageUrl(item.pageUrl) !== tabPageBase
+      && item.fromStorage) continue;
     // Defense in depth: the content script filters service URLs
     // too, but DOM-sourced junk must never reach the popup even
     // if content.js is bypassed or stale.
@@ -1790,7 +1867,9 @@ function mergeTabSources(tabId, items, truncatedFlag) {
     // service-path pattern (/api/...) and would otherwise be
     // excluded as a service URL — the manifest must reach the popup.
     if (!YOUTUBE_DASH_MANIFEST.test(item.url) && isYouTubeServiceUrl(item.url)) continue;
-    map.set(item.url, enrichSource(item));
+    const stamped = tabPageBase && !item.tabPage ? { ...item, tabPage: tabPageBase } : item;
+    delete stamped.fromStorage;
+    map.set(item.url, enrichSource(stamped));
   }
   const all = Array.from(map.values());
   const truncated = all.length > MAX_SOURCES_PER_TAB || !!truncatedFlag;
@@ -1814,8 +1893,13 @@ function mergeTabSources(tabId, items, truncatedFlag) {
 // Storage schema (one key per tab, minimal, namespaced):
 //   key:   "thunderload.tabSources.v1.<tabId>"
 //   value: { pageUrl: string, sources: Array<{url, kind, label,
-//            discoveredAt, pageUrl?, isYouTubeDash?, mediaType?,
-//            itag?, referer?}>, truncated: boolean, updatedAt: number }
+//            discoveredAt, pageUrl?, tabPage?, isYouTubeDash?,
+//            mediaType?, itag?, referer?}>, truncated: boolean,
+//            updatedAt: number }
+// tabPage is the tab page the entry was found on, stamped at
+// merge time. Reads and writes drop entries stamped for a
+// different page, so a stored list only holds its own page's
+// entries even when a navigation was never observed.
 // The intercept toggle ("interceptBrowserDownloads") is a separate
 // key and is untouched by this code.
 //
@@ -1834,8 +1918,13 @@ function storageLocal() { return api.storage?.local ?? null; }
 async function persistTabSources(tabId, pageUrl) {
   const local = storageLocal();
   if (!local || !pageUrl) return;
+  // A write aimed at a page the tab has already left (a scan
+  // that settled after navigation) must not scope the list
+  // back to that page or store it under the old URL.
+  const recordedBase = lastTabBaseUrl.get(tabId);
+  if (recordedBase && recordedBase !== basePageUrl(pageUrl)) return;
   try {
-    const sources = sourcesByTab.get(tabId) || [];
+    const sources = scopeTabSources(tabId, pageUrl);
     const key = tabSourcesKey(tabId);
     if (!sources.length) {
       await local.remove(key);
@@ -1864,7 +1953,10 @@ async function rehydrateTabSources(tabId, pageUrl) {
   try {
     const entry = (await local.get(tabSourcesKey(tabId)))?.[tabSourcesKey(tabId)];
     if (!entry || entry.pageUrl !== pageUrl || !Array.isArray(entry.sources)) return false;
-    return mergeTabSources(tabId, entry.sources, entry.truncated);
+    const recordedBase = lastTabBaseUrl.get(tabId);
+    if (recordedBase && recordedBase !== basePageUrl(pageUrl)) return false;
+    noteTabPage(tabId, pageUrl);
+    return mergeTabSources(tabId, entry.sources.map((item) => ({ ...item, fromStorage: true })), entry.truncated, basePageUrl(pageUrl));
   } catch (_) { /* A stale or unreadable entry is simply ignored. */ return false; }
 }
 
@@ -1882,7 +1974,8 @@ async function rehydrateTabSources(tabId, pageUrl) {
       try {
         const tab = await api.tabs.get(tabId);
         if (tab?.url && entry?.pageUrl === tab.url && Array.isArray(entry.sources)) {
-          mergeTabSources(tabId, entry.sources, entry.truncated);
+          noteTabPage(tabId, tab.url);
+          mergeTabSources(tabId, entry.sources.map((item) => ({ ...item, fromStorage: true })), entry.truncated, basePageUrl(tab.url));
         } else {
           await local.remove(key).catch(() => {});
         }
@@ -1967,6 +2060,12 @@ function classifyNetworkResponse(url, headers) {
   return null;
 }
 function recordNetworkSource(tabId, url, kind, extra = {}) {
+  // A request that started before the tab navigated belongs to
+  // the page the tab left, even when its response lands after
+  // the navigation. The grace window matches the content
+  // findings rule.
+  const navigatedAt = typeof tabId === "number" ? tabNavigatedAt.get(tabId) || 0 : 0;
+  if (navigatedAt && extra.timeStamp && extra.timeStamp < navigatedAt - 2000) return;
   if (typeof tabId === "number" && tabId < 0) {
     // Slice 2: the site's service worker fetched this — no tab to
     // attribute it to. Dropping it loses real detections;
@@ -1977,16 +2076,25 @@ function recordNetworkSource(tabId, url, kind, extra = {}) {
     return;
   }
   if (typeof tabId !== "number") return;
-  // Re-enrich an existing entry too: a segment first seen by the DOM
-  // scan arrives as a bare "Direct media" label, and only the network
-  // observer knows its mime/itag.
-  const previous = (sourcesByTab.get(tabId) || []).find((item) => item.url === url);
-  mergeTabSources(tabId, [{ url, kind, label: previous?.label || kind, discoveredAt: previous?.discoveredAt || Date.now(), ...(extra.referer ? { referer: extra.referer } : {}) }], false);
-  // Persist with the tab's current page URL (the manifest is observed
-  // here, often before the popup ever opens, so the URL is looked up
-  // rather than taken from a map that may not know this tab yet).
-  try { api.tabs.get(tabId).then((tab) => persistTabSources(tabId, tab?.url)).catch(() => {}); }
-  catch (_) { /* Tabs lookup is best-effort. */ }
+  // Look the tab up before merging, not only before persisting:
+  // the entry is stamped with the page the tab is on, and a
+  // page change since the last sighting clears the old list
+  // first. The manifest is often observed here before the
+  // popup ever opens, so this lookup is also what records the
+  // tab's page for the next navigation. A tab that is already
+  // gone has no list worth keeping.
+  try {
+    api.tabs.get(tabId).then((tab) => {
+      if (!tab?.url) return;
+      noteTabPage(tabId, tab.url);
+      // Re-enrich an existing entry too: a segment first seen by the DOM
+      // scan arrives as a bare "Direct media" label, and only the network
+      // observer knows its mime/itag.
+      const previous = (sourcesByTab.get(tabId) || []).find((item) => item.url === url);
+      mergeTabSources(tabId, [{ url, kind, label: previous?.label || kind, discoveredAt: previous?.discoveredAt || Date.now(), ...(extra.referer ? { referer: extra.referer } : {}) }], false, basePageUrl(tab.url));
+      persistTabSources(tabId, tab.url);
+    }).catch(() => {});
+  } catch (_) { /* Tabs lookup is best-effort. */ }
 }
 
 // Slice 2: Referer capture. onSendHeaders records the Referer per
@@ -2082,7 +2190,12 @@ async function mergeUnassignedForTab(tabId, pageUrl) {
     const exact = !!refererUrl && refererUrl === pageUrl;
     let origin = "";
     try { origin = item.initiator ? new URL(item.initiator).origin : ""; } catch (_) {}
-    const originMatch = originFallbackAllowed && origin && origin === pageOrigin;
+    // An origin-only match names no page, so one found before
+    // the tab navigated may belong to the page it left. An
+    // exact Referer match names this page and stands.
+    const navigatedAt = tabNavigatedAt.get(tabId) || 0;
+    const originMatch = originFallbackAllowed && origin && origin === pageOrigin
+      && !(navigatedAt && item.discoveredAt < navigatedAt - 2000);
     if (exact || originMatch) {
       matched.push(item);
       // Origin-only matches stay: another same-origin tab may own
@@ -2099,13 +2212,14 @@ async function mergeUnassignedForTab(tabId, pageUrl) {
     const merged = { url: item.url, kind: item.kind, label: item.label, discoveredAt: item.discoveredAt };
     if (item.referer) merged.referer = item.referer;
     return merged;
-  }), false);
+  }), false, basePageUrl(pageUrl));
 }
 if (api.webRequest?.onHeadersReceived) {
   api.webRequest.onHeadersReceived.addListener((details) => {
     const kind = classifyNetworkResponse(details.url, details.responseHeaders || []);
     if (kind) {
       recordNetworkSource(details.tabId, details.url, kind, {
+        timeStamp: details.timeStamp,
         referer: takeReferer(details.requestId),
         initiator: details.initiator || details.originUrl || details.documentUrl || ""
       });
@@ -2116,16 +2230,13 @@ if (api.webRequest?.onHeadersReceived) {
     }
   }, { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] }, ["responseHeaders"]);
 }
-const lastTabBaseUrl = new Map();
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  let spaChanged = false;
-  if (typeof changeInfo.url === "string") {
-    const base = basePageUrl(changeInfo.url);
-    const prev = lastTabBaseUrl.get(tabId);
-    lastTabBaseUrl.set(tabId, base);
-    if (prev && prev !== base) spaChanged = true;
-  }
-  if (changeInfo.status === "loading" || spaChanged) {
+  // noteTabPage clears the list on a page change, including
+  // the first navigation after a worker restart when the
+  // recorded page came from a popup read or a rehydrate
+  // instead of an earlier navigation event.
+  if (typeof changeInfo.url === "string") noteTabPage(tabId, changeInfo.url);
+  if (changeInfo.status === "loading") {
     tabNavigatedAt.set(tabId, Date.now());
     sourcesByTab.delete(tabId);
     truncatedByTab.delete(tabId);
