@@ -162,8 +162,116 @@
     return ENGINE_TIMEOUT_MS;
   }
 
+  // Actions that start work in the app: the four download starts
+  // and subtitle assembly, which runs to completion inside the
+  // call. Everything else only reads (inspect, tools status), so
+  // losing its answer starts nothing. The background checks this
+  // before sending, and the client checks it when an answer is
+  // lost, so the list lives in one place.
+  function startsWork(action) {
+    return action === "download.start" || action === "video.download"
+      || action === "dash.download" || action === "ytdlp.download"
+      || action === "hls.subtitles.download";
+  }
+
   function cleanOptional(value) {
     return typeof value === "string" && value.trim() ? value : undefined;
+  }
+
+  // Whether a browser request can be repeated by the app as a
+  // plain GET. A form submission or any other non-GET method
+  // carries a body the downloads API never exposes, and an
+  // Authorization header carries a credential the app does not
+  // have: the session bundle forwards cookies, the user agent
+  // and the referer, never an auth header. A download started
+  // by such a request must stay with the browser, which already
+  // holds the working request, instead of being cancelled and
+  // re-fetched without the part that made it work. Only the
+  // method and the header names are inputs, never header values.
+  function requestNeedsOriginalRequest(method, headerNames) {
+    const verb = String(method || "GET").toUpperCase();
+    if (verb !== "GET" && verb !== "HEAD") return true;
+    return (Array.isArray(headerNames) ? headerNames : [])
+      .some((name) => /^(?:proxy-)?authorization$/i.test(String(name || "")));
+  }
+
+  // Direct media files a top-level navigation can hand to the
+  // app. Playlists and segments are not here: cancelling those
+  // would break playback, and the panel and popup already offer
+  // them as found media.
+  const MEDIA_FILE_URL = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+  function isMediaFileUrl(url) {
+    return /^https?:\/\//i.test(String(url || "")) && MEDIA_FILE_URL.test(String(url || ""));
+  }
+
+  // How old the last health answer may be before a navigation
+  // takeover stops trusting it. The background refreshes health
+  // on its 30 s alarm, so a minute leaves room for one slow or
+  // missed refresh without acting on an answer from long ago.
+  const MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS = 60000;
+
+  // Whether a Firefox media navigation may be cancelled and
+  // handed to the app. The blocking listener that asks this is
+  // synchronous, so every input is state the background already
+  // holds, and anything not yet known answers leave: the
+  // browser handling the navigation itself is always a working
+  // outcome, while cancelling one the app cannot take is not.
+  //
+  // Only a main-frame navigation counts. A sub-frame loading a
+  // media file is an embedded player doing its job, not a
+  // download the user asked for, and found media still reaches
+  // the panel and popup for it. A top-level navigation to a
+  // media file is the download link click, the address bar, or
+  // the new tab, which is the takeover the intercept setting
+  // promises.
+  //
+  // The app must be known to be answering, not just paired.
+  // Chrome interception acts on a download the browser already
+  // started, so a paired browser queues it and a closed app
+  // earns retries and then the browser fallback. Here nothing
+  // has started yet: cancelling the navigation while the app
+  // is closed would trade an immediate browser download or
+  // playback for that same retry wait, so a closed or unknown
+  // app leaves the navigation alone. A health answer that
+  // turns stale between the check and the queue still lands in
+  // the queue, where only a closed app earns the fallback.
+  //
+  // Requests the app cannot repeat stay with the browser: a
+  // remembered sign-in challenge or credentials in the address
+  // report as leave-sign-in, a submission or a remembered
+  // Authorization header as leave-original-request, so the
+  // caller can record why. Those two only report when the
+  // takeover would otherwise have happened; a navigation the
+  // extension was never going to touch needs no explanation.
+  // A HEAD navigation repeats fine but asks for no file, so it
+  // simply leaves.
+  function mediaNavigationDecision({
+    type,
+    url,
+    method,
+    interceptEnabled,
+    interceptSettingLoaded,
+    tokenKnown,
+    tokenLoaded,
+    healthOk,
+    healthAgeMs,
+    needsOriginalRequest,
+    authChallenged,
+    urlHasCredentials
+  } = {}) {
+    if (type !== "main_frame") return "leave";
+    if (!isMediaFileUrl(url)) return "leave";
+    if (!interceptSettingLoaded || !interceptEnabled) return "leave";
+    if (!tokenLoaded || !tokenKnown) return "leave";
+    if (!healthOk || !Number.isFinite(healthAgeMs)
+      || healthAgeMs < 0 || healthAgeMs > MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS) return "leave";
+    if (authChallenged || urlHasCredentials) return "leave-sign-in";
+    const verb = String(method || "GET").toUpperCase();
+    if (needsOriginalRequest || (verb !== "GET" && verb !== "HEAD")) {
+      return "leave-original-request";
+    }
+    if (verb !== "GET") return "leave";
+    return "take-over";
   }
 
   // Maps one engine action onto the link API, or returns null
@@ -488,6 +596,208 @@
     return fallback || "Could not connect to the ThunderLoad app. Open the app and try again.";
   }
 
+  // Download All identity. Two listed rows are the same media when
+  // they share a host, a directory and a file stem once the parts
+  // that only name a delivery format are removed: a manifest name
+  // (master, manifest, playlist, index, stream, main, video, dash,
+  // hls), a trailing quality or format token (movie_720p,
+  // movie-hls), a path segment that is only a format name
+  // (/hls/<id>/ against /dash/<id>/), and signature or tracking
+  // query params. Everything else stays in the key, so a different
+  // episode or part (a different directory, stem or kept query
+  // value such as ?id=2) and an audio file next to a video file
+  // never merge. A different host never merges either: a mirror
+  // copy is left alone rather than guessed at.
+  //
+  // A bare number is an identity, not a quality: /course/360.mp4
+  // and /course/480.mp4 are two lessons until proven otherwise,
+  // and the same goes for a bare quality stem on a direct file
+  // (720p.mp4 against 1080p.mp4). A number only reads as quality
+  // with stronger evidence around it: a named stem carrying it as
+  // a suffix (movie_720 against movie_1080), or a rendition
+  // playlist name (720p.m3u8, media_720.m3u8) sitting in the same
+  // directory as the master it belongs to. A format directory
+  // segment is likewise only dropped when the rest of the path
+  // still names the media, so /hls/master.m3u8 and
+  // /dash/manifest.mpd on one host stay two rows: with nothing
+  // else in the path, they could be any two videos.
+  const SIGNATURE_PARAMS = new Set([
+    "sig", "signature", "token", "access_token", "auth", "authorization",
+    "expires", "expire", "expiry", "exp", "policy", "key-pair-id",
+    "keypairid", "awsaccesskeyid", "hdnea", "hdnts", "__hdnea__",
+    "__hdnts__", "__token__", "st", "se", "sp", "sr", "sv", "spr",
+    "srt", "ss", "skt", "ske", "sks", "skv", "hash", "secure"
+  ]);
+  const GENERIC_STEMS = new Set([
+    "master", "manifest", "playlist", "index", "stream", "main",
+    "video", "dash", "hls", "chunklist", "media"
+  ]);
+  const VIDEO_EXTS = new Set(["m3u8", "mpd", "mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "flv", "3gp", "ts", "m2ts"]);
+  const AUDIO_EXTS = new Set(["mp3", "m4a", "aac", "opus", "flac", "wav", "ogg", "oga"]);
+  function isSignatureParam(name) {
+    const lower = name.toLowerCase();
+    return SIGNATURE_PARAMS.has(lower) || lower.startsWith("x-amz-")
+      || lower.startsWith("x-goog-") || lower.startsWith("utm_");
+  }
+  function mediaIdentityKey(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return "raw:" + String(url || ""); }
+    if (!/^https?:$/i.test(parsed.protocol)) return "raw:" + String(url || "");
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const filename = segments.length ? segments[segments.length - 1] : "";
+    const dot = filename.lastIndexOf(".");
+    const ext = dot > 0 ? filename.slice(dot + 1).toLowerCase() : "";
+    const kept = [];
+    for (const [name, value] of parsed.searchParams) {
+      if (!isSignatureParam(name)) kept.push(name + "=" + value);
+    }
+    kept.sort();
+    const query = kept.length ? "?" + kept.join("&") : "";
+    const host = parsed.host.toLowerCase();
+    if (!VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext)) {
+      return host + parsed.pathname + query;
+    }
+    const mediaClass = AUDIO_EXTS.has(ext) ? "audio" : "video";
+    const parentSegments = segments.slice(0, -1);
+    const namedSegments = parentSegments
+      .filter((segment) => !/^(?:hls|dash)$/i.test(segment));
+    // Dropping the format segment must leave a path that still
+    // names the media. /hls/abc against /dash/abc is one video
+    // in two formats; a bare /hls against /dash names nothing,
+    // so those segments stay and the rows stay apart.
+    const directory = (namedSegments.length ? namedSegments : parentSegments).join("/");
+    let stem = (dot > 0 ? filename.slice(0, dot) : filename).toLowerCase();
+    const isManifest = ext === "m3u8" || ext === "mpd";
+    if (GENERIC_STEMS.has(stem)
+      || (isManifest && /^(?:\d{3,4}p|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|high|medium|low)$/.test(stem))) {
+      // A generic manifest name, or a rendition playlist named
+      // only by its quality: the directory is the identity.
+      stem = "";
+    } else {
+      // A named stem carrying a quality suffix is one media at
+      // two qualities. A bare standard height counts here, since
+      // the name in front of it is the evidence a bare numeric
+      // stem does not have.
+      stem = stem.replace(/[-_](?:\d{3,4}p|\d{3,4}x\d{3,4}|144|240|360|480|540|720|1080|1440|2160|hd|sd|fhd|uhd|hls|dash)$/, "");
+      if (GENERIC_STEMS.has(stem)) stem = "";
+    }
+    return host + "/" + directory + "/" + stem + "|" + mediaClass + query;
+  }
+  function isManifestItem(item) {
+    return item?.kind === "HLS playlist" || item?.kind === "DASH manifest";
+  }
+  // Shapes a planned Download All list into run rows. Every
+  // planned item comes back as a row, so the run total always
+  // matches the count the user tapped: a runnable item is
+  // pending, an item that cannot run as planned (a yt-dlp card
+  // with no format to ask for, a row with no usable URL) is
+  // skipped with the reason on the row, and a runnable item past
+  // the run limit is not started with the reason on the row.
+  // Nothing is sliced away or dropped for its shape.
+  function prepareDownloadAllItems(items, limit) {
+    const rows = [];
+    let runnable = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      const label = String(item?.label || "Download").slice(0, 180);
+      let row = null;
+      if (item?.type === "ytdlp") {
+        if (typeof item.formatSelector === "string" && item.formatSelector) {
+          row = {
+            type: "ytdlp", label, formatSelector: item.formatSelector,
+            filename: String(item.filename || "video.mp4").slice(0, 180), state: "pending"
+          };
+        } else {
+          row = {
+            type: "ytdlp", label, state: "skipped",
+            error: "No downloadable format was listed for this video."
+          };
+        }
+      } else if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) {
+        row = {
+          type: "source", label, url: item.url,
+          kind: typeof item.kind === "string" ? item.kind : "Direct media", state: "pending"
+        };
+      } else {
+        row = {
+          type: "source", label, state: "skipped",
+          error: "This row has no downloadable address."
+        };
+      }
+      if (row.state === "pending") {
+        runnable += 1;
+        if (typeof limit === "number" && runnable > limit) {
+          row.state = "not-started";
+          row.error = "Over the Download all limit of " + limit + " items, so it was not started.";
+        }
+      }
+      rows.push(row);
+    }
+    return rows;
+  }
+  // Drops rows that are the same media as an earlier row. A
+  // manifest replaces a direct file for the same media, since the
+  // inspect can pick its best quality; the first row otherwise
+  // wins, so the primary the popup chose stays first. Rows with
+  // no media URL (the yt-dlp card item) are never merged here;
+  // the popup already keeps sniffed copies of that video out.
+  // Settled rows (skipped or over the limit) pass through as
+  // they are: they are already counted, and one must never
+  // replace a pending row for the same media.
+  function dedupeDownloadAllItems(items) {
+    const kept = [];
+    const indexByKey = new Map();
+    let skippedDuplicates = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item?.url || (item.state && item.state !== "pending")) { kept.push(item); continue; }
+      const key = mediaIdentityKey(item.url);
+      const existing = indexByKey.get(key);
+      if (existing === undefined) {
+        indexByKey.set(key, kept.length);
+        kept.push(item);
+        continue;
+      }
+      skippedDuplicates += 1;
+      if (isManifestItem(item) && !isManifestItem(kept[existing])) {
+        kept[existing] = item;
+      }
+    }
+    return { items: kept, skippedDuplicates };
+  }
+  // Counts for one Download All run, from the item states the
+  // background records. Remaining is what has not settled yet,
+  // whether it is still queued or was never started.
+  function summarizeDownloadAll(run) {
+    const items = Array.isArray(run?.items) ? run.items : [];
+    const counts = {
+      total: items.length, started: 0, browserStarted: 0, failed: 0,
+      notStarted: 0, remaining: 0,
+      skippedDuplicates: run?.skippedDuplicates || 0,
+      skipped: run?.skipped || 0
+    };
+    for (const item of items) {
+      if (item?.state === "started") counts.started += 1;
+      else if (item?.state === "browser") counts.browserStarted += 1;
+      else if (item?.state === "failed") counts.failed += 1;
+      else if (item?.state === "not-started") counts.notStarted += 1;
+      else if (item?.state === "skipped") counts.skipped += 1;
+      else counts.remaining += 1;
+    }
+    counts.done = counts.total - counts.remaining;
+    return counts;
+  }
+  function downloadAllSummaryText(run) {
+    const counts = summarizeDownloadAll(run);
+    const parts = [counts.started + " started"];
+    if (counts.browserStarted) parts.push(counts.browserStarted + " started in the browser");
+    if (counts.skippedDuplicates) parts.push(counts.skippedDuplicates + " duplicates skipped");
+    if (counts.skipped) parts.push(counts.skipped + " skipped");
+    if (counts.failed) parts.push(counts.failed + " failed");
+    if (counts.notStarted) parts.push(counts.notStarted + " not started");
+    if (counts.remaining) parts.push(counts.remaining + " remaining");
+    if (run?.persistError) parts.push("progress could not be saved");
+    return "Download all: " + parts.join(", ") + ".";
+  }
+
   // The client. All platform pieces are injected:
   //   fetchFn(url, options)      fetch-compatible
   //   WebSocketCtor              WebSocket constructor
@@ -635,16 +945,26 @@
       await loadToken();
       const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
       if (result.networkError) {
-        // A start that timed out may already have been accepted
-        // by the app; its outcome is unknown, not "app closed".
-        // Callers must not retry it or fall back to a browser
-        // download, or the file downloads twice. A refused or
-        // dropped connection and an inspect timeout keep the
-        // app-not-running cause: nothing was started there.
-        const isStart = action === "download.start" || action === "video.download"
-          || action === "dash.download" || action === "ytdlp.download";
-        if (result.timedOut && isStart) {
-          return { ok: false, cause: "outcome-unknown", error: "The ThunderLoad app did not answer in time. It may have already started this download, so check the app before trying again." };
+        // A work-starting call that loses its answer, by timeout
+        // or by a dropped connection, may already have been
+        // accepted by the app. Fetch cannot tell a refused
+        // connection from one the app dropped after accepting,
+        // and a health check afterwards proves nothing either
+        // way: a silent app may have accepted the start before
+        // dying, and an answering app may have dropped this one
+        // connection after accepting. So the outcome is unknown,
+        // not "app closed", and callers must not retry it or
+        // fall back to a browser download, or the file downloads
+        // twice. A closed app never reaches this code: the
+        // background's health check reports app-not-running
+        // before anything is sent, and that is what earns the
+        // browser fallback. Read-only actions start nothing, so
+        // they keep the app-not-running cause.
+        if (startsWork(action)) {
+          const error = action === "hls.subtitles.download"
+            ? "The ThunderLoad app did not confirm these subtitles. It may have already saved them, so check your downloads before trying again."
+            : "The ThunderLoad app did not confirm this download. It may have already started it, so check the app before trying again.";
+          return { ok: false, cause: "outcome-unknown", error };
         }
         return { ok: false, cause: "app-not-running", error: "The ThunderLoad app stopped answering. Open the app, then try again." };
       }
@@ -805,6 +1125,11 @@
     ENGINE_TIMEOUT_MS,
     LONG_ENGINE_TIMEOUT_MS,
     engineTimeoutMs,
+    startsWork,
+    requestNeedsOriginalRequest,
+    isMediaFileUrl,
+    MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS,
+    mediaNavigationDecision,
     mapActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,
@@ -818,6 +1143,11 @@
     formatEta,
     jobProgressText,
     pairErrorMessage,
+    mediaIdentityKey,
+    prepareDownloadAllItems,
+    dedupeDownloadAllItems,
+    summarizeDownloadAll,
+    downloadAllSummaryText,
     createLinkClient
   };
 

@@ -248,9 +248,46 @@ check("start timeout says check the app", /may have already started/.test(startT
 const inspectTimeout = await stubClient(hangingFetch).requestMapped("video.inspect",
   ThunderLink.mapActionToLink("video.inspect", { url: "https://x.test/v.m3u8" }), 30);
 check("inspect timeout stays app-not-running", inspectTimeout.cause, "app-not-running");
-const refusedStart = await stubClient(async () => { throw new TypeError("Failed to fetch"); })
-  .requestMapped("download.start", ThunderLink.mapActionToLink("download.start", { url: "https://x.test/f.mp4" }), 1000);
-check("refused start stays app-not-running", refusedStart.cause, "app-not-running");
+// A start is only sent after the app answered a fresh health
+// check, so a connection that then drops may have been dropped
+// after the app accepted it. Fetch cannot tell that from a
+// refusal, so every start action reports outcome-unknown and no
+// caller may fall back to a browser copy. A closed app is
+// caught by the health check before any start is sent, which
+// is where app-not-running (and the fallback) comes from.
+const droppedFetch = async () => { throw new TypeError("Failed to fetch"); };
+for (const action of ["download.start", "video.download", "dash.download", "ytdlp.download"]) {
+  const dropped = await stubClient(droppedFetch)
+    .requestMapped(action, ThunderLink.mapActionToLink(action, { url: "https://x.test/f.mp4" }), 1000);
+  check("dropped " + action + " outcome unknown", dropped.cause, "outcome-unknown");
+  check("dropped " + action + " says check the app", /may have already started/.test(dropped.error), true);
+}
+// Subtitle assembly runs to completion inside the call, so a
+// timeout or a dropped connection may mean the file is already
+// saved, and a retry would assemble a second copy.
+const subtitleTimeout = await stubClient(hangingFetch).requestMapped("hls.subtitles.download",
+  ThunderLink.mapActionToLink("hls.subtitles.download", { playlistUrl: "https://x.test/s.m3u8", filename: "en.vtt" }), 30);
+check("subtitle timeout outcome unknown", subtitleTimeout.cause, "outcome-unknown");
+check("subtitle timeout says check downloads", /may have already saved/.test(subtitleTimeout.error), true);
+const subtitleDropped = await stubClient(droppedFetch).requestMapped("hls.subtitles.download",
+  ThunderLink.mapActionToLink("hls.subtitles.download", { playlistUrl: "https://x.test/s.m3u8", filename: "en.vtt" }), 1000);
+check("dropped subtitles outcome unknown", subtitleDropped.cause, "outcome-unknown");
+// Read-only actions start nothing, so a dropped connection
+// keeps app-not-running and the closed-app fallback it earns.
+const inspectDropped = await stubClient(droppedFetch).requestMapped("video.inspect",
+  ThunderLink.mapActionToLink("video.inspect", { url: "https://x.test/v.m3u8" }), 1000);
+check("dropped inspect stays app-not-running", inspectDropped.cause, "app-not-running");
+const toolsDropped = await stubClient(droppedFetch).requestMapped("ytdlp.tools_status",
+  ThunderLink.mapActionToLink("ytdlp.tools_status", {}), 1000);
+check("dropped tools status stays app-not-running", toolsDropped.cause, "app-not-running");
+// The background uses the same list to decide which actions
+// need a fresh health check before anything is sent.
+for (const action of ["download.start", "video.download", "dash.download", "ytdlp.download", "hls.subtitles.download"]) {
+  check("starts work " + action, ThunderLink.startsWork(action), true);
+}
+for (const action of ["video.inspect", "ytdlp.inspect", "ytdlp.tools_status", "ping", "", undefined]) {
+  check("read only " + String(action), ThunderLink.startsWork(action), false);
+}
 
 // The Open ThunderLoad button and its bounded poll.
 // The button shows only when nothing is answering; every other
@@ -361,6 +398,244 @@ function fakeClock() {
     transportCalls.every((url) => url.endsWith("/v1/health")), true);
   check("poll made at least one health read", transportCalls.length >= 1, true);
 }
+
+// Download All identity: the same media under two delivery
+// formats or two signed URLs is one download, a different
+// episode or part is not.
+{
+  const key = ThunderLink.mediaIdentityKey;
+  check("hls master and dash manifest are one media",
+    key("https://cdn.test/videos/abc/master.m3u8"), key("https://cdn.test/videos/abc/manifest.mpd"));
+  check("format directory does not split one media",
+    key("https://cdn.test/hls/abc/master.m3u8"), key("https://cdn.test/dash/abc/manifest.mpd"));
+  check("rendition playlist matches the master",
+    key("https://cdn.test/videos/abc/720p.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+  check("signed copies of one file match",
+    key("https://cdn.test/movie.mp4?sig=aaa&expires=111"),
+    key("https://cdn.test/movie.mp4?expires=222&signature=bbb"));
+  check("presigned copies of one file match",
+    key("https://cdn.test/movie.mp4?X-Amz-Signature=aaa&X-Amz-Expires=60"),
+    key("https://cdn.test/movie.mp4?X-Amz-Signature=bbb&X-Amz-Expires=90"));
+  check("quality copies of one file match",
+    key("https://cdn.test/movie_720p.mp4"), key("https://cdn.test/movie_1080p.mp4"));
+  check("different episodes stay apart",
+    key("https://cdn.test/show/ep1/master.m3u8") === key("https://cdn.test/show/ep2/master.m3u8"), false);
+  check("different parts stay apart",
+    key("https://cdn.test/movie-part1.mp4") === key("https://cdn.test/movie-part2.mp4"), false);
+  check("kept query value stays in the identity",
+    key("https://cdn.test/play.m3u8?id=1") === key("https://cdn.test/play.mpd?id=2"), false);
+  check("audio next to video stays apart",
+    key("https://cdn.test/movie.mp3") === key("https://cdn.test/movie.mp4"), false);
+  check("another host stays apart",
+    key("https://a.test/movie.mp4") === key("https://b.test/movie.mp4"), false);
+  const plan = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/v/master.m3u8", kind: "HLS playlist" },
+    { url: "https://cdn.test/v/manifest.mpd", kind: "DASH manifest" },
+    { url: "https://cdn.test/other.mp4?sig=1", kind: "Direct media" },
+    { url: "https://cdn.test/other.mp4?sig=2", kind: "Direct media" },
+    { url: "https://cdn.test/ep2/master.m3u8", kind: "HLS playlist" }
+  ]);
+  check("dedupe keeps one of each media", plan.items.length, 3);
+  check("dedupe counts the skipped rows", plan.skippedDuplicates, 2);
+  const upgraded = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/v/movie.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/v/movie.m3u8", kind: "HLS playlist" }
+  ]);
+  check("a manifest replaces the direct copy", upgraded.items[0].kind, "HLS playlist");
+  const summary = ThunderLink.summarizeDownloadAll({
+    skippedDuplicates: 2,
+    items: [
+      { state: "started" }, { state: "browser" }, { state: "failed" },
+      { state: "not-started" }, { state: "pending" }
+    ]
+  });
+  check("summary counts every state",
+    [summary.started, summary.browserStarted, summary.failed, summary.notStarted, summary.remaining, summary.done],
+    [1, 1, 1, 1, 1, 4]);
+  check("summary text names every count",
+    ThunderLink.downloadAllSummaryText({
+      skippedDuplicates: 2,
+      items: [{ state: "started" }, { state: "browser" }, { state: "failed" }, { state: "not-started" }]
+    }),
+    "Download all: 1 started, 1 started in the browser, 2 duplicates skipped, 1 failed, 1 not started.");
+
+  // A bare number is an identity, not a quality: numbered
+  // lessons in one directory are different media, and so are
+  // direct files named only by a quality.
+  check("bare numeric stems stay apart",
+    key("https://cdn.test/course/360.mp4") === key("https://cdn.test/course/480.mp4"), false);
+  check("bare height stems stay apart",
+    key("https://cdn.test/course/720.mp4") === key("https://cdn.test/course/1080.mp4"), false);
+  check("bare numeric playlist stays apart from the master",
+    key("https://cdn.test/course/720.m3u8") === key("https://cdn.test/course/master.m3u8"), false);
+  check("quality-only direct files stay apart",
+    key("https://cdn.test/course/720p.mp4") === key("https://cdn.test/course/1080p.mp4"), false);
+  const lessons = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/course/360.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/480.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/720.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/course/1080.mp4", kind: "Direct media" }
+  ]);
+  check("numbered lessons all queue", [lessons.items.length, lessons.skippedDuplicates], [4, 0]);
+  // The same number as a suffix on a named stem is quality
+  // evidence, and rendition playlist names still belong to
+  // their master.
+  check("named stem with height suffix matches",
+    key("https://cdn.test/movie_720.mp4"), key("https://cdn.test/movie_1080.mp4"));
+  check("rendition playlist with height suffix matches the master",
+    key("https://cdn.test/videos/abc/media_720.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+  check("chunklist rendition matches the master",
+    key("https://cdn.test/videos/abc/chunklist_1080p.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+
+  // A format directory only drops out when the rest of the path
+  // names the media. Bare hls and dash directories on one host
+  // could be any two videos, so they never merge.
+  check("bare hls and dash directories stay apart",
+    key("https://cdn.test/hls/master.m3u8") === key("https://cdn.test/dash/manifest.mpd"), false);
+  const bareFormats = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/hls/master.m3u8", kind: "HLS playlist" },
+    { url: "https://cdn.test/dash/manifest.mpd", kind: "DASH manifest" }
+  ]);
+  check("bare format manifests both queue", [bareFormats.items.length, bareFormats.skippedDuplicates], [2, 0]);
+  check("format directory under a named path still merges",
+    key("https://cdn.test/videos/abc/hls/master.m3u8"), key("https://cdn.test/videos/abc/dash/manifest.mpd"));
+  check("different videos under format directories stay apart",
+    key("https://cdn.test/hls/video1/master.m3u8") === key("https://cdn.test/dash/video2/manifest.mpd"), false);
+  check("different parents under format directories stay apart",
+    key("https://cdn.test/a/hls/master.m3u8") === key("https://cdn.test/b/dash/manifest.mpd"), false);
+
+  // Every planned item is accounted: a full popup plan (the
+  // yt-dlp card over a capped source list) runs whole, items
+  // past the limit are not started with a reason, and an item
+  // that cannot run as planned is skipped with a reason.
+  const fullPlan = [{ type: "ytdlp", label: "This video", formatSelector: "best", filename: "video.mp4" }];
+  for (let i = 0; i < 100; i += 1) {
+    fullPlan.push({ type: "source", label: "clip" + i + ".mp4", url: "https://cdn.test/clips/clip" + i + ".mp4", kind: "Direct media" });
+  }
+  const preparedFull = ThunderLink.prepareDownloadAllItems(fullPlan, 101);
+  check("full plan keeps every item", preparedFull.length, 101);
+  check("full plan runs whole", preparedFull.every((item) => item.state === "pending"), true);
+  check("full plan total matches the button count",
+    ThunderLink.summarizeDownloadAll({ items: preparedFull }).total, 101);
+  const overPlan = ThunderLink.prepareDownloadAllItems(
+    fullPlan.concat([{ type: "source", label: "extra.mp4", url: "https://cdn.test/extra.mp4", kind: "Direct media" }]), 101);
+  check("over-limit item stays in the run", overPlan.length, 102);
+  check("over-limit item is not started with a reason",
+    [overPlan[101].state, /limit of 101/.test(overPlan[101].error)], ["not-started", true]);
+  const overCounts = ThunderLink.summarizeDownloadAll({ items: overPlan });
+  check("over-limit accounting adds up",
+    [overCounts.total, overCounts.remaining, overCounts.notStarted], [102, 101, 1]);
+  const noSelector = ThunderLink.prepareDownloadAllItems([
+    { type: "ytdlp", label: "This video", filename: "video.mp4" },
+    { type: "source", label: "clip.mp4", url: "https://cdn.test/clip.mp4", kind: "Direct media" }
+  ], 101);
+  check("missing format selector is skipped, not dropped",
+    [noSelector.length, noSelector[0].state, /No downloadable format/.test(noSelector[0].error)],
+    [2, "skipped", true]);
+  check("skipped row counts in the summary",
+    ThunderLink.downloadAllSummaryText({ items: [{ state: "started" }, noSelector[0]] }),
+    "Download all: 1 started, 1 skipped.");
+  const noAddress = ThunderLink.prepareDownloadAllItems([
+    { type: "source", label: "mystery", kind: "Direct media" }
+  ], 101);
+  check("row without an address is skipped with a reason",
+    [noAddress[0].state, /no downloadable address/.test(noAddress[0].error)], ["skipped", true]);
+  // A settled row never merges with or replaces a pending row
+  // for the same media during dedupe.
+  const settledKept = ThunderLink.dedupeDownloadAllItems([
+    { type: "source", label: "movie.mp4", url: "https://cdn.test/v/movie.mp4", kind: "Direct media", state: "pending" },
+    { type: "source", label: "master.m3u8", url: "https://cdn.test/v/master.m3u8", kind: "HLS playlist", state: "not-started", error: "Over the limit." }
+  ]);
+  check("settled manifest does not replace the pending file",
+    [settledKept.items.length, settledKept.items[0].state, settledKept.skippedDuplicates],
+    [2, "pending", 0]);
+  check("unsaved progress is named in the summary",
+    ThunderLink.downloadAllSummaryText({ items: [{ state: "started" }], persistError: "nope" }),
+    "Download all: 1 started, progress could not be saved.");
+}
+
+// Requests the app cannot repeat as a plain GET stay with the
+// browser: a submission body and an Authorization header never
+// reach the downloads API or the session bundle.
+check("plain GET repeats", ThunderLink.requestNeedsOriginalRequest("GET", ["Accept", "Referer"]), false);
+check("HEAD repeats", ThunderLink.requestNeedsOriginalRequest("HEAD", []), false);
+check("missing method reads as GET", ThunderLink.requestNeedsOriginalRequest(undefined, []), false);
+check("POST needs the original", ThunderLink.requestNeedsOriginalRequest("POST", ["Content-Type"]), true);
+check("PUT needs the original", ThunderLink.requestNeedsOriginalRequest("put", []), true);
+check("Authorization needs the original",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Accept", "Authorization"]), true);
+check("header name case does not matter",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["authorization"]), true);
+check("Proxy-Authorization needs the original",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Proxy-Authorization"]), true);
+check("cookies alone repeat through the session",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Cookie", "User-Agent"]), false);
+check("missing header list is empty", ThunderLink.requestNeedsOriginalRequest("GET", undefined), false);
+
+// Firefox media navigation takeover: only a main-frame GET to
+// a media file, with the setting and token loaded, pairing
+// known, and the app known to be answering on a fresh health
+// check. Everything else stays with the browser, and the
+// sign-in and original-request answers only report when the
+// takeover would otherwise have happened.
+const readyNav = {
+  type: "main_frame",
+  url: "https://cdn.test/movie.mp4?token=1",
+  method: "GET",
+  interceptEnabled: true,
+  interceptSettingLoaded: true,
+  tokenKnown: true,
+  tokenLoaded: true,
+  healthOk: true,
+  healthAgeMs: 1000,
+  needsOriginalRequest: false,
+  authChallenged: false,
+  urlHasCredentials: false
+};
+const nav = (overrides) => ThunderLink.mediaNavigationDecision({ ...readyNav, ...overrides });
+check("main-frame media navigation is taken over", nav({}), "take-over");
+check("embedded player frame is left alone", nav({ type: "sub_frame" }), "leave");
+check("embedded frame submission is not reported", nav({ type: "sub_frame", method: "POST", authChallenged: true }), "leave");
+check("media fetch is left alone", nav({ type: "media" }), "leave");
+check("playlist navigation is left alone", nav({ url: "https://cdn.test/stream.m3u8" }), "leave");
+check("manifest navigation is left alone", nav({ url: "https://cdn.test/stream.mpd" }), "leave");
+check("page navigation is left alone", nav({ url: "https://cdn.test/watch" }), "leave");
+check("non-http media address is left alone", nav({ url: "ftp://cdn.test/movie.mp4" }), "leave");
+check("media extension must end the path", nav({ url: "https://cdn.test/movie.mp4.exe" }), "leave");
+check("uppercase media extension is taken over", nav({ url: "https://cdn.test/MOVIE.MP4" }), "take-over");
+check("media fragment address is taken over", nav({ url: "https://cdn.test/movie.mp4#t=3" }), "take-over");
+check("setting not loaded yet leaves the navigation", nav({ interceptSettingLoaded: false }), "leave");
+check("intercept off leaves the navigation", nav({ interceptEnabled: false }), "leave");
+check("token not loaded yet leaves the navigation", nav({ tokenLoaded: false }), "leave");
+check("unpaired browser keeps the navigation", nav({ tokenKnown: false }), "leave");
+check("closed app leaves the navigation with the browser", nav({ healthOk: false }), "leave");
+check("unknown health leaves the navigation", nav({ healthAgeMs: Infinity }), "leave");
+check("missing health age leaves the navigation", nav({ healthAgeMs: undefined }), "leave");
+check("health at the freshness limit is trusted",
+  nav({ healthAgeMs: ThunderLink.MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS }), "take-over");
+check("stale health leaves the navigation",
+  nav({ healthAgeMs: ThunderLink.MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS + 1 }), "leave");
+check("negative health age leaves the navigation", nav({ healthAgeMs: -1 }), "leave");
+check("submission stays with the browser", nav({ method: "POST" }), "leave-original-request");
+check("remembered original request stays with the browser",
+  nav({ needsOriginalRequest: true }), "leave-original-request");
+check("remembered sign-in challenge stays with the browser",
+  nav({ authChallenged: true }), "leave-sign-in");
+check("credentials in the address stay with the browser",
+  nav({ urlHasCredentials: true }), "leave-sign-in");
+check("sign-in reason wins over a submission",
+  nav({ method: "POST", authChallenged: true }), "leave-sign-in");
+check("HEAD navigation asks for no file", nav({ method: "HEAD" }), "leave");
+check("lowercase get is taken over", nav({ method: "get" }), "take-over");
+check("missing method reads as GET", nav({ method: undefined }), "take-over");
+check("submission is not reported while the app is closed",
+  nav({ method: "POST", healthOk: false }), "leave");
+check("sign-in is not reported while unpaired",
+  nav({ authChallenged: true, tokenKnown: false }), "leave");
+check("empty decision input leaves the navigation",
+  ThunderLink.mediaNavigationDecision(), "leave");
+check("media file address check", ThunderLink.isMediaFileUrl("https://cdn.test/song.flac"), true);
+check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https://cdn.test/stream.m3u8"), false);
 
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

@@ -8,6 +8,10 @@ if (!globalThis.ThunderLink && typeof importScripts === "function") {
   try { importScripts("link.js"); } catch (_) { /* Status reports the app as unreachable. */ }
 }
 const ThunderLink = globalThis.ThunderLink || null;
+// getBrowserInfo is a Firefox-only API. The browser namespace
+// alone is not a Firefox signal anymore, since Chrome exposes
+// every extension API under browser too.
+const IS_FIREFOX = typeof globalThis.browser?.runtime?.getBrowserInfo === "function";
 const jobTabById = new Map();
 // The URL the panel can match a stored failure against, per job.
 // Set wherever jobTabById is set; cleared with it on terminal
@@ -16,6 +20,58 @@ const jobUrlById = new Map();
 const sourcesByTab = new Map();
 const truncatedByTab = new Map();
 const MAX_SOURCES_PER_TAB = 100;
+// When each tab last navigated (full load or SPA URL change).
+// Sub-frame findings older than this belong to the page the tab
+// left: a frame that survives top-level SPA navigation cannot
+// see that navigation itself, so its stale entries are dropped
+// here instead of merging back into the new page's list.
+const tabNavigatedAt = new Map();
+function basePageUrl(url) { return String(url || "").split("#")[0]; }
+// The base page URL each tab was last seen on. Recorded from
+// every observation of the tab (navigation events, popup reads,
+// content messages, network lookups, storage rehydrate), not
+// only tabs.onUpdated: after a worker restart the first SPA
+// navigation would otherwise look like a first sighting and the
+// previous page's list would survive into the new page.
+const lastTabBaseUrl = new Map();
+// Records the page a tab is on now. A different page than the
+// one recorded clears the tab's list, so media found on the
+// page the tab left cannot merge into the new page's list.
+// With nothing recorded yet, a list whose entries are all
+// stamped for other pages is just as stale, so it clears too;
+// a list stamped for this page is kept, which is the worker
+// restart case where the tab never moved.
+function noteTabPage(tabId, url) {
+  const base = basePageUrl(url);
+  if (typeof tabId !== "number" || !base) return false;
+  const prev = lastTabBaseUrl.get(tabId);
+  if (prev === base) return false;
+  lastTabBaseUrl.set(tabId, base);
+  const existing = sourcesByTab.get(tabId) || [];
+  const stale = prev !== undefined
+    || (existing.length > 0 && !existing.some((item) => basePageUrl(item.tabPage) === base));
+  if (!stale) return false;
+  tabNavigatedAt.set(tabId, Date.now());
+  sourcesByTab.delete(tabId);
+  truncatedByTab.delete(tabId);
+  ytdlpByTab.delete(tabId);
+  removePersistedTabSources(tabId);
+  return true;
+}
+// Drops entries stamped for a page other than the given one
+// from the tab's list and returns what is left. Entries carry
+// the tab page they were found on (tabPage, stamped at merge
+// time); an entry without a stamp has no page evidence against
+// it and stays. This is the backstop on every read and write,
+// so a list is only ever returned or persisted for its page.
+function scopeTabSources(tabId, url) {
+  const base = basePageUrl(url);
+  const list = sourcesByTab.get(tabId) || [];
+  if (!base) return list;
+  const kept = list.filter((item) => !item.tabPage || basePageUrl(item.tabPage) === base);
+  if (kept.length !== list.length) sourcesByTab.set(tabId, kept);
+  return kept;
+}
 
 // Slice 3: yt-dlp routing for YouTube/social pages (option b —
 // neither tool is bundled; both download on first use from Settings).
@@ -103,20 +159,48 @@ function engineErrorMessage(message) {
 // the stored notice is shown again on later opens.
 const BROWSER_FALLBACK_MESSAGE = "Download started in the browser. Connect the desktop app for engine downloads.";
 
-// URLs of browser downloads this extension started itself. The
-// interceptor skips a marked URL once, so a fallback or subtitle
-// download is never cancelled and re-routed to the app. Chrome
-// leaves byExtensionId empty on the onCreated snapshot, so this
-// mark is the only guard that works there. It is added before the
-// download starts because onCreated can fire before the download
-// call resolves; the timeout clears a mark whose onCreated never
-// fires, so a later manual download of the same URL is skipped
-// for a minute at most, and skipping only means it downloads in
-// the browser anyway.
-const fallbackUrls = new Set();
+// URLs of browser downloads this extension started itself, with
+// the filename each one was started under. The interceptor skips
+// a marked URL once, so a fallback or subtitle download is never
+// cancelled and re-routed to the app. Chrome leaves byExtensionId
+// empty on the onCreated snapshot, so this mark is the only guard
+// that works there. The filename rides along because the
+// filename-determination listener below has to hand it back:
+// registering that listener makes Chrome name the download from
+// the server response and drop the name passed to
+// downloads.download, so the chosen name only survives if the
+// listener suggests it again. Marks queue per URL, so two own
+// downloads of one URL under different names each keep theirs.
+// A mark is added before the download starts because the events
+// can fire before the download call resolves; the timeout clears
+// a mark whose event never fires, so a later manual download of
+// the same URL is skipped for a minute at most, and skipping
+// only means it downloads in the browser anyway.
+const fallbackUrls = new Map();
+function markFallbackUrl(url, filename) {
+  const marks = fallbackUrls.get(url) || [];
+  const mark = { filename: filename || "" };
+  marks.push(mark);
+  fallbackUrls.set(url, marks);
+  return mark;
+}
+function takeFallbackMark(url) {
+  const marks = fallbackUrls.get(url);
+  if (!marks || !marks.length) return null;
+  const mark = marks.shift();
+  if (!marks.length) fallbackUrls.delete(url);
+  return mark;
+}
+function dropFallbackMark(url, mark) {
+  const marks = fallbackUrls.get(url);
+  if (!marks) return;
+  const at = marks.indexOf(mark);
+  if (at >= 0) marks.splice(at, 1);
+  if (!marks.length) fallbackUrls.delete(url);
+}
 
 async function browserDownload(url, filename) {
-  fallbackUrls.add(url);
+  const mark = markFallbackUrl(url, filename);
   const options = { url, filename: filename || undefined, saveAs: false, conflictAction: "uniquify" };
   try {
     if (globalThis.browser && typeof globalThis.browser.downloads?.download === "function") {
@@ -134,7 +218,7 @@ async function browserDownload(url, filename) {
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   } finally {
-    setTimeout(() => fallbackUrls.delete(url), 60000);
+    setTimeout(() => dropFallbackMark(url, mark), 60000);
   }
 }
 // H7: Firefox MV3 <all_urls> host access is granted at install (FF
@@ -270,7 +354,22 @@ async function linkBrowserLabel() {
 }
 let linkStatusCache = { state: "checking", path: "none", appVersion: "", text: ThunderLink ? ThunderLink.LINK_STATUS_TEXT.checking : "" };
 let linkHealthCache = { at: 0, ok: false, version: "" };
+// Only the newest health check may write the cache: checks
+// overlap (alarm, status reads, a navigation that found the
+// answer stale), and a slow older answer landing last would
+// make the cache claim the opposite of the current state.
+let linkHealthSeq = 0;
 let linkTokenKnown = false;
+// Loaded separates "no token" from "not read yet": the Firefox
+// navigation decision is synchronous and must not cancel on a
+// token state this worker has not loaded, or keep cancelling
+// on one that was cleared. Every token read, save and clear
+// goes through noteTokenKnown or the storage listener below.
+let linkTokenLoaded = false;
+function noteTokenKnown(hasToken) {
+  linkTokenKnown = !!hasToken;
+  linkTokenLoaded = true;
+}
 const linkJobsById = new Map();
 const linkJobSamples = new Map();
 let linkJobsBroadcastTimer = null;
@@ -286,12 +385,26 @@ const linkClient = ThunderLink ? ThunderLink.createLinkClient({
   onEvent: (event) => handleLinkEvent(event),
   onResync: () => { void refreshLinkJobs(); },
   onAuthLost: () => {
-    linkTokenKnown = false;
+    noteTokenKnown(false);
     linkJobsById.clear();
     void refreshLinkStatus({ force: true });
   },
   onSocketState: (connected) => {
-    if (!connected) return;
+    if (!connected) {
+      // An authenticated stream dropping may mean the app
+      // closed, so the health answer stops being trusted until
+      // the next refresh proves the app is answering. A drop
+      // from clearing the token needs no such mark: the token
+      // state already keeps navigations with the browser.
+      if (linkTokenKnown) { linkHealthSeq += 1; linkHealthCache.at = 0; }
+      return;
+    }
+    // The stream authenticated: the app is answering and it
+    // accepted this browser's token, which is a fresher health
+    // and token answer than either cache held.
+    noteTokenKnown(true);
+    linkHealthSeq += 1;
+    linkHealthCache = { at: Date.now(), ok: true, version: linkHealthCache.version };
     // The stream is up: fill any gap from while the worker was
     // asleep, and retry intercepted downloads that were waiting
     // for the app.
@@ -299,6 +412,17 @@ const linkClient = ThunderLink ? ThunderLink.createLinkClient({
     flushInterceptQueue();
   }
 }) : null;
+// A token saved or cleared in storage updates the flag at
+// once, including a clear after a 401 where the token was
+// never loaded into this worker and onAuthLost does not fire.
+if (ThunderLink) {
+  api.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes
+      || !Object.prototype.hasOwnProperty.call(changes, ThunderLink.LINK_TOKEN_KEY)) return;
+    const stored = changes[ThunderLink.LINK_TOKEN_KEY].newValue;
+    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token));
+  });
+}
 
 function linkJobsList() {
   // Bounded before it is broadcast or handed to the popup:
@@ -330,9 +454,11 @@ function broadcastLinkStatus() {
 async function refreshLinkHealth(force = false) {
   if (!linkClient) return { ok: false, version: "" };
   if (!force && Date.now() - linkHealthCache.at < 1500) return linkHealthCache;
+  const seq = ++linkHealthSeq;
   const health = await linkClient.health();
-  linkHealthCache = { at: Date.now(), ok: health.ok, version: health.version || "" };
-  return linkHealthCache;
+  const answer = { at: Date.now(), ok: health.ok, version: health.version || "" };
+  if (seq === linkHealthSeq) linkHealthCache = answer;
+  return answer;
 }
 // Recomputes the status the popup and panel show, from the
 // health answer and this browser's token: connected,
@@ -341,7 +467,7 @@ async function refreshLinkStatus({ force = false } = {}) {
   if (!linkClient) return linkStatusCache;
   const health = await refreshLinkHealth(force);
   const hasToken = await linkClient.hasToken();
-  linkTokenKnown = hasToken;
+  noteTokenKnown(hasToken);
   const next = ThunderLink.linkStatusFrom({
     healthOk: health.ok,
     hasToken,
@@ -354,7 +480,10 @@ async function refreshLinkStatus({ force = false } = {}) {
   return linkStatusCache;
 }
 async function refreshLinkJobs() {
-  if (!linkClient || !(await linkClient.hasToken())) return;
+  if (!linkClient) return;
+  const hasToken = await linkClient.hasToken();
+  noteTokenKnown(hasToken);
+  if (!hasToken) return;
   const result = await linkClient.listJobs();
   if (!result.ok) {
     if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
@@ -430,7 +559,7 @@ async function pairLink() {
   const result = await linkClient.pair();
   linkHealthCache.at = 0;
   if (result.ok) {
-    linkTokenKnown = true;
+    noteTokenKnown(true);
     await refreshLinkStatus({ force: true });
     void linkClient.connectEvents();
     void refreshLinkJobs();
@@ -468,14 +597,21 @@ function pollForOpenedApp() {
 // cause }) plus a path field. A pairing refusal runs nothing:
 // the reply names the refusal, the status stays
 // pairing-needed, and the next user tap offers pairing again.
-async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInitiated = false } = {}) {
+async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInitiated = false, pairingBudget = null } = {}) {
   const mappedProbe = ThunderLink ? ThunderLink.mapActionToLink(action, payload) : null;
   if (!linkClient || !mappedProbe) {
     return { ok: false, cause: "unsupported", error: "This action is not available in this build.", path: "link" };
   }
-  const health = await refreshLinkHealth();
+  // A work-starting action gets a fresh health check, never the
+  // cached one. Once a start is sent, a lost answer can only be
+  // reported as outcome-unknown, so the closed-app answer (and
+  // the browser fallback it earns) has to be settled here,
+  // before anything is sent. A cached "app is up" from before
+  // the app closed would send the start into a dead port and
+  // lose that fallback for no reason.
+  const health = await refreshLinkHealth(ThunderLink.startsWork(action));
   const hasToken = await linkClient.hasToken();
-  linkTokenKnown = hasToken;
+  noteTokenKnown(hasToken);
   const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true });
   if (path === "app-not-running") {
     void refreshLinkStatus({ force: true });
@@ -486,6 +622,13 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
     return { ok: false, cause: "pairing-needed", error: ThunderLink.LINK_STATUS_TEXT["pairing-needed"], path: "link" };
   }
   if (path === "pair-then-link") {
+    // A bulk run carries one pairing budget across its items, so
+    // a declined prompt is never shown again for the next item.
+    if (pairingBudget?.attempted) {
+      void refreshLinkStatus({ force: true });
+      return { ok: false, cause: "pairing-needed", error: ThunderLink.LINK_STATUS_TEXT["pairing-needed"], path: "link" };
+    }
+    if (pairingBudget) pairingBudget.attempted = true;
     const paired = await pairLink();
     if (!paired.ok) {
       return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
@@ -507,7 +650,8 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
     // again and retries once; an automatic action reports
     // pairing-needed so the status line asks for pairing
     // instead of popping an Allow dialog nobody asked for.
-    if (userInitiated) {
+    if (userInitiated && !pairingBudget?.attempted) {
+      if (pairingBudget) pairingBudget.attempted = true;
       const paired = await pairLink();
       if (!paired.ok) {
         return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
@@ -537,7 +681,7 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
 // a restart without waiting for the next download.
 if (linkClient) {
   linkClient.hasToken().then((hasToken) => {
-    linkTokenKnown = hasToken;
+    noteTokenKnown(hasToken);
     if (hasToken) void linkClient.connectEvents();
   }).catch(() => {});
 }
@@ -586,6 +730,12 @@ const SINGLE_FILE_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|
 // query param (?seq=, &seg=, range=) is a fragment, not the video.
 const SEGMENT_PATH = /(seg|segment|chunk|part)[-_ ]?\d+/i;
 const SEGMENT_QUERY = /(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i;
+function safePathname(candidate) {
+  try { return new URL(candidate).pathname; } catch (_) { return ""; }
+}
+function safeSearch(candidate) {
+  try { return new URL(candidate).search; } catch (_) { return ""; }
+}
 function isSingleFileUrl(candidate) {
   try {
     const parsed = new URL(candidate);
@@ -598,16 +748,16 @@ function isSingleFileUrl(candidate) {
   } catch (_) { return false; }
 }
 
-async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false }) {
+async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false, pairingBudget = null, quietNotice = false }) {
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
   async function browserFallbackDownload(candidate, fallbackName) {
     const downloaded = await browserDownload(candidate, fallbackName);
     if (!downloaded?.ok) {
-      recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR });
-      return { ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR };
+      if (!quietNotice) recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR });
+      return { ok: false, cause: "browser-download-failed", error: downloaded?.error || APP_NOT_CONNECTED_ERROR };
     }
-    recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: true, message: BROWSER_FALLBACK_MESSAGE });
+    if (!quietNotice) recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: true, message: BROWSER_FALLBACK_MESSAGE });
     return { ok: true, browserDownload: true, message: BROWSER_FALLBACK_MESSAGE };
   }
   function mayBrowserFallback(candidate) {
@@ -638,7 +788,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // A Download tap is a user action: if the app is running but
     // this browser is not paired yet, requestEngine pairs first
     // (the Allow prompt in the app) and then inspects.
-    const inspected = await requestEngine("video.inspect", { url, referer: pageUrl || "" }, 30000, { userInitiated: true });
+    const inspected = await requestEngine("video.inspect", { url, referer: pageUrl || "" }, 30000, { userInitiated: true, pairingBudget });
     if (!inspected?.ok) {
       // PR 2: the inspect failed because the app is not running,
       // not because the media is bad. A direct single file may
@@ -646,7 +796,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
       // error, so a manifest never falls back and a declined
       // pairing is never bypassed silently.
       if (inspected?.cause === "app-not-running" && mayBrowserFallback(url)) return browserFallbackDownload(url, name);
-      return { ok: false, error: engineErrorMessage(inspected?.error || "Could not inspect this media source."), detail: inspected?.detail || null };
+      return { ok: false, cause: inspected?.cause || null, error: engineErrorMessage(inspected?.error || "Could not inspect this media source."), detail: inspected?.detail || null };
     }
     variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
     const downloadable = variants.filter((item) => item?.downloadable && item?.url);
@@ -657,6 +807,15 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     }
   }
   const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
+  // The inspect alone does not prove a single file: a lone
+  // segment answers its probe as video/mp4, so a segment shaped
+  // URL the inspect picked is refused here, the same guard the
+  // popup applies. A chosen variant or an explicit Download
+  // anyway is the user overruling it, so those pass.
+  if (action === "download.start" && !selectedVariant && !forceDirect
+    && (parseGoogleVideoSegment(selected.url) || SEGMENT_PATH.test(safePathname(selected.url)) || SEGMENT_QUERY.test(safeSearch(selected.url)))) {
+    return { ok: false, cause: "segment", error: "This looks like a single chunk of a streamed video, not the whole file, so it was not downloaded." };
+  }
   const result = await requestEngine(action, {
     url: selected.url,
     // Slice 4: the master playlist URL, so the engine can re-resolve it
@@ -671,7 +830,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // downloading a finished file — the host routes it to the live
     // recorder, which keeps the partial as the recording.
     live: !!(selected.isLive || selected.is_live)
-  }, 30000, { userInitiated: true });
+  }, 30000, { userInitiated: true, pairingBudget });
   if (result?.ok) {
     // jobId lets the panel show live progress for this download:
     // the app reports download.progress events with the same
@@ -680,7 +839,8 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
       ? "Downloading " + selected.quality + " in ThunderLoad."
       : "Download started in ThunderLoad." };
   }
-  // PR 2: the app stopped between the inspect and the start. A direct
+  // The app closed between the inspect and the start, and the
+  // health check caught it before the start was sent. A direct
   // single-file start (download.start, never an HLS/DASH action,
   // kind Direct media, no selected variant) may fall back to the
   // browser; anything else keeps the error.
@@ -690,27 +850,62 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   if (result?.cause === "app-not-running" && action === "download.start" && mayBrowserFallback(selected.url)) {
     return browserFallbackDownload(selected.url, safeFilenameFromUrl(selected.url, name));
   }
-  return { ok: false, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
+  return { ok: false, cause: result?.cause || null, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
 }
 
-// Download interception: every browser download goes through
-// ThunderLoad instead of the browser. onCreated fires when the
-// download starts, before any bytes land, so cancel + erase + a
-// engine start swaps the app in with no partial file left behind.
-// Only a closed app hands the file back to the browser (see the
-// queue below); any other failure stops with a stored notice.
-// Own downloads (started
-// by this extension, e.g. the context-menu fallback) are never
-// intercepted — that would loop forever. Incognito and non-http(s)
-// downloads stay with the browser.
+// Download interception: browser downloads go through
+// ThunderLoad instead of the browser, where the app can repeat
+// the request on its own. Only a closed app hands the file back
+// to the browser (see the queue below); any other failure stops
+// with a stored notice. Own downloads (started by this
+// extension, e.g. the context-menu fallback) are never
+// intercepted, that would loop forever. Incognito, non-http(s)
+// and other extensions' downloads stay with the browser: another
+// extension may have started its download with a method or
+// headers of its own, and none of that is visible here.
+//
+// The decision runs at filename determination where the browser
+// offers it (Chrome). At onCreated the item carries the final
+// URL after redirects but no filename yet, so reading the name
+// there hands the app a URL-derived guess instead of the
+// server-provided Content-Disposition name. The determination
+// event carries both, and the download cannot complete until
+// the listener answers, so the checks below can run first and
+// the cancel lands before any file is finished. Bytes can still
+// arrive while the answer is held, they are discarded with the
+// cancelled download. Firefox has no determination event, so
+// there the decision runs at onCreated and the name is whatever
+// the item carries at that point, which can still be the
+// URL-derived one. That is a Firefox limit, not a choice.
+//
+// The app is handed the final URL, the address that actually
+// served the file, with the page referer and the session bundle
+// captured for that URL. Repeating the original address would
+// make the app re-walk a redirect chain that may need the
+// browser's cookies on the first hop, which the origin-pinned
+// session bundle would not send to the file's origin anyway.
+// The original address is kept on the queue entry for the
+// closed-app browser fallback, where repeating the user's own
+// GET is the faithful retry and can mint a fresh redirect.
 const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 let interceptEnabled = true;
+// The download decision waits for interceptReady, so the
+// default above only stands when storage cannot be read. The
+// Firefox navigation decision cannot wait, so it also checks
+// the loaded flag: a navigation in the first moments after a
+// worker start is left with the browser rather than cancelled
+// against a stored off setting nobody has read yet.
+let interceptSettingLoaded = false;
 const interceptReady = (api.storage?.local?.get({ [INTERCEPT_SETTING_KEY]: true }) || Promise.resolve({}))
-  .then((stored) => { interceptEnabled = stored?.[INTERCEPT_SETTING_KEY] !== false; })
+  .then((stored) => {
+    interceptEnabled = stored?.[INTERCEPT_SETTING_KEY] !== false;
+    interceptSettingLoaded = true;
+  })
   .catch(() => {});
 api.storage?.onChanged?.addListener((changes, area) => {
   if (area === "local" && changes && Object.prototype.hasOwnProperty.call(changes, INTERCEPT_SETTING_KEY)) {
     interceptEnabled = changes[INTERCEPT_SETTING_KEY].newValue !== false;
+    interceptSettingLoaded = true;
   }
 });
 function downloadsCancel(id) {
@@ -718,56 +913,347 @@ function downloadsCancel(id) {
   return new Promise((resolve) => { api.downloads.cancel(id, () => resolve()); });
 }
 function downloadsErase(id) {
-  if (globalThis.browser && typeof globalThis.browser.downloads?.erase === "function") return globalThis.browser.downloads.erase(id);
-  return new Promise((resolve) => { api.downloads.erase(id, () => resolve()); });
+  // Erase takes a query, not an id: passing the bare number
+  // quietly erases nothing and leaves the cancelled entry in
+  // the browser's download list.
+  if (globalThis.browser && typeof globalThis.browser.downloads?.erase === "function") return globalThis.browser.downloads.erase({ id });
+  return new Promise((resolve) => { api.downloads.erase({ id }, () => resolve()); });
+}
+function downloadsSearch(id) {
+  if (globalThis.browser && typeof globalThis.browser.downloads?.search === "function") return globalThis.browser.downloads.search({ id });
+  return new Promise((resolve) => { api.downloads.search({ id }, (items) => resolve(items || [])); });
 }
 function cleanDownloadFilename(name, fallback) {
   const cleaned = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").slice(0, 180);
   return cleaned || fallback;
 }
-async function interceptDownload(downloadItem) {
+function downloadFilename(item, url) {
+  const fromItem = String(item?.filename || "").split(/[\\/]/).pop() || "";
+  return cleanDownloadFilename(fromItem, safeFilenameFromUrl(url, "download.bin"));
+}
+function urlHasCredentials(url) {
+  try {
+    const parsed = new URL(url);
+    return !!(parsed.username || parsed.password);
+  } catch (_) { return false; }
+}
+function urlWithoutCredentials(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  } catch (_) { return String(url || ""); }
+}
+
+// Requests the app cannot repeat: a non-GET method carries a
+// body and an Authorization header carries a credential, and
+// the downloads API exposes neither. The only place either is
+// visible is the request itself, so navigation requests are
+// observed as they are sent and the ones that need their
+// original request are remembered by URL for a few minutes,
+// long enough for a slow server to answer and turn the request
+// into a download. Only the method and the header names are
+// read, never a header value, and nothing here is stored or
+// sent anywhere. A redirect hop of a remembered request is
+// remembered too, so a form submission that redirects to the
+// file still matches the download it becomes. Matching is by
+// URL, so a plain GET of an address that was submitted to
+// minutes earlier is left with the browser as well; that is
+// the safe direction, the file still downloads, and the notice
+// says why. What this cannot see stays a limit: a download
+// another extension started through the downloads API never
+// crosses webRequest (those are skipped by byExtensionId), a
+// custom header a service worker or another extension added is
+// not recognised, and a worker restart between the request and
+// the download forgets the observation. Sign-in challenges are
+// observed separately below: the browser answers a challenge
+// below webRequest, so the credentials the user types never
+// appear here, but the challenge itself does, and the
+// challenged address is remembered the same way. Credentials
+// carried in the download address itself are visible and are
+// checked at the decision as well.
+const ORIGINAL_REQUEST_TTL_MS = 10 * 60 * 1000;
+const ORIGINAL_REQUEST_MAX = 200;
+const originalRequestUrls = new Map();
+const originalRequestIds = new Map();
+function rememberOriginalRequest(url, requestId, authChallenged = false) {
+  const now = Date.now();
+  for (const [key, entry] of originalRequestUrls) {
+    if (now - entry.at >= ORIGINAL_REQUEST_TTL_MS) originalRequestUrls.delete(key);
+  }
+  const key = url ? urlWithoutCredentials(url) : "";
+  const existing = key ? originalRequestUrls.get(key) : null;
+  if (key && !existing) {
+    while (originalRequestUrls.size >= ORIGINAL_REQUEST_MAX) {
+      const oldest = originalRequestUrls.keys().next().value;
+      if (oldest === undefined) break;
+      originalRequestUrls.delete(oldest);
+    }
+  }
+  // The sign-in flag survives a later plain re-observation of
+  // the same address, so the stored notice can still name the
+  // reason the browser kept the download.
+  if (key) {
+    originalRequestUrls.set(key, { at: now, auth: authChallenged || existing?.auth === true });
+  }
+  if (requestId) {
+    while (originalRequestIds.size >= ORIGINAL_REQUEST_MAX) {
+      const oldest = originalRequestIds.keys().next().value;
+      if (oldest === undefined) break;
+      originalRequestIds.delete(oldest);
+    }
+    originalRequestIds.set(requestId, now);
+  }
+}
+function needsOriginalRequest(url, finalUrl) {
+  const now = Date.now();
+  for (const candidate of [url, finalUrl]) {
+    if (!candidate) continue;
+    const entry = originalRequestUrls.get(urlWithoutCredentials(candidate));
+    if (entry && now - entry.at < ORIGINAL_REQUEST_TTL_MS) return true;
+  }
+  return false;
+}
+function wasAuthChallenged(url, finalUrl) {
+  const now = Date.now();
+  for (const candidate of [url, finalUrl]) {
+    if (!candidate) continue;
+    const entry = originalRequestUrls.get(urlWithoutCredentials(candidate));
+    if (entry?.auth && now - entry.at < ORIGINAL_REQUEST_TTL_MS) return true;
+  }
+  return false;
+}
+if (api.webRequest?.onSendHeaders) {
+  try {
+    api.webRequest.onSendHeaders.addListener((details) => {
+      try {
+        const headerNames = (details.requestHeaders || []).map((header) => header.name);
+        const needsOriginal = ThunderLink
+          ? ThunderLink.requestNeedsOriginalRequest(details.method, headerNames)
+          : String(details.method || "GET").toUpperCase() !== "GET";
+        if (needsOriginal || originalRequestIds.has(details.requestId)) {
+          rememberOriginalRequest(details.url, details.requestId);
+        }
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] }, ["requestHeaders"]);
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+// A sign-in challenge (401 or 407) means the request needs
+// credentials only the browser holds: typed into its prompt,
+// saved in its password store, or supplied for a proxy. The
+// app has none of them, so the challenged address is
+// remembered like any other request it cannot repeat, and a
+// matching download stays with the browser instead of being
+// cancelled here and failing with 401 in the app. This
+// listener only observes: it is registered without a blocking
+// option, so it cannot supply credentials or cancel the
+// challenge in either browser, and it reads only the address
+// and the request id. Firefox reuses the request id when the
+// authenticated request restarts and Chrome assigns a new one,
+// so a redirect hop after a challenge is matched by the
+// remembered address as well as by id, in onBeforeRedirect
+// below. Where the decision runs before the request is sent
+// (the Firefox media-navigation path), a first challenge on
+// that navigation is still unseen when the decision is made;
+// the observation helps there only when an earlier challenge
+// for the same address is already remembered. Where the
+// decision runs after the response arrives, as it does for a
+// browser download, the challenge has already been observed.
+if (api.webRequest?.onAuthRequired) {
+  try {
+    api.webRequest.onAuthRequired.addListener((details) => {
+      try {
+        rememberOriginalRequest(details.url, details.requestId, true);
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+if (api.webRequest?.onBeforeRedirect) {
+  try {
+    api.webRequest.onBeforeRedirect.addListener((details) => {
+      try {
+        if (originalRequestIds.has(details.requestId) || needsOriginalRequest(details.url, "")) {
+          rememberOriginalRequest(details.redirectUrl, details.requestId, wasAuthChallenged(details.url, ""));
+        }
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+for (const eventName of ["onCompleted", "onErrorOccurred"]) {
+  if (!api.webRequest?.[eventName]) continue;
+  try {
+    api.webRequest[eventName].addListener((details) => {
+      originalRequestIds.delete(details.requestId);
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+
+const INTERCEPT_SKIPPED_MESSAGE = "Download started in the browser. This download needs the original browser request, so ThunderLoad cannot repeat it in the app.";
+const INTERCEPT_AUTH_SKIPPED_MESSAGE = "Download started in the browser. This download needed sign-in credentials, so ThunderLoad cannot repeat it in the app.";
+function recordInterceptSkipped(url, filename, message = INTERCEPT_SKIPPED_MESSAGE) {
+  recordDownloadNotice({
+    kind: "intercept-skipped",
+    url: urlWithoutCredentials(url),
+    filename,
+    ok: true,
+    message
+  });
+}
+
+// One download, one decision. answer is the filename suggestion
+// callback where the browser offers one and a no-op otherwise;
+// every path answers exactly once, and a download the browser
+// keeps is answered as soon as the decision is made.
+//
+// The decision holds the download while it runs: Chrome waits
+// for the filename suggestion, so a storage or downloads call
+// that never settles would hold the download with it. The
+// watchdog bounds the whole decision and answers with no
+// suggestion on expiry, leaving the download with the browser.
+// Expiry is checked after every await and before queueing, and
+// queueing and answering happen in one synchronous step, so a
+// download answered by the watchdog is never also queued. If
+// expiry lands after the cancel was issued and the cancel
+// still takes effect, the browser copy is interrupted and
+// nothing is queued; that download waits for the user to retry
+// it, which is the same outcome as the held download it
+// replaces, without the hold. A cancel that never takes
+// effect leaves the browser to finish the file, and no
+// duplicate is queued either way.
+const TAKEOVER_DEADLINE_MS = 5000;
+const handledDownloadIds = new Set();
+async function takeOverDownload(downloadItem, rawAnswer) {
+  const decision = { answered: false, expired: false };
+  const answer = (suggestion) => {
+    if (decision.answered) return;
+    decision.answered = true;
+    rawAnswer(suggestion);
+  };
+  const watchdog = setTimeout(() => {
+    decision.expired = true;
+    answer();
+  }, TAKEOVER_DEADLINE_MS);
+  try {
+    await decideDownload(downloadItem, answer, decision);
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+async function decideDownload(downloadItem, answer, decision) {
+  if (!downloadItem || typeof downloadItem.id !== "number") { answer(); return; }
+  if (handledDownloadIds.has(downloadItem.id)) { answer(); return; }
+  handledDownloadIds.add(downloadItem.id);
+  while (handledDownloadIds.size > 500) {
+    handledDownloadIds.delete(handledDownloadIds.values().next().value);
+  }
+  // This download was started by the extension itself
+  // (browserDownload marks every URL it starts), so it must
+  // never be re-intercepted. The mark is consumed here,
+  // one-shot, and its filename is suggested back so the name
+  // the download was started under survives determination.
+  const ownMark = takeFallbackMark(downloadItem.url);
+  if (ownMark) {
+    answer(ownMark.filename
+      ? { filename: ownMark.filename, conflictAction: "uniquify" }
+      : undefined);
+    return;
+  }
+  if (downloadItem.byExtensionId) { answer(); return; }
+  if (!/^https?:\/\//i.test(downloadItem.url || "")) { answer(); return; }
+  if (downloadItem.state === "complete" || downloadItem.incognito) { answer(); return; }
   await interceptReady;
-  if (!interceptEnabled) return;
-  if (!downloadItem || typeof downloadItem.id !== "number") return;
-  // This download was started by the extension itself (browserDownload
-  // marks every URL it starts), so it must never be re-intercepted.
-  // The mark is consumed here, one-shot; the byExtensionId check
-  // below is only the second line of defence.
-  if (fallbackUrls.has(downloadItem.url)) { fallbackUrls.delete(downloadItem.url); return; }
-  if (downloadItem.byExtensionId && downloadItem.byExtensionId === api.runtime.id) return;
-  if (!/^https?:\/\//i.test(downloadItem.url || "")) return;
-  if (downloadItem.state === "complete") return;
-  if (downloadItem.incognito) return;
+  if (decision.expired) return;
+  if (!interceptEnabled) { answer(); return; }
   // Interception only takes a download over when this browser
   // is paired: an automatic action must never pop the Allow
   // dialog, and an unpaired browser keeps its own downloads.
-  if (!(linkClient && await linkClient.hasToken())) return;
-  const fromItem = String(downloadItem.filename || "").split(/[\\/]/).pop() || "";
-  const filename = cleanDownloadFilename(fromItem, safeFilenameFromUrl(downloadItem.url, "download.bin"));
-  try { await downloadsCancel(downloadItem.id); } catch (_) { /* Already finished or gone. */ }
+  // The wait is bounded because the browser is holding the
+  // download's completion on the answer; a token read that
+  // never settles leaves the download with the browser.
+  const paired = linkClient
+    ? await Promise.race([
+      linkClient.hasToken().catch(() => false),
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+    ])
+    : false;
+  if (decision.expired) return;
+  if (!paired) { answer(); return; }
+  const originalUrl = downloadItem.url;
+  const finalUrl = /^https?:\/\//i.test(downloadItem.finalUrl || "")
+    ? downloadItem.finalUrl
+    : originalUrl;
+  const filename = downloadFilename(downloadItem, finalUrl);
+  const signIn = wasAuthChallenged(originalUrl, finalUrl)
+    || urlHasCredentials(originalUrl) || urlHasCredentials(finalUrl);
+  if (needsOriginalRequest(originalUrl, finalUrl) || signIn) {
+    recordInterceptSkipped(originalUrl, filename,
+      signIn ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
+    answer();
+    return;
+  }
+  // The user may have cancelled while the checks ran, or a
+  // small file may already be finished on the onCreated path.
+  // Either way the browser's outcome stands and nothing is
+  // queued on top of it.
+  const before = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (decision.expired) return;
+  if (!before || before.state !== "in_progress") { answer(); return; }
+  try { await downloadsCancel(downloadItem.id); } catch (_) { /* Checked again below. */ }
+  if (decision.expired) return;
+  const after = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (decision.expired) return;
+  if (!after || after.state !== "interrupted") {
+    // The cancel did not take, so the browser still owns this
+    // download. Queueing it as well would download it twice.
+    answer();
+    return;
+  }
+  // The handoff is queued, not fire-and-forget: if the app is
+  // down the download waits for it instead of being silently
+  // dropped.
+  queueIntercept(finalUrl, filename, downloadItem.referrer || "", originalUrl);
+  answer();
+  // Erase runs after the answer: while filename determination
+  // is still held open the browser keeps the entry, and the
+  // erase quietly does nothing.
   try { await downloadsErase(downloadItem.id); } catch (_) { /* History entry already gone. */ }
-  // Slice 6: the handoff is queued, not fire-and-forget: if the
-  // app is down the download waits for it instead of being
-  // silently dropped.
-  queueIntercept(downloadItem.url, filename, downloadItem.referrer || "");
 }
-if (api.downloads?.onCreated) {
-  api.downloads.onCreated.addListener((downloadItem) => { interceptDownload(downloadItem).catch(() => {}); });
+if (api.downloads?.onDeterminingFilename) {
+  api.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    let answered = false;
+    const answer = (suggestion) => {
+      if (answered) return;
+      answered = true;
+      try { suggest(suggestion); } catch (_) {
+        try { suggest(); } catch (_) { /* The browser names it. */ }
+      }
+    };
+    takeOverDownload(downloadItem, answer).catch(() => answer());
+    return true;
+  });
+} else if (api.downloads?.onCreated) {
+  api.downloads.onCreated.addListener((downloadItem) => {
+    takeOverDownload(downloadItem, () => {}).catch(() => {});
+  });
 }
 
 // Slice 6: interception transport. An intercepted download is
-// QUEUED (dedupe by URL, in-flight guard, entry removed before
-// any fallback). Only an app that is not running earns retries
+// QUEUED under its own entry id, never deduped by URL: a second
+// download of the same address while the first is still waiting
+// is a second download the user asked for, under the same name
+// or a different one, and dropping it would lose it silently.
+// Only an app that is not running earns retries
 // (5s, 15s, 30s) and then the browser download exactly once as
 // the last resort. Pairing needed, an engine error, or an
 // outcome the app may already have accepted stops at once with
 // a stored notice, never a browser copy. That "exactly once"
 // used to rest only on
-// interceptDownload's byExtensionId check, but a failed engine
+// the byExtensionId check, but a failed engine
 // download was observed looping back into the queue and downloading
 // in the browser again and again, so browserDownload marks its
-// URL in fallbackUrls before starting the download, and
-// interceptDownload skips a marked URL one-shot. The mark is the
+// URL in fallbackUrls before starting the download, and the
+// interceptor skips a marked URL one-shot. The mark is the
 // guarantee; byExtensionId is only the second line of defence. The
 // queue is flushed when the event stream reconnects and every
 // 30 s, so a download intercepted while the desktop app was
@@ -778,12 +1264,18 @@ const interceptQueue = new Map();
 // in-memory Map would silently drop a download intercepted while the
 // desktop app was down the moment the worker was killed — the exact
 // loss this queue exists to prevent. Only the resumable fields are
-// stored (url, filename, referer, attempts); timers and the in-flight
+// stored (id, url, originalUrl, filename, referer, attempts);
+// timers and the in-flight
 // flag are rebuilt on rehydrate, and a rehydrated entry retries at
 // once instead of waiting for its next delay.
 const INTERCEPT_QUEUE_KEY = "thunderload.interceptQueue.v1";
+let interceptSeq = 0;
+function nextInterceptId() {
+  interceptSeq += 1;
+  return Date.now() + "-" + interceptSeq;
+}
 function persistInterceptQueue() {
-  const saved = Array.from(interceptQueue.values()).map((entry) => ({ url: entry.url, filename: entry.filename, referer: entry.referer, attempts: entry.attempts }));
+  const saved = Array.from(interceptQueue.values()).map((entry) => ({ id: entry.id, url: entry.url, originalUrl: entry.originalUrl || entry.url, filename: entry.filename, referer: entry.referer, attempts: entry.attempts }));
   api.storage?.local?.set({ [INTERCEPT_QUEUE_KEY]: saved }).catch(() => {});
 }
 function pendingIntercepts() {
@@ -827,7 +1319,7 @@ async function tryIntercept(entry) {
   // removed by another invocation — the entry object still exists in
   // the timer's closure, so without this check a stale run would start
   // a second fallback download for an entry that is already gone.
-  if (!interceptQueue.has(entry.url)) return;
+  if (interceptQueue.get(entry.id) !== entry) return;
   if (entry.inFlight) return;
   entry.inFlight = true;
   // Automatic action: requestEngine uses the link when paired
@@ -848,7 +1340,7 @@ async function tryIntercept(entry) {
       clearDownloadNotice();
     }
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
     return;
   }
@@ -860,7 +1352,7 @@ async function tryIntercept(entry) {
     // answer was lost. The stored notice is what the popup and
     // panel show on open.
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
     if (started?.cause === "outcome-unknown") {
       recordDownloadNotice({ kind: "intercept-unknown", url: entry.url, filename: entry.filename, ok: false, error: started.error });
@@ -874,9 +1366,12 @@ async function tryIntercept(entry) {
     // No retry timer may survive the entry: a pending timer firing
     // later would re-run this branch and start a second fallback.
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
-    const downloaded = await browserDownload(entry.url, entry.filename);
+    // The browser fallback repeats the address the user
+    // originally asked for, not the final URL the app was
+    // handed, so a redirect can be walked again from the start.
+    const downloaded = await browserDownload(entry.originalUrl || entry.url, entry.filename);
     if (downloaded?.ok) {
       recordDownloadNotice({ kind: "intercept-fallback", url: entry.url, filename: entry.filename, ok: true, message: BROWSER_FALLBACK_MESSAGE });
     } else {
@@ -890,10 +1385,9 @@ async function tryIntercept(entry) {
   clearTimeout(entry.timer);
   entry.timer = setTimeout(() => { tryIntercept(entry).catch(() => {}); }, INTERCEPT_RETRY_DELAYS_MS[entry.attempts - 1]);
 }
-function queueIntercept(url, filename, referer) {
-  if (interceptQueue.has(url)) return;
-  const entry = { url, filename, referer, attempts: 0, timer: null, inFlight: false };
-  interceptQueue.set(url, entry);
+function queueIntercept(url, filename, referer, originalUrl) {
+  const entry = { id: nextInterceptId(), url, originalUrl: originalUrl || url, filename, referer, attempts: 0, timer: null, inFlight: false };
+  interceptQueue.set(entry.id, entry);
   persistInterceptQueue();
   tryIntercept(entry).catch(() => {});
 }
@@ -909,13 +1403,22 @@ if (typeof api.alarms?.create === "function" && typeof api.alarms?.onAlarm?.addL
   api.alarms.onAlarm.addListener((alarm) => {
     if (alarm?.name !== INTERCEPT_FLUSH_ALARM) return;
     flushInterceptQueue();
+    resumeDownloadAll();
     // The worker may have slept through the socket's death; the
     // 30 s alarm is the heartbeat that reconnects it while a
-    // pairing exists.
+    // pairing exists. On Firefox it also keeps the health and
+    // token answer the navigation decision trusts current, so
+    // an app opened or closed since the last click is known
+    // before the next one.
     if (linkClient && linkTokenKnown) void linkClient.connectEvents();
+    if (IS_FIREFOX) void refreshLinkStatus({ force: true });
   });
 } else {
-  setInterval(() => { flushInterceptQueue(); }, 30000);
+  setInterval(() => {
+    flushInterceptQueue();
+    resumeDownloadAll();
+    if (IS_FIREFOX) void refreshLinkStatus({ force: true });
+  }, 30000);
 }
 // Rehydrate the queue after a worker restart (see above): entries
 // recorded before the restart retry at once — the desktop app may
@@ -925,39 +1428,348 @@ api.storage?.local?.get(INTERCEPT_QUEUE_KEY)
   .then((stored) => {
     const saved = Array.isArray(stored?.[INTERCEPT_QUEUE_KEY]) ? stored[INTERCEPT_QUEUE_KEY] : [];
     for (const item of saved) {
-      if (!item?.url || interceptQueue.has(item.url)) continue;
-      interceptQueue.set(item.url, { url: item.url, filename: item.filename || safeFilenameFromUrl(item.url, "download.bin"), referer: item.referer || "", attempts: typeof item.attempts === "number" ? item.attempts : 0, timer: null, inFlight: false });
+      if (!item?.url) continue;
+      // Entries saved before ids existed get one here; a saved
+      // id that collides with a live entry is replaced, so two
+      // waiting downloads never share an entry.
+      const id = item.id && !interceptQueue.has(item.id) ? item.id : nextInterceptId();
+      interceptQueue.set(id, { id, url: item.url, originalUrl: item.originalUrl || item.url, filename: item.filename || safeFilenameFromUrl(item.url, "download.bin"), referer: item.referer || "", attempts: typeof item.attempts === "number" ? item.attempts : 0, timer: null, inFlight: false });
     }
     if (interceptQueue.size) flushInterceptQueue();
   })
   .catch(() => {});
 
-// Slice 6: Firefox blocking build. Firefox supports blocking
-// webRequest; Chrome MV3 does not. On Firefox only, a NAVIGATION to
-// a direct media file (link click, address bar, open in new tab) is
-// cancelled and handed to the intercept queue, so the desktop engine
-// takes the download over. Playlists (.m3u8/.mpd), segments and media
-// fetches are never blocked — cancelling those would break playback.
-// Guarded by runtime.getBrowserInfo, a Firefox-only API: the
-// `browser` namespace alone is NOT a Firefox signal anymore, since
-// Chrome 148 exposes every extension API under `browser` too
-// (developer.chrome.com/docs/extensions/develop/concepts/browser-namespace),
-// so the old `typeof browser !== "undefined"` check ran this path on
-// Chrome as well — and Chrome throws for a blocking listener because
-// the Chrome manifest does not request webRequestBlocking. The
-// registration is wrapped in try/catch as well, so a permission error
-// can never kill the service worker at startup again.
-const IS_FIREFOX = typeof globalThis.browser?.runtime?.getBrowserInfo === "function";
-const MEDIA_FILE_NAV_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+// Download All runs here, not in the popup: the popup hands over
+// the listed items and can close at once, and the run keeps
+// starting items one at a time. The run is persisted as it goes,
+// so a worker restart resumes the items that had not started.
+// The item that was starting when the worker died is not retried:
+// the app may already have accepted it, so it is counted failed
+// with that said plainly. Progress and the final summary reach
+// the popup over DOWNLOAD_ALL_CHANGED and GET_ACTIVE_SOURCES, and
+// the summary is stored as the last download notice, so reopening
+// the popup after the run shows how it ended. Started jobs show
+// in the popup job list like any other download.
+const DOWNLOAD_ALL_KEY = "thunderload.downloadAll.v1";
+let downloadAllRun = null;
+let downloadAllRunning = false;
+function downloadAllProblemLines(run) {
+  // Failed items, plus the settled rows that carry their own
+  // reason (skipped, or over the run limit). The not-started
+  // tail of a pairing stop has no per-item reason; the stop
+  // reason and the summary count cover it.
+  return run.items
+    .filter((item) => item.state === "failed"
+      || ((item.state === "skipped" || item.state === "not-started") && item.error))
+    .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download."));
+}
+function publicDownloadAllRun() {
+  if (!downloadAllRun || !ThunderLink) return null;
+  const counts = ThunderLink.summarizeDownloadAll(downloadAllRun);
+  return {
+    id: downloadAllRun.id,
+    pageUrl: downloadAllRun.pageUrl,
+    running: downloadAllRunning,
+    finishedAt: downloadAllRun.finishedAt || null,
+    summary: ThunderLink.downloadAllSummaryText(downloadAllRun),
+    stopReason: downloadAllRun.stopReason || null,
+    persistError: downloadAllRun.persistError || null,
+    failures: downloadAllProblemLines(downloadAllRun),
+    ...counts
+  };
+}
+// Saves the run and waits for the write. Callers await this
+// before replying that a run was taken, before sending a start,
+// and before launching a resumed run, so the stored copy is
+// never behind a start the app may already have accepted. The
+// write is a plain storage call that never waits on the run, so
+// awaiting it cannot deadlock the loop; it only costs the write
+// itself. A failed write does not stop the run in this worker,
+// but it is kept on the run and named in the summary instead of
+// being swallowed, since a worker restart would then lose the
+// items that had not started. The stored copy never carries the
+// error: it describes this worker's last write, and a copy that
+// landed is by definition saved.
+async function persistDownloadAllRun() {
+  const run = downloadAllRun;
+  if (!run) return false;
+  const snapshot = {
+    ...run,
+    items: run.items.map((item) => ({ ...item })),
+    persistError: null
+  };
+  try {
+    if (typeof api.storage?.local?.set !== "function") throw new Error("storage unavailable");
+    await api.storage.local.set({ [DOWNLOAD_ALL_KEY]: snapshot });
+    run.persistError = null;
+    return true;
+  } catch (_) {
+    run.persistError = "Download all progress could not be saved. If the browser restarts, the items that have not started may be lost.";
+    return false;
+  }
+}
+function broadcastDownloadAll() {
+  api.runtime.sendMessage({ type: "DOWNLOAD_ALL_CHANGED", run: publicDownloadAllRun() }).catch(() => {});
+}
+async function startYtDlpDownload(message, { pairingBudget = null } = {}) {
+  const result = await requestEngine("ytdlp.download", {
+    url: message.pageUrl, formatSelector: message.formatSelector,
+    filename: message.filename, referer: message.pageUrl
+  }, 30000, { userInitiated: true, pairingBudget });
+  const jobId = result?.ok ? (result.data?.jobId || null) : null;
+  if (jobId) {
+    if (typeof message.tabId === "number") jobTabById.set(jobId, message.tabId);
+    jobUrlById.set(jobId, message.pageUrl || "");
+    clearDownloadNotice();
+  }
+  return result?.ok
+    ? { ok: true, jobId, path: result.path || "link", message: result.message || "Download started in ThunderLoad." }
+    : { ok: false, cause: result?.cause || null, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
+}
+async function runDownloadAllItems(run) {
+  const pairingBudget = { attempted: run.pairingAttempted === true };
+  for (const item of run.items) {
+    if (item.state !== "pending") continue;
+    item.state = "starting";
+    await persistDownloadAllRun();
+    broadcastDownloadAll();
+    let result;
+    try {
+      result = item.type === "ytdlp"
+        ? await startYtDlpDownload({
+          pageUrl: run.pageUrl, formatSelector: item.formatSelector,
+          filename: item.filename, tabId: run.tabId
+        }, { pairingBudget })
+        : await quickDownloadMedia({
+          url: item.url, kind: item.kind, pageUrl: run.pageUrl,
+          pairingBudget, quietNotice: true
+        });
+    } catch (error) {
+      result = { ok: false, error: error?.message || String(error) };
+    }
+    run.pairingAttempted = pairingBudget.attempted;
+    if (result?.ok && result.browserDownload) {
+      item.state = "browser";
+    } else if (result?.ok) {
+      item.state = "started";
+      if (result.jobId) {
+        if (typeof run.tabId === "number") jobTabById.set(result.jobId, run.tabId);
+        jobUrlById.set(result.jobId, item.url || run.pageUrl || "");
+        clearDownloadNotice();
+      }
+    } else {
+      item.state = "failed";
+      item.error = result?.error || "Could not start this download.";
+      if (result?.detail) item.error += " (" + result.detail + ")";
+      // One pairing attempt per run: a refusal, or pairing still
+      // needed after the attempt, ends the run instead of
+      // prompting again for every remaining item. The rest are
+      // counted not started, never silently dropped. A closed
+      // app does not end the run: single files still fall back
+      // to the browser per item, the same as the panel.
+      if (typeof result?.cause === "string" && result.cause.startsWith("pairing")) {
+        run.stopReason = item.error;
+        for (const rest of run.items) {
+          if (rest.state === "pending") rest.state = "not-started";
+        }
+      }
+    }
+    await persistDownloadAllRun();
+    broadcastDownloadAll();
+  }
+  run.finishedAt = Date.now();
+  // The running flag drops only after the final save lands, so
+  // a new run cannot start and save over this one mid-write.
+  await persistDownloadAllRun();
+  downloadAllRunning = false;
+  const counts = ThunderLink.summarizeDownloadAll(run);
+  const summary = ThunderLink.downloadAllSummaryText(run);
+  const failures = downloadAllProblemLines(run);
+  recordDownloadNotice({
+    kind: "download-all", tabId: run.tabId, url: run.pageUrl,
+    ok: counts.failed === 0 && counts.notStarted === 0 && !run.persistError,
+    message: summary, error: summary,
+    detail: failures.length ? failures.join(" · ") : null
+  });
+  broadcastDownloadAll();
+}
+// The caller has already saved the run and set the running
+// flag, so a second start or resume arriving during that save
+// sees the run as taken instead of launching it twice.
+function launchDownloadAll(run) {
+  downloadAllRunning = true;
+  broadcastDownloadAll();
+  runDownloadAllItems(run).catch(() => {
+    downloadAllRunning = false;
+    broadcastDownloadAll();
+  });
+}
+async function startDownloadAll(message) {
+  await downloadAllReady;
+  // A stored run from before a worker restart gets its resume
+  // first, so a fast tap cannot overwrite items that had not
+  // started yet. The resume only launches; it does not wait for
+  // the run to finish.
+  await resumeDownloadAll();
+  if (!ThunderLink) return { ok: false, error: "This action is not available in this build." };
+  if (downloadAllRunning) {
+    return { ok: false, alreadyRunning: true, error: "Download all is already running.", run: publicDownloadAllRun() };
+  }
+  const pageUrl = typeof message.pageUrl === "string" ? message.pageUrl : "";
+  // Sniffed sources are capped per tab and the yt-dlp card sits
+  // on top of that list, so the run limit is one past the source
+  // cap: a full popup plan runs whole. Anything past the limit,
+  // and anything that cannot run as planned, stays in the run
+  // as a counted row with its reason instead of vanishing here.
+  const prepared = ThunderLink.prepareDownloadAllItems(message.items, MAX_SOURCES_PER_TAB + 1);
+  // The popup already deduped its list; doing it again here keeps
+  // the counts honest whatever list a caller hands over.
+  const plan = ThunderLink.dedupeDownloadAllItems(prepared);
+  if (!plan.items.length) return { ok: false, error: "Nothing to download." };
+  downloadAllRun = {
+    id: Date.now(),
+    pageUrl,
+    tabId: typeof message.tabId === "number" ? message.tabId : null,
+    items: plan.items,
+    skippedDuplicates: plan.skippedDuplicates
+      + (Number.isFinite(message.skippedDuplicates) ? Math.max(0, Math.floor(message.skippedDuplicates)) : 0),
+    skipped: Number.isFinite(message.skipped) ? Math.max(0, Math.floor(message.skipped)) : 0,
+    pairingAttempted: false,
+    stopReason: null,
+    persistError: null,
+    finishedAt: null
+  };
+  downloadAllRunning = true;
+  await persistDownloadAllRun();
+  launchDownloadAll(downloadAllRun);
+  return { ok: true, run: publicDownloadAllRun() };
+}
+// Resume after a worker restart. Nobody is watching a resumed
+// run, so it never pairs: the pairing budget is marked spent
+// and saved before the run launches, whatever the app and token
+// look like at this moment. That one mark covers every way
+// pairing could otherwise appear mid-run. A revoked token earns
+// a pairing-needed answer instead of a fresh Allow prompt, and
+// an app that was closed at resume and opens later, unpaired,
+// stops the remaining items as not started instead of prompting
+// then. A closed app still runs the whole list, so single files
+// keep their browser fallback and the rest fail with the
+// app-closed reason.
+async function resumeDownloadAll() {
+  await downloadAllReady;
+  const run = downloadAllRun;
+  if (!run || downloadAllRunning || run.finishedAt) return;
+  downloadAllRunning = true;
+  for (const item of run.items) {
+    if (item.state === "starting") {
+      item.state = "failed";
+      item.error = "The ThunderLoad app did not confirm this download. It may have already started it, so check the app before trying again.";
+    }
+  }
+  if (!run.items.some((item) => item.state === "pending")) {
+    // Every item settled but the finish stamp never landed.
+    run.finishedAt = Date.now();
+    await persistDownloadAllRun();
+    downloadAllRunning = false;
+    broadcastDownloadAll();
+    return;
+  }
+  run.pairingAttempted = true;
+  await persistDownloadAllRun();
+  launchDownloadAll(run);
+}
+const downloadAllReady = (async () => {
+  try {
+    const stored = await api.storage?.local?.get(DOWNLOAD_ALL_KEY);
+    const saved = stored?.[DOWNLOAD_ALL_KEY];
+    if (saved && Array.isArray(saved.items)) downloadAllRun = saved;
+  } catch (_) { /* No saved run to resume. */ }
+  if (downloadAllRun && !downloadAllRun.finishedAt) void resumeDownloadAll();
+})();
+
+// Firefox supports blocking webRequest; Chrome MV3 does not,
+// and the Chrome manifest does not request webRequestBlocking,
+// so this listener registers on Firefox only and the
+// registration is wrapped so a permission error can never kill
+// the worker at startup.
+//
+// Only a main-frame navigation to a direct media file (link
+// click, address bar, open in new tab) is cancelled and handed
+// to the intercept queue. A sub-frame loading a media file is
+// an embedded player, not a download the user asked for, so it
+// is never cancelled or queued; found media still offers it in
+// the panel and popup. Playlists, segments and media fetches
+// are not media files here either, since cancelling those
+// would break playback.
+//
+// The listener answers synchronously from state this worker
+// already holds, so the decision in link.js leaves anything
+// not yet known with the browser: the intercept setting or the
+// token not loaded yet, no pairing, or the app not known to be
+// answering. That last one is where this differs from Chrome
+// interception, which acts on a download the browser already
+// started and queues it for a closed app to retry and then
+// fall back. Here nothing has started, so cancelling while
+// the app is closed would only trade an immediate browser
+// download for that retry wait. Health and token state are
+// primed below, refreshed on the 30 s alarm, updated on every
+// token save or clear, and refreshed again after a media
+// navigation that had to be left on a stale answer, so the
+// next click decides on a current one. A token the app has
+// revoked without this browser hearing a 401 yet can still be
+// cancelled into the queue once; the queue then stops on
+// pairing-needed with a stored notice and the cleared token
+// keeps later navigations with the browser.
+//
+// A submission, a remembered Authorization header, a
+// remembered sign-in challenge, or credentials in the address
+// keep the navigation with the browser, the same marks the
+// download decision checks. This decision runs before the
+// request is sent, so a sign-in challenge or an Authorization
+// header on this very navigation is not visible yet; only an
+// earlier request to the same address, remembered from its
+// challenge or its headers, keeps it with the browser. A first
+// typed sign-in on a media navigation can therefore still be
+// taken over here and fail in the app. That is a Firefox limit
+// of deciding before the request is sent; the download
+// decision does not have it, because there the challenge
+// comes first.
 if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
+  void refreshLinkStatus({ force: true });
+  let lastHealthRefreshAt = Date.now();
   try {
     api.webRequest.onBeforeRequest.addListener((details) => {
-      if (!interceptEnabled || !linkTokenKnown) return {};
-      if (!/^https?:\/\//i.test(details.url || "")) return {};
-      if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
-      queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
-      return { cancel: true };
-    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] }, ["blocking"]);
+      const healthAgeMs = linkHealthCache.at ? Date.now() - linkHealthCache.at : Infinity;
+      const decision = ThunderLink ? ThunderLink.mediaNavigationDecision({
+        type: details.type,
+        url: details.url,
+        method: details.method,
+        interceptEnabled,
+        interceptSettingLoaded,
+        tokenKnown: linkTokenKnown,
+        tokenLoaded: linkTokenLoaded,
+        healthOk: linkHealthCache.ok,
+        healthAgeMs,
+        needsOriginalRequest: needsOriginalRequest(details.url, ""),
+        authChallenged: wasAuthChallenged(details.url, ""),
+        urlHasCredentials: urlHasCredentials(details.url)
+      }) : "leave";
+      if (decision === "take-over") {
+        queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
+        return { cancel: true };
+      }
+      if (decision === "leave-sign-in" || decision === "leave-original-request") {
+        recordInterceptSkipped(details.url, safeFilenameFromUrl(details.url, "download.bin"),
+          decision === "leave-sign-in" ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
+        return {};
+      }
+      if (ThunderLink?.isMediaFileUrl(details.url) && healthAgeMs > 1500
+        && Date.now() - lastHealthRefreshAt > 1500) {
+        lastHealthRefreshAt = Date.now();
+        void refreshLinkStatus({ force: true });
+      }
+      return {};
+    }, { urls: ["<all_urls>"], types: ["main_frame"] }, ["blocking"]);
   } catch (_) { /* Blocking webRequest is best-effort; a permission error must never kill the worker. */ }
 }
 
@@ -965,7 +1777,44 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "VIDEO_SOURCES_FOUND") {
     const tabId = sender.tab?.id;
     if (typeof tabId === "number") {
-      mergeTabSources(tabId, message.sources || [], message.truncated);
+      // The sender tab's URL is the page the tab is on now,
+      // even when this message's findings are stale ones from
+      // the page it left, so record it before filtering. A
+      // top-frame message names its page when the tab URL is
+      // not visible; a sub-frame message cannot.
+      const observedUrl = sender.tab?.url || (sender.frameId === 0 ? message.pageUrl : "");
+      noteTabPage(tabId, observedUrl);
+      // Drop findings that do not belong to the tab's current
+      // page: a top-frame finding tagged with the page the tab
+      // just left, one tagged with a different page than the
+      // frame that sent it, or a sub-frame finding from before
+      // the tab navigated. The grace window covers media found
+      // for the new page just before the navigation event lands.
+      const navigatedAt = tabNavigatedAt.get(tabId) || 0;
+      const tabBase = lastTabBaseUrl.get(tabId);
+      const messageStale = !!message.pageUrl && (
+        (sender.url && basePageUrl(message.pageUrl) !== basePageUrl(sender.url))
+        || (sender.frameId === 0 && tabBase && basePageUrl(message.pageUrl) !== tabBase));
+      const sources = (message.sources || []).filter((item) => {
+        if (!item?.url) return false;
+        if (item.pageUrl && sender.url && basePageUrl(item.pageUrl) !== basePageUrl(sender.url)) return false;
+        // The tab-base check needs the grace window too: media
+        // found on the new page can be reported before the
+        // navigation event updates the recorded base, and a
+        // dropped finding is never re-reported. The truncated
+        // flag above stays strict because the next scan
+        // notifies it again.
+        if (sender.frameId === 0 && item.pageUrl && tabBase && basePageUrl(item.pageUrl) !== tabBase
+          && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+        if (sender.frameId > 0 && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+        return true;
+      });
+      // The truncated flag belongs to the page the findings came
+      // from; a message whose findings were all dropped as stale
+      // must not mark the new page truncated.
+      const truncatedFlag = sources.length ? message.truncated
+        : (!message.sources?.length && !messageStale ? message.truncated : false);
+      mergeTabSources(tabId, sources, truncatedFlag, basePageUrl(observedUrl) || lastTabBaseUrl.get(tabId));
       persistTabSources(tabId, sender.tab?.url);
     }
     sendResponse({ ok: true });
@@ -974,8 +1823,14 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "GET_ACTIVE_SOURCES") {
     (async () => {
       try {
+        await downloadAllReady;
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         if (!tab?.id) return sendResponse({ ok: false, error: "No active tab" });
+        // Record the page before anything merges: a popup read
+        // may be the first sighting of this tab since a worker
+        // restart, and without the record the next SPA
+        // navigation would not clear this page's list.
+        noteTabPage(tab.id, tab.url);
         // Rehydrate persisted detections for this exact page first,
         // so a restarted worker still shows sources even if the live
         // scan below finds nothing new. The return value carries the
@@ -1018,18 +1873,45 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // add() only ever reports NEW items, so SCAN_NOW's count and
         // the VIDEO_SOURCES_FOUND messages from the settle window
         // cannot repopulate a sourcesByTab wiped by a worker restart.
-        // GET_SCANNED_MEDIA returns the content script's full `found`
-        // map, which survives worker restarts (it lives in the page).
+        // GET_SCANNED_MEDIA returns the content script's entries
+        // for the frame's current page, which survive worker
+        // restarts (they live in the page).
         // Fail-open with a timeout: a tab still running a content
         // script from an older extension version has no such handler
         // and would never respond, so never await it unboundedly.
-        const scanned = await Promise.race([
-          api.tabs.sendMessage(tab.id, { type: "GET_SCANNED_MEDIA" }).catch(() => null),
+        // Ask the top frame by name and every frame as well: an
+        // unnamed message is answered by whichever frame replies
+        // first, which on an embedded-player page can be a
+        // sub-frame, and the top frame's media would be missed.
+        const pullScanned = (options) => Promise.race([
+          api.tabs.sendMessage(tab.id, { type: "GET_SCANNED_MEDIA" }, options).catch(() => null),
           new Promise((resolve) => setTimeout(() => resolve(null), 250))
         ]);
+        const scannedAnswers = await Promise.all([pullScanned({ frameId: 0 }), pullScanned(undefined)]);
         let mergedTruncated = false;
-        if (scanned && Array.isArray(scanned.sources)) {
-          mergedTruncated = mergeTabSources(tab.id, scanned.sources, scanned.truncated);
+        for (const scanned of scannedAnswers) {
+          if (!scanned || !Array.isArray(scanned.sources)) continue;
+          // The content script already scopes entries to its
+          // frame's page; check them again here so a stale or
+          // older content script cannot merge the previous
+          // page's media back in. A top-frame answer must name
+          // this tab's page. A sub-frame answer cannot name the
+          // tab's page, so its entries must at least postdate
+          // the tab's last navigation (with the same grace
+          // window as VIDEO_SOURCES_FOUND).
+          const navigatedAt = tabNavigatedAt.get(tab.id) || 0;
+          const scannedSources = scanned.sources.filter((item) => {
+            if (!item?.url) return false;
+            if (scanned.topFrame && item.pageUrl && basePageUrl(item.pageUrl) !== basePageUrl(tab.url)) return false;
+            if (!scanned.topFrame && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+            return true;
+          });
+          // An answer whose entries were all dropped as stale
+          // says nothing about this page's truncation, the
+          // same rule as VIDEO_SOURCES_FOUND.
+          const scannedTruncated = scannedSources.length ? scanned.truncated
+            : (!scanned.sources.length ? scanned.truncated : false);
+          if (mergeTabSources(tab.id, scannedSources, scannedTruncated, basePageUrl(tab.url))) mergedTruncated = true;
         }
         // Slice 2: merge service-worker (tabId === -1) sources that
         // match this tab's page — exact Referer first, initiator
@@ -1059,7 +1941,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const ytdlpEntry = ytdlpByTab.get(tab.id);
         const ytdlpForPage = ytdlpEntry && ytdlpEntry.pageUrl === (tab.url || "") ? ytdlpEntry : null;
         const hasYtDlpFormats = !!(ytdlpForPage && Array.isArray(ytdlpForPage.variants) && ytdlpForPage.variants.length);
-        let sources = sortSources(sourcesByTab.get(tab.id) || []);
+        let sources = sortSources(scopeTabSources(tab.id, tab.url));
         if (hasYtDlpFormats) {
           sources = sources.filter((item) => !isGoogleVideoRow(item) && !item.isYouTubeDash);
         }
@@ -1079,11 +1961,19 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // down, still waiting for the handoff — the popup shows them
           // so the user knows the file is not lost.
           pendingIntercepts: pendingIntercepts(), lastDownloadNotice: scopedNotice,
+          downloadAll: publicDownloadAllRun(),
           linkStatus: linkStatusCache, linkJobs: linkJobsList() });
       } catch (error) {
         sendResponse({ ok: false, error: error?.message || "This page does not allow extension scanning" });
       }
     })();
+    return true;
+  }
+  if (message?.type === "DOWNLOAD_ALL") {
+    // The run lives here from this point; the reply only says it
+    // started, so closing the popup cannot abandon the items.
+    startDownloadAll(message).then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }
   if (message?.type === "ENGINE_REQUEST") {
@@ -1327,18 +2217,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // the same session, or a gated video fails after the inspect
     // succeeded. jobId is passed through so the panel can show live
     // progress for this download.
-    const senderTabId = sender.tab?.id;
-    requestEngine("ytdlp.download", { url: message.pageUrl, formatSelector: message.formatSelector, filename: message.filename, referer: message.pageUrl }, 30000, { userInitiated: true }).then((result) => {
-      const jobId = result?.ok ? (result.data?.jobId || null) : null;
-      if (jobId) {
-        if (typeof senderTabId === "number") jobTabById.set(jobId, senderTabId);
-        jobUrlById.set(jobId, message.pageUrl || "");
-        clearDownloadNotice();
-      }
-      sendResponse(result?.ok
-        ? { ok: true, jobId, path: result.path || "link", message: result.message || "Download started in ThunderLoad." }
-        : { ok: false, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
-    });
+    startYtDlpDownload({ ...message, tabId: sender.tab?.id }).then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }
   // Slice 3: on-demand tool download. Called ONLY from the direct
@@ -1408,7 +2288,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
+api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); tabNavigatedAt.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
 
 // IDM-style network backstop: catch media the DOM scan cannot see
 // (fetch/XHR-loaded streams, cross-origin iframes). Observation only —
@@ -1439,11 +2319,26 @@ function parseGoogleVideoSegment(url) {
 // drop non-http(s) and YouTube service URLs, re-enrich, sort, cap.
 // Returns true when the merged list is truncated (cap overflow or the
 // caller's truncated flag), so the caller can set the flag exactly.
-function mergeTabSources(tabId, items, truncatedFlag) {
+function mergeTabSources(tabId, items, truncatedFlag, tabPageBase) {
   if (typeof tabId !== "number") return false;
-  const map = new Map((sourcesByTab.get(tabId) || []).map((item) => [item.url, item]));
+  // A merge aimed at a page the tab has already left (an async
+  // lookup that resolved after navigation) merges nothing.
+  const recordedBase = lastTabBaseUrl.get(tabId);
+  if (tabPageBase && recordedBase && tabPageBase !== recordedBase) return false;
+  const current = tabPageBase ? scopeTabSources(tabId, tabPageBase) : (sourcesByTab.get(tabId) || []);
+  const map = new Map(current.map((item) => [item.url, item]));
   for (const item of (items || [])) {
     if (!item?.url || !/^https?:\/\//i.test(item.url)) continue;
+    // An entry stamped for another page never merges into this
+    // page's list. An unstamped entry whose own page tag names
+    // another page is a stored entry from before stamping, or
+    // a stale top-frame finding. Fresh sub-frame findings
+    // carry their frame's page tag and no storage marker, so
+    // the tag is not held against them; they are stamped with
+    // the tab page below like everything else.
+    if (tabPageBase && item.tabPage && basePageUrl(item.tabPage) !== tabPageBase) continue;
+    if (tabPageBase && !item.tabPage && item.pageUrl && basePageUrl(item.pageUrl) !== tabPageBase
+      && item.fromStorage) continue;
     // Defense in depth: the content script filters service URLs
     // too, but DOM-sourced junk must never reach the popup even
     // if content.js is bypassed or stale.
@@ -1452,12 +2347,20 @@ function mergeTabSources(tabId, items, truncatedFlag) {
     // service-path pattern (/api/...) and would otherwise be
     // excluded as a service URL — the manifest must reach the popup.
     if (!YOUTUBE_DASH_MANIFEST.test(item.url) && isYouTubeServiceUrl(item.url)) continue;
-    map.set(item.url, enrichSource(item));
+    const stamped = tabPageBase && !item.tabPage ? { ...item, tabPage: tabPageBase } : item;
+    delete stamped.fromStorage;
+    map.set(item.url, enrichSource(stamped));
   }
-  const all = sortSources(Array.from(map.values()));
+  const all = Array.from(map.values());
   const truncated = all.length > MAX_SOURCES_PER_TAB || !!truncatedFlag;
   if (truncated) truncatedByTab.set(tabId, true);
-  sourcesByTab.set(tabId, all.slice(0, MAX_SOURCES_PER_TAB));
+  // Past the cap keep the newest entries per rank, not the
+  // oldest overall: a manifest the player just loaded must not
+  // be sliced out by a hundred links found before it.
+  const kept = all.length > MAX_SOURCES_PER_TAB
+    ? [...all].sort((a, b) => sourceRank(a) - sourceRank(b) || (b.discoveredAt || 0) - (a.discoveredAt || 0)).slice(0, MAX_SOURCES_PER_TAB)
+    : all;
+  sourcesByTab.set(tabId, sortSources(kept));
   return truncated;
 }
 
@@ -1470,8 +2373,13 @@ function mergeTabSources(tabId, items, truncatedFlag) {
 // Storage schema (one key per tab, minimal, namespaced):
 //   key:   "thunderload.tabSources.v1.<tabId>"
 //   value: { pageUrl: string, sources: Array<{url, kind, label,
-//            discoveredAt, isYouTubeDash?, mediaType?, itag?,
-//            referer?}>, truncated: boolean, updatedAt: number }
+//            discoveredAt, pageUrl?, tabPage?, isYouTubeDash?,
+//            mediaType?, itag?, referer?}>, truncated: boolean,
+//            updatedAt: number }
+// tabPage is the tab page the entry was found on, stamped at
+// merge time. Reads and writes drop entries stamped for a
+// different page, so a stored list only holds its own page's
+// entries even when a navigation was never observed.
 // The intercept toggle ("interceptBrowserDownloads") is a separate
 // key and is untouched by this code.
 //
@@ -1490,8 +2398,13 @@ function storageLocal() { return api.storage?.local ?? null; }
 async function persistTabSources(tabId, pageUrl) {
   const local = storageLocal();
   if (!local || !pageUrl) return;
+  // A write aimed at a page the tab has already left (a scan
+  // that settled after navigation) must not scope the list
+  // back to that page or store it under the old URL.
+  const recordedBase = lastTabBaseUrl.get(tabId);
+  if (recordedBase && recordedBase !== basePageUrl(pageUrl)) return;
   try {
-    const sources = sourcesByTab.get(tabId) || [];
+    const sources = scopeTabSources(tabId, pageUrl);
     const key = tabSourcesKey(tabId);
     if (!sources.length) {
       await local.remove(key);
@@ -1520,7 +2433,10 @@ async function rehydrateTabSources(tabId, pageUrl) {
   try {
     const entry = (await local.get(tabSourcesKey(tabId)))?.[tabSourcesKey(tabId)];
     if (!entry || entry.pageUrl !== pageUrl || !Array.isArray(entry.sources)) return false;
-    return mergeTabSources(tabId, entry.sources, entry.truncated);
+    const recordedBase = lastTabBaseUrl.get(tabId);
+    if (recordedBase && recordedBase !== basePageUrl(pageUrl)) return false;
+    noteTabPage(tabId, pageUrl);
+    return mergeTabSources(tabId, entry.sources.map((item) => ({ ...item, fromStorage: true })), entry.truncated, basePageUrl(pageUrl));
   } catch (_) { /* A stale or unreadable entry is simply ignored. */ return false; }
 }
 
@@ -1538,7 +2454,8 @@ async function rehydrateTabSources(tabId, pageUrl) {
       try {
         const tab = await api.tabs.get(tabId);
         if (tab?.url && entry?.pageUrl === tab.url && Array.isArray(entry.sources)) {
-          mergeTabSources(tabId, entry.sources, entry.truncated);
+          noteTabPage(tabId, tab.url);
+          mergeTabSources(tabId, entry.sources.map((item) => ({ ...item, fromStorage: true })), entry.truncated, basePageUrl(tab.url));
         } else {
           await local.remove(key).catch(() => {});
         }
@@ -1623,6 +2540,12 @@ function classifyNetworkResponse(url, headers) {
   return null;
 }
 function recordNetworkSource(tabId, url, kind, extra = {}) {
+  // A request that started before the tab navigated belongs to
+  // the page the tab left, even when its response lands after
+  // the navigation. The grace window matches the content
+  // findings rule.
+  const navigatedAt = typeof tabId === "number" ? tabNavigatedAt.get(tabId) || 0 : 0;
+  if (navigatedAt && extra.timeStamp && extra.timeStamp < navigatedAt - 2000) return;
   if (typeof tabId === "number" && tabId < 0) {
     // Slice 2: the site's service worker fetched this — no tab to
     // attribute it to. Dropping it loses real detections;
@@ -1633,16 +2556,25 @@ function recordNetworkSource(tabId, url, kind, extra = {}) {
     return;
   }
   if (typeof tabId !== "number") return;
-  // Re-enrich an existing entry too: a segment first seen by the DOM
-  // scan arrives as a bare "Direct media" label, and only the network
-  // observer knows its mime/itag.
-  const previous = (sourcesByTab.get(tabId) || []).find((item) => item.url === url);
-  mergeTabSources(tabId, [{ url, kind, label: previous?.label || kind, discoveredAt: previous?.discoveredAt || Date.now(), ...(extra.referer ? { referer: extra.referer } : {}) }], false);
-  // Persist with the tab's current page URL (the manifest is observed
-  // here, often before the popup ever opens, so the URL is looked up
-  // rather than taken from a map that may not know this tab yet).
-  try { api.tabs.get(tabId).then((tab) => persistTabSources(tabId, tab?.url)).catch(() => {}); }
-  catch (_) { /* Tabs lookup is best-effort. */ }
+  // Look the tab up before merging, not only before persisting:
+  // the entry is stamped with the page the tab is on, and a
+  // page change since the last sighting clears the old list
+  // first. The manifest is often observed here before the
+  // popup ever opens, so this lookup is also what records the
+  // tab's page for the next navigation. A tab that is already
+  // gone has no list worth keeping.
+  try {
+    api.tabs.get(tabId).then((tab) => {
+      if (!tab?.url) return;
+      noteTabPage(tabId, tab.url);
+      // Re-enrich an existing entry too: a segment first seen by the DOM
+      // scan arrives as a bare "Direct media" label, and only the network
+      // observer knows its mime/itag.
+      const previous = (sourcesByTab.get(tabId) || []).find((item) => item.url === url);
+      mergeTabSources(tabId, [{ url, kind, label: previous?.label || kind, discoveredAt: previous?.discoveredAt || Date.now(), ...(extra.referer ? { referer: extra.referer } : {}) }], false, basePageUrl(tab.url));
+      persistTabSources(tabId, tab.url);
+    }).catch(() => {});
+  } catch (_) { /* Tabs lookup is best-effort. */ }
 }
 
 // Slice 2: Referer capture. onSendHeaders records the Referer per
@@ -1738,7 +2670,12 @@ async function mergeUnassignedForTab(tabId, pageUrl) {
     const exact = !!refererUrl && refererUrl === pageUrl;
     let origin = "";
     try { origin = item.initiator ? new URL(item.initiator).origin : ""; } catch (_) {}
-    const originMatch = originFallbackAllowed && origin && origin === pageOrigin;
+    // An origin-only match names no page, so one found before
+    // the tab navigated may belong to the page it left. An
+    // exact Referer match names this page and stands.
+    const navigatedAt = tabNavigatedAt.get(tabId) || 0;
+    const originMatch = originFallbackAllowed && origin && origin === pageOrigin
+      && !(navigatedAt && item.discoveredAt < navigatedAt - 2000);
     if (exact || originMatch) {
       matched.push(item);
       // Origin-only matches stay: another same-origin tab may own
@@ -1755,13 +2692,14 @@ async function mergeUnassignedForTab(tabId, pageUrl) {
     const merged = { url: item.url, kind: item.kind, label: item.label, discoveredAt: item.discoveredAt };
     if (item.referer) merged.referer = item.referer;
     return merged;
-  }), false);
+  }), false, basePageUrl(pageUrl));
 }
 if (api.webRequest?.onHeadersReceived) {
   api.webRequest.onHeadersReceived.addListener((details) => {
     const kind = classifyNetworkResponse(details.url, details.responseHeaders || []);
     if (kind) {
       recordNetworkSource(details.tabId, details.url, kind, {
+        timeStamp: details.timeStamp,
         referer: takeReferer(details.requestId),
         initiator: details.initiator || details.originUrl || details.documentUrl || ""
       });
@@ -1772,16 +2710,14 @@ if (api.webRequest?.onHeadersReceived) {
     }
   }, { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] }, ["responseHeaders"]);
 }
-const lastTabBaseUrl = new Map();
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  let spaChanged = false;
-  if (typeof changeInfo.url === "string") {
-    const base = changeInfo.url.split("#")[0];
-    const prev = lastTabBaseUrl.get(tabId);
-    lastTabBaseUrl.set(tabId, base);
-    if (prev && prev !== base) spaChanged = true;
-  }
-  if (changeInfo.status === "loading" || spaChanged) {
+  // noteTabPage clears the list on a page change, including
+  // the first navigation after a worker restart when the
+  // recorded page came from a popup read or a rehydrate
+  // instead of an earlier navigation event.
+  if (typeof changeInfo.url === "string") noteTabPage(tabId, changeInfo.url);
+  if (changeInfo.status === "loading") {
+    tabNavigatedAt.set(tabId, Date.now());
     sourcesByTab.delete(tabId);
     truncatedByTab.delete(tabId);
     ytdlpByTab.delete(tabId);

@@ -62,23 +62,34 @@
     } catch (_) { /* The page may block postMessage; other paths still work. */ }
   }
 
-  // Deduped URL findings (Flux keeps at most 500 segment URLs; the
-  // same bound applies here so a chatty player cannot flood the
-  // bridge — a URL already announced is never announced again).
+  // Deduped URL findings, so a chatty player cannot flood the
+  // bridge. The dedupe is scoped to the current page: after SPA
+  // navigation the same manifest fetched again is news again,
+  // and each finding names the page it was seen on so a queued
+  // finding from the previous page can be dropped. At the cap
+  // the oldest URL is forgotten instead of refusing new ones.
   const MAX_SENT_URLS = 500;
   const sentUrls = new Set();
   const pendingFindings = [];
   let handshakeCompleted = false;
+  let sentForPage = window.location.href.split("#")[0];
   function postUrlFinding(url) {
     if (!url || typeof url !== "string") return;
     let absolute = url;
     try { absolute = new URL(url, window.location.href).href; } catch (_) { return; }
     const kind = classify(absolute);
     if (!kind) return;
+    const pageUrl = window.location.href.split("#")[0];
+    if (pageUrl !== sentForPage) {
+      sentForPage = pageUrl;
+      sentUrls.clear();
+    }
     if (sentUrls.has(absolute)) return;
-    if (sentUrls.size >= MAX_SENT_URLS) return;
+    if (sentUrls.size >= MAX_SENT_URLS) {
+      sentUrls.delete(sentUrls.values().next().value);
+    }
     sentUrls.add(absolute);
-    const finding = { url: absolute, kind };
+    const finding = { url: absolute, kind, pageUrl };
     if (!handshakeCompleted && pendingFindings.length < MAX_SENT_URLS) {
       pendingFindings.push(finding);
     }

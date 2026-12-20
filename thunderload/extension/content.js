@@ -89,14 +89,72 @@
   // full from an earlier scan (duplicates would otherwise never hit
   // the cap check in add() again).
   let currentScanUrls = null;
-  // The cap flag must actually reach the background: add() returns
-  // early once the cap is hit, so no later item message can carry it.
-  // Notify once per scan with an item-less message instead.
+  // Found media belongs to the page it was seen on. Each entry
+  // carries that page (this frame's URL without its hash, the
+  // same base the background uses to spot SPA navigation) and
+  // reads only return entries for the current page, so moving a
+  // single-page app to the next video cannot resurrect the last
+  // one's manifests in the popup. Entries for earlier pages stay
+  // in the map, bounded by the cap, so going back lists that
+  // page's media again. A sub-frame scopes to its own URL: it
+  // cannot read a cross-origin parent's, and the background
+  // drops sub-frame entries older than the tab's last navigation.
+  function pageKey() { return location.href.split("#")[0]; }
+  let currentPageKey = pageKey();
+  // When the current page started, on the performance timeline.
+  // The resource buffer survives SPA navigation, so entries from
+  // before this point belong to the previous page and scan()
+  // must not re-add them under the new one.
+  let pageStartedAt = 0;
+  // URLs evicted from a full map on this page. A scan that keeps
+  // seeing them must not rotate them back in and evict something
+  // else every time; a live sighting (the player fetching or
+  // playing it now) still can.
+  const evictedThisPage = new Set();
+  let scanEvictedCurrent = false;
+  function syncPage() {
+    const key = pageKey();
+    if (key === currentPageKey) return false;
+    currentPageKey = key;
+    pageStartedAt = performance.now();
+    evictedThisPage.clear();
+    truncated = false;
+    truncatedNotified = false;
+    return true;
+  }
+  function currentFound() {
+    syncPage();
+    return Array.from(found.values()).filter((item) => item.pageUrl === currentPageKey);
+  }
+  // Room for a new entry in a full map: the oldest entry from
+  // another page goes first, then the oldest on this page. The
+  // cap used to refuse new entries outright, so a long SPA
+  // session filled it with stale media and new media stopped
+  // being added. Returns true when a current-page entry went.
+  function evictForRoom() {
+    for (const [url, item] of found) {
+      if (item.pageUrl !== currentPageKey) { found.delete(url); return false; }
+    }
+    const oldest = found.keys().next().value;
+    if (oldest !== undefined) {
+      found.delete(oldest);
+      evictedThisPage.add(oldest);
+      if (evictedThisPage.size > MAX_FOUND) {
+        evictedThisPage.delete(evictedThisPage.values().next().value);
+      }
+      if (currentScanUrls) scanEvictedCurrent = true;
+    }
+    return true;
+  }
+  // The cap flag must actually reach the background even when
+  // the entry that hit the cap evicted another one, so no item
+  // message may follow it. Notify once per scan with an
+  // item-less message instead, naming the page it belongs to.
   let truncatedNotified = false;
   function notifyTruncated() {
     if (truncatedNotified) return;
     truncatedNotified = true;
-    api.runtime.sendMessage({ type: "VIDEO_SOURCES_FOUND", sources: [], truncated: true }).catch(() => {});
+    api.runtime.sendMessage({ type: "VIDEO_SOURCES_FOUND", sources: [], truncated: true, pageUrl: currentPageKey }).catch(() => {});
   }
   let scanScheduled = false;
   let activeVideo = null;
@@ -146,7 +204,7 @@
     // Media Source Extensions often expose a blob: URL on the video element.
     // In that case offer discovered page media as explicit choices instead of
     // guessing which manifest belongs to the player.
-    return Array.from(found.values())
+    return currentFound()
       .filter((item) => item.kind === "HLS playlist" || item.kind === "DASH manifest" || item.kind === "Direct media")
       .sort((a, b) => b.discoveredAt - a.discoveredAt)
       .slice(0, 8);
@@ -157,15 +215,34 @@
     return candidates.length === 1 ? candidates[0] : null;
   }
 
-  function add(url, label) {
+  function add(url, label, live = false) {
     const kind = classify(url);
     if (!kind) return;
+    syncPage();
     // Count every classifiable URL this scan sees, duplicates included,
     // so scan() can tell a still-overflowing page from a shrunk one.
     if (currentScanUrls) currentScanUrls.add(url);
-    if (found.has(url)) return;
-    if (found.size >= MAX_FOUND) { truncated = true; notifyTruncated(); return; }
-    const item = { url, kind, label: label || kind, discoveredAt: Date.now() };
+    const existing = found.get(url);
+    if (existing) {
+      if (existing.pageUrl !== currentPageKey) {
+        // Seen again on this page, so it belongs here now. The
+        // background cleared its list on navigation, so report
+        // it again instead of assuming it is still listed.
+        existing.pageUrl = currentPageKey;
+        existing.discoveredAt = Date.now();
+        found.delete(url);
+        found.set(url, existing);
+        api.runtime.sendMessage({ type: "VIDEO_SOURCES_FOUND", sources: [existing], truncated }).catch(() => {});
+      }
+      return;
+    }
+    if (!live && evictedThisPage.has(url)) return;
+    if (found.size >= MAX_FOUND && evictForRoom()) {
+      truncated = true;
+      notifyTruncated();
+    }
+    evictedThisPage.delete(url);
+    const item = { url, kind, label: label || kind, discoveredAt: Date.now(), pageUrl: currentPageKey };
     found.set(url, item);
     api.runtime.sendMessage({ type: "VIDEO_SOURCES_FOUND", sources: [item], truncated }).catch(() => {});
   }
@@ -1027,7 +1104,7 @@
       // that succeeds clears it; a direct panel runs no inspect.
       if (panelPrimary?.kind === "Direct media") return;
       panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
-    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown") {
+    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown" || notice.kind === "intercept-skipped") {
       // A fallback notice has no tabId, so it is matched by URL
       // instead, and shown with the same sentence the popup uses.
       // A failed fallback is a stored failure like any other,
@@ -1933,7 +2010,7 @@
     video.dataset.thunderLoadAttached = "1";
     const show = () => {
       const source = sourceFor(video);
-      if (source) add(source.url, "Video " + (index + 1));
+      if (source) add(source.url, "Video " + (index + 1), true);
       activeVideo = video;
       ensureOverlay();
       clearTimeout(hideTimer);
@@ -1947,11 +2024,11 @@
     }, { passive: true });
     video.addEventListener("loadedmetadata", () => {
       const source = sourceFor(video);
-      if (source) add(source.url, "Video " + (index + 1));
+      if (source) add(source.url, "Video " + (index + 1), true);
     }, { passive: true });
     video.addEventListener("play", () => {
       const source = sourceFor(video);
-      if (source) add(source.url, "Video " + (index + 1));
+      if (source) add(source.url, "Video " + (index + 1), true);
       // A playing video shows its button even before any hover.
       show();
     }, { passive: true });
@@ -1964,6 +2041,8 @@
   }
 
   function scan() {
+    syncPage();
+    scanEvictedCurrent = false;
     // Recompute truncation from the current DOM on every scan:
     // a page that shrank below both caps must stop reporting truncated.
     // The recompute at the end uses the distinct URLs this scan saw,
@@ -2011,18 +2090,21 @@
       }
     }
     // Include manifest and direct media resources for the extension popup.
+    // Entries that started before this page did are the previous
+    // page's, however long the buffer keeps them.
     for (const entry of performance.getEntriesByType("resource").slice(-700)) {
+      if (entry.startTime < pageStartedAt) continue;
       const kind = classify(entry.name);
       if (kind) add(entry.name, kind);
     }
     // Final word on truncation for this scan: more distinct media than
     // the cap, or more anchors than the anchor bound. A mid-scan notify
     // from add() may already have fired; the guard dedups it.
-    truncated = currentScanUrls.size > MAX_FOUND || anchorsOverCap;
+    truncated = currentScanUrls.size > MAX_FOUND || anchorsOverCap || scanEvictedCurrent;
     currentScanUrls = null;
     if (truncated) notifyTruncated();
     if (activeVideo && !activeVideo.matches(":hover")) scheduleHide();
-    return found.size;
+    return currentFound().length;
   }
 
   function scheduleScan() {
@@ -2040,7 +2122,10 @@
       return false;
     }
     if (message?.type === "GET_SCANNED_MEDIA") {
-      sendResponse({ sources: Array.from(found.values()), truncated });
+      // Only this page's entries, with the frame they came from
+      // named so the background can check them against the tab.
+      const sources = currentFound();
+      sendResponse({ sources, truncated, pageUrl: currentPageKey, topFrame: window.top === window });
       return false;
     }
     if (message?.type === "LINK_STATUS_CHANGED") {
@@ -2152,14 +2237,18 @@
   });
   try {
     const resourceObserver = new PerformanceObserver((list) => {
+      syncPage();
       for (const entry of list.getEntries()) {
+        // A fetch that started on the previous page and finished
+        // after navigation is still the previous page's media.
+        if (entry.startTime < pageStartedAt) continue;
         const kind = classify(entry.name);
-        if (kind) add(entry.name, kind);
+        if (kind) add(entry.name, kind, true);
       }
       const hovered = activeVideo || Array.from(document.querySelectorAll("video")).find((video) => video.matches(":hover"));
       if (hovered && !activeVideo) {
         const source = sourceFor(hovered);
-        if (source) add(source.url, "Video");
+        if (source) add(source.url, "Video", true);
         activeVideo = hovered;
         ensureOverlay();
         clearTimeout(hideTimer);
@@ -2174,6 +2263,13 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") scheduleScan();
   });
+  // SPA navigation has no load event. Adds and reads check the
+  // URL themselves, so stale entries cannot be returned either
+  // way; this catches a navigation that touches neither, so the
+  // new page is scanned promptly. The page world's pushState
+  // cannot be hooked from the isolated world, hence the poll.
+  window.addEventListener("popstate", () => { if (syncPage()) scheduleScan(); });
+  setInterval(() => { if (syncPage()) scheduleScan(); }, 500);
   window.addEventListener("scroll", () => {
     if (activeVideo) positionOverlay(activeVideo);
   }, { passive: true });
@@ -2239,12 +2335,17 @@
       if (!hookHelloReceived || data.token !== hookToken) return;
       if (data.type === "THUNDERLOAD_HOOK_FINDING") {
         if (typeof data.url !== "string") return;
+        // A finding from before an SPA navigation (queued before
+        // the handshake, or a fetch the previous page started)
+        // names that page; it is not this page's media.
+        syncPage();
+        if (typeof data.pageUrl === "string" && data.pageUrl.split("#")[0] !== currentPageKey) return;
         // Re-classify in the isolated world: the hook's kind is only
         // accepted if this world's own classifier agrees — segments
         // and YouTube service URLs can never become sources this way.
         const kind = classify(data.url);
         if (!kind) return;
-        add(data.url, kind);
+        add(data.url, kind, true);
         return;
       }
       if (data.type === "THUNDERLOAD_HOOK_BLOB") {
