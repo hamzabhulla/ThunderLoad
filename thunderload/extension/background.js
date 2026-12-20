@@ -16,6 +16,13 @@ const jobUrlById = new Map();
 const sourcesByTab = new Map();
 const truncatedByTab = new Map();
 const MAX_SOURCES_PER_TAB = 100;
+// When each tab last navigated (full load or SPA URL change).
+// Sub-frame findings older than this belong to the page the tab
+// left: a frame that survives top-level SPA navigation cannot
+// see that navigation itself, so its stale entries are dropped
+// here instead of merging back into the new page's list.
+const tabNavigatedAt = new Map();
+function basePageUrl(url) { return String(url || "").split("#")[0]; }
 
 // Slice 3: yt-dlp routing for YouTube/social pages (option b —
 // neither tool is bundled; both download on first use from Settings).
@@ -1245,7 +1252,37 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "VIDEO_SOURCES_FOUND") {
     const tabId = sender.tab?.id;
     if (typeof tabId === "number") {
-      mergeTabSources(tabId, message.sources || [], message.truncated);
+      // Drop findings that do not belong to the tab's current
+      // page: a top-frame finding tagged with the page the tab
+      // just left, one tagged with a different page than the
+      // frame that sent it, or a sub-frame finding from before
+      // the tab navigated. The grace window covers media found
+      // for the new page just before the navigation event lands.
+      const navigatedAt = tabNavigatedAt.get(tabId) || 0;
+      const tabBase = lastTabBaseUrl.get(tabId);
+      const messageStale = !!message.pageUrl && (
+        (sender.url && basePageUrl(message.pageUrl) !== basePageUrl(sender.url))
+        || (sender.frameId === 0 && tabBase && basePageUrl(message.pageUrl) !== tabBase));
+      const sources = (message.sources || []).filter((item) => {
+        if (!item?.url) return false;
+        if (item.pageUrl && sender.url && basePageUrl(item.pageUrl) !== basePageUrl(sender.url)) return false;
+        // The tab-base check needs the grace window too: media
+        // found on the new page can be reported before the
+        // navigation event updates the recorded base, and a
+        // dropped finding is never re-reported. The truncated
+        // flag above stays strict because the next scan
+        // notifies it again.
+        if (sender.frameId === 0 && item.pageUrl && tabBase && basePageUrl(item.pageUrl) !== tabBase
+          && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+        if (sender.frameId > 0 && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+        return true;
+      });
+      // The truncated flag belongs to the page the findings came
+      // from; a message whose findings were all dropped as stale
+      // must not mark the new page truncated.
+      const truncatedFlag = sources.length ? message.truncated
+        : (!message.sources?.length && !messageStale ? message.truncated : false);
+      mergeTabSources(tabId, sources, truncatedFlag);
       persistTabSources(tabId, sender.tab?.url);
     }
     sendResponse({ ok: true });
@@ -1299,18 +1336,40 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // add() only ever reports NEW items, so SCAN_NOW's count and
         // the VIDEO_SOURCES_FOUND messages from the settle window
         // cannot repopulate a sourcesByTab wiped by a worker restart.
-        // GET_SCANNED_MEDIA returns the content script's full `found`
-        // map, which survives worker restarts (it lives in the page).
+        // GET_SCANNED_MEDIA returns the content script's entries
+        // for the frame's current page, which survive worker
+        // restarts (they live in the page).
         // Fail-open with a timeout: a tab still running a content
         // script from an older extension version has no such handler
         // and would never respond, so never await it unboundedly.
-        const scanned = await Promise.race([
-          api.tabs.sendMessage(tab.id, { type: "GET_SCANNED_MEDIA" }).catch(() => null),
+        // Ask the top frame by name and every frame as well: an
+        // unnamed message is answered by whichever frame replies
+        // first, which on an embedded-player page can be a
+        // sub-frame, and the top frame's media would be missed.
+        const pullScanned = (options) => Promise.race([
+          api.tabs.sendMessage(tab.id, { type: "GET_SCANNED_MEDIA" }, options).catch(() => null),
           new Promise((resolve) => setTimeout(() => resolve(null), 250))
         ]);
+        const scannedAnswers = await Promise.all([pullScanned({ frameId: 0 }), pullScanned(undefined)]);
         let mergedTruncated = false;
-        if (scanned && Array.isArray(scanned.sources)) {
-          mergedTruncated = mergeTabSources(tab.id, scanned.sources, scanned.truncated);
+        for (const scanned of scannedAnswers) {
+          if (!scanned || !Array.isArray(scanned.sources)) continue;
+          // The content script already scopes entries to its
+          // frame's page; check them again here so a stale or
+          // older content script cannot merge the previous
+          // page's media back in. A top-frame answer must name
+          // this tab's page. A sub-frame answer cannot name the
+          // tab's page, so its entries must at least postdate
+          // the tab's last navigation (with the same grace
+          // window as VIDEO_SOURCES_FOUND).
+          const navigatedAt = tabNavigatedAt.get(tab.id) || 0;
+          const scannedSources = scanned.sources.filter((item) => {
+            if (!item?.url) return false;
+            if (scanned.topFrame && item.pageUrl && basePageUrl(item.pageUrl) !== basePageUrl(tab.url)) return false;
+            if (!scanned.topFrame && navigatedAt && item.discoveredAt && item.discoveredAt < navigatedAt - 2000) return false;
+            return true;
+          });
+          if (mergeTabSources(tab.id, scannedSources, scanned.truncated)) mergedTruncated = true;
         }
         // Slice 2: merge service-worker (tabId === -1) sources that
         // match this tab's page — exact Referer first, initiator
@@ -1687,7 +1746,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
+api.tabs.onRemoved.addListener((tabId) => { lastTabBaseUrl.delete(tabId); tabNavigatedAt.delete(tabId); sourcesByTab.delete(tabId); truncatedByTab.delete(tabId); ytdlpByTab.delete(tabId); for (const [jobId, tid] of jobTabById) { if (tid === tabId) { jobTabById.delete(jobId); jobUrlById.delete(jobId); } } removePersistedTabSources(tabId); });
 
 // IDM-style network backstop: catch media the DOM scan cannot see
 // (fetch/XHR-loaded streams, cross-origin iframes). Observation only —
@@ -1733,10 +1792,16 @@ function mergeTabSources(tabId, items, truncatedFlag) {
     if (!YOUTUBE_DASH_MANIFEST.test(item.url) && isYouTubeServiceUrl(item.url)) continue;
     map.set(item.url, enrichSource(item));
   }
-  const all = sortSources(Array.from(map.values()));
+  const all = Array.from(map.values());
   const truncated = all.length > MAX_SOURCES_PER_TAB || !!truncatedFlag;
   if (truncated) truncatedByTab.set(tabId, true);
-  sourcesByTab.set(tabId, all.slice(0, MAX_SOURCES_PER_TAB));
+  // Past the cap keep the newest entries per rank, not the
+  // oldest overall: a manifest the player just loaded must not
+  // be sliced out by a hundred links found before it.
+  const kept = all.length > MAX_SOURCES_PER_TAB
+    ? [...all].sort((a, b) => sourceRank(a) - sourceRank(b) || (b.discoveredAt || 0) - (a.discoveredAt || 0)).slice(0, MAX_SOURCES_PER_TAB)
+    : all;
+  sourcesByTab.set(tabId, sortSources(kept));
   return truncated;
 }
 
@@ -1749,8 +1814,8 @@ function mergeTabSources(tabId, items, truncatedFlag) {
 // Storage schema (one key per tab, minimal, namespaced):
 //   key:   "thunderload.tabSources.v1.<tabId>"
 //   value: { pageUrl: string, sources: Array<{url, kind, label,
-//            discoveredAt, isYouTubeDash?, mediaType?, itag?,
-//            referer?}>, truncated: boolean, updatedAt: number }
+//            discoveredAt, pageUrl?, isYouTubeDash?, mediaType?,
+//            itag?, referer?}>, truncated: boolean, updatedAt: number }
 // The intercept toggle ("interceptBrowserDownloads") is a separate
 // key and is untouched by this code.
 //
@@ -2055,12 +2120,13 @@ const lastTabBaseUrl = new Map();
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
   let spaChanged = false;
   if (typeof changeInfo.url === "string") {
-    const base = changeInfo.url.split("#")[0];
+    const base = basePageUrl(changeInfo.url);
     const prev = lastTabBaseUrl.get(tabId);
     lastTabBaseUrl.set(tabId, base);
     if (prev && prev !== base) spaChanged = true;
   }
   if (changeInfo.status === "loading" || spaChanged) {
+    tabNavigatedAt.set(tabId, Date.now());
     sourcesByTab.delete(tabId);
     truncatedByTab.delete(tabId);
     ytdlpByTab.delete(tabId);
