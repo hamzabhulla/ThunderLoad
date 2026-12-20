@@ -596,14 +596,16 @@
   // Slice 6: one subtitle download. An HLS subtitle playlist
   // (format "m3u8") goes to the host, which assembles it into one
   // .vtt; a single file (vtt/ttml/srt) downloads directly in the
-  // browser. Success shows as a completed progress state, failure
-  // as an error state — same surface as a video download.
+  // browser. The assembled file is complete when the host answers,
+  // a browser download has only started, and failure shows as an
+  // error state. Same surface as a video download.
   async function downloadSubtitle(subtitle, target) {
     if (!subtitle?.url || !target) return;
     panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", percent: 0, phase: "preparing" };
     panelDownloadSource = subtitle.url;
     progressSection();
     try {
+      let browserStarted = false;
       if (subtitle.format === "m3u8") {
         // X7: the background waits 180 s for subtitle assembly
         // and a first tap may pair before it (Allow prompt, up
@@ -623,8 +625,11 @@
           filename: sanitizeSubtitleFilename((subtitle.language || "subtitles") + "." + (subtitle.format || "vtt"))
         }, 30000);
         if (!result?.ok) throw new Error(result?.error || "Could not download subtitles.");
+        browserStarted = true;
       }
-      panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "complete" };
+      panelDownloadState = browserStarted
+        ? { label: subtitle.name || subtitle.language || "Subtitles", phase: "browser", text: "Subtitle download started in the browser." }
+        : { label: subtitle.name || subtitle.language || "Subtitles", phase: "complete" };
       progressSection();
     } catch (error) {
       panelDownloadState = { label: subtitle.name || subtitle.language || "Subtitles", phase: "error", text: engineConnectionMessage(error?.message || String(error)) };
@@ -763,7 +768,7 @@
       panelEl()?.classList.remove("show");
       // Slice 5 fix: a finished download's state never survives the
       // panel being closed — reopening starts clean.
-      if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error") {
+      if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadState?.phase === "browser") {
         panelDownloadState = null;
         panelDownloadJobId = null;
         panelDownloadSource = null;
@@ -826,13 +831,13 @@
   function syncPanelDownloadWatchdog() {
     clearTimeout(panelDownloadWatchdogTimer);
     panelDownloadWatchdogTimer = null;
-    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadState.phase !== "paused" && panelDownloadJobId) {
+    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadState.phase !== "browser" && panelDownloadState.phase !== "paused" && panelDownloadJobId) {
       panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
     }
   }
   async function onPanelDownloadSilent() {
     panelDownloadWatchdogTimer = null;
-    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || !panelDownloadJobId) return;
+    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || panelDownloadState.phase === "browser" || !panelDownloadJobId) return;
     const jobId = panelDownloadJobId;
     // Re-check with the background: a download the worker still
     // tracks is alive (slow start, big file), so the wait
@@ -849,7 +854,7 @@
       // so the job is lost with it.
       tracked = false;
     }
-    if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadJobId !== jobId) return;
+    if (panelDownloadState?.phase === "complete" || panelDownloadState?.phase === "error" || panelDownloadState?.phase === "browser" || panelDownloadJobId !== jobId) return;
     if (tracked) {
       panelDownloadSilentRechecks += 1;
       if (panelDownloadSilentRechecks >= PANEL_DOWNLOAD_MAX_SILENT_RECHECKS) {
@@ -870,7 +875,7 @@
   }
 
   // Slice 5 fix: progress state belongs to one download on one
-  // source. A terminal state (complete/error) never carries over to
+  // source. A terminal state (complete/error/browser) never carries over to
   // the next panel open, and an in-flight download's progress never
   // follows the panel to a different video — reopening the panel for
   // the same source keeps its live progress.
@@ -880,7 +885,7 @@
       panelDownloadSource = null;
       return;
     }
-    const terminal = panelDownloadState.phase === "complete" || panelDownloadState.phase === "error";
+    const terminal = panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || panelDownloadState.phase === "browser";
     if (terminal || panelDownloadSource !== sourceUrl) {
       panelDownloadState = null;
       panelDownloadJobId = null;
@@ -909,9 +914,9 @@
 
   function progressText(state) {
     if (state.phase === "error") return state.text || "Download failed.";
-    // PR 2: a finished download that carries its own text (the
-    // standalone browser fallback) shows that text, so the panel
-    // labels it a browser download instead of an engine download.
+    // A browser download is only known to have started, so it gets
+    // its own phase and text, never a complete state or a percent.
+    if (state.phase === "browser") return state.text || "Download started in the browser.";
     if (state.phase === "complete") return state.text || "Download complete";
     if (state.phase === "preparing") return state.text || "Preparing download…";
     if (state.phase === "paused") return "Paused";
@@ -1022,14 +1027,19 @@
       // that succeeds clears it; a direct panel runs no inspect.
       if (panelPrimary?.kind === "Direct media") return;
       panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
-    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback") {
+    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown") {
       // F7: a fallback notice has no tabId, so it is matched by URL
       // instead, and shown with the same sentence the popup uses.
       // F4: a failed fallback is a stored failure like any other,
-      // so a direct panel skips it too; a fallback that succeeded
-      // is a completed outcome, not a stale error, so it shows.
+      // so a direct panel skips it too; a fallback that started
+      // in the browser is not a stale error, so it shows.
       if (!notice.ok && panelPrimary?.kind === "Direct media") return;
-      panelDownloadState = { label: "Download", phase: notice.ok ? "complete" : "error", percent: notice.ok ? 100 : undefined, text: notice.ok ? (notice.message || "Downloaded in the browser.") : ("Browser download failed: " + (notice.error || "Unknown error.")), fromNotice: true };
+      // An intercepted download that stopped never reached the
+      // browser, so its notice stands as written.
+      const failedText = notice.kind === "intercept-failed" || notice.kind === "intercept-unknown"
+        ? (notice.error || "Download failed.")
+        : "Browser download failed: " + (notice.error || "Unknown error.");
+      panelDownloadState = { label: "Download", phase: notice.ok ? "browser" : "error", text: notice.ok ? (notice.message || "Download started in the browser.") : failedText, fromNotice: true };
     } else return;
     if (isPanelOpen()) progressSection();
   }
@@ -1574,8 +1584,8 @@
     // kinds clear fromNotice when an inspect succeeds; a direct
     // panel runs no inspect, so the row render clears it before
     // the progress section below is built. Only a failure is
-    // cleared: a completed fallback outcome is a fact about the
-    // past, not a stale error, so it stays (see F7).
+    // cleared: a fallback that started in the browser is a fact
+    // about the past, not a stale error, so it stays (see F7).
     if (panelPrimary.kind === "Direct media" && panelDownloadState?.fromNotice && panelDownloadState.phase === "error") { panelDownloadState = null; panelDownloadJobId = null; panelDownloadSource = null; }
     panel.replaceChildren();
     // Slice 5: the video/page title at the top, the quality list as
@@ -1820,10 +1830,10 @@
       syncPanelDownloadWatchdog();
       if (result.browserDownload) {
         // PR 2: standalone browser fallback. The desktop app is not
-        // connected, so this direct file downloaded in the browser
-        // instead of the engine. Keep the label in the panel like
-        // any finished download state, so it stays visible.
-        panelDownloadState = { label, percent: 100, phase: "complete", text: result.message || "Downloaded in the browser." };
+        // connected, so this direct file started in the browser
+        // instead of the engine. Keep the label in the panel so
+        // it stays visible, without claiming it finished.
+        panelDownloadState = { label, phase: "browser", text: result.message || "Download started in the browser." };
         progressSection();
       } else if (!panelDownloadJobId) {
         // No jobId to track (older host): fall back to the toast.
