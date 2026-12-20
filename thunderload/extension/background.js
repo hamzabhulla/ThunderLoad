@@ -8,6 +8,10 @@ if (!globalThis.ThunderLink && typeof importScripts === "function") {
   try { importScripts("link.js"); } catch (_) { /* Status reports the app as unreachable. */ }
 }
 const ThunderLink = globalThis.ThunderLink || null;
+// getBrowserInfo is a Firefox-only API. The browser namespace
+// alone is not a Firefox signal anymore, since Chrome exposes
+// every extension API under browser too.
+const IS_FIREFOX = typeof globalThis.browser?.runtime?.getBrowserInfo === "function";
 const jobTabById = new Map();
 // The URL the panel can match a stored failure against, per job.
 // Set wherever jobTabById is set; cleared with it on terminal
@@ -350,7 +354,22 @@ async function linkBrowserLabel() {
 }
 let linkStatusCache = { state: "checking", path: "none", appVersion: "", text: ThunderLink ? ThunderLink.LINK_STATUS_TEXT.checking : "" };
 let linkHealthCache = { at: 0, ok: false, version: "" };
+// Only the newest health check may write the cache: checks
+// overlap (alarm, status reads, a navigation that found the
+// answer stale), and a slow older answer landing last would
+// make the cache claim the opposite of the current state.
+let linkHealthSeq = 0;
 let linkTokenKnown = false;
+// Loaded separates "no token" from "not read yet": the Firefox
+// navigation decision is synchronous and must not cancel on a
+// token state this worker has not loaded, or keep cancelling
+// on one that was cleared. Every token read, save and clear
+// goes through noteTokenKnown or the storage listener below.
+let linkTokenLoaded = false;
+function noteTokenKnown(hasToken) {
+  linkTokenKnown = !!hasToken;
+  linkTokenLoaded = true;
+}
 const linkJobsById = new Map();
 const linkJobSamples = new Map();
 let linkJobsBroadcastTimer = null;
@@ -366,12 +385,26 @@ const linkClient = ThunderLink ? ThunderLink.createLinkClient({
   onEvent: (event) => handleLinkEvent(event),
   onResync: () => { void refreshLinkJobs(); },
   onAuthLost: () => {
-    linkTokenKnown = false;
+    noteTokenKnown(false);
     linkJobsById.clear();
     void refreshLinkStatus({ force: true });
   },
   onSocketState: (connected) => {
-    if (!connected) return;
+    if (!connected) {
+      // An authenticated stream dropping may mean the app
+      // closed, so the health answer stops being trusted until
+      // the next refresh proves the app is answering. A drop
+      // from clearing the token needs no such mark: the token
+      // state already keeps navigations with the browser.
+      if (linkTokenKnown) { linkHealthSeq += 1; linkHealthCache.at = 0; }
+      return;
+    }
+    // The stream authenticated: the app is answering and it
+    // accepted this browser's token, which is a fresher health
+    // and token answer than either cache held.
+    noteTokenKnown(true);
+    linkHealthSeq += 1;
+    linkHealthCache = { at: Date.now(), ok: true, version: linkHealthCache.version };
     // The stream is up: fill any gap from while the worker was
     // asleep, and retry intercepted downloads that were waiting
     // for the app.
@@ -379,6 +412,17 @@ const linkClient = ThunderLink ? ThunderLink.createLinkClient({
     flushInterceptQueue();
   }
 }) : null;
+// A token saved or cleared in storage updates the flag at
+// once, including a clear after a 401 where the token was
+// never loaded into this worker and onAuthLost does not fire.
+if (ThunderLink) {
+  api.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes
+      || !Object.prototype.hasOwnProperty.call(changes, ThunderLink.LINK_TOKEN_KEY)) return;
+    const stored = changes[ThunderLink.LINK_TOKEN_KEY].newValue;
+    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token));
+  });
+}
 
 function linkJobsList() {
   // Bounded before it is broadcast or handed to the popup:
@@ -410,9 +454,11 @@ function broadcastLinkStatus() {
 async function refreshLinkHealth(force = false) {
   if (!linkClient) return { ok: false, version: "" };
   if (!force && Date.now() - linkHealthCache.at < 1500) return linkHealthCache;
+  const seq = ++linkHealthSeq;
   const health = await linkClient.health();
-  linkHealthCache = { at: Date.now(), ok: health.ok, version: health.version || "" };
-  return linkHealthCache;
+  const answer = { at: Date.now(), ok: health.ok, version: health.version || "" };
+  if (seq === linkHealthSeq) linkHealthCache = answer;
+  return answer;
 }
 // Recomputes the status the popup and panel show, from the
 // health answer and this browser's token: connected,
@@ -421,7 +467,7 @@ async function refreshLinkStatus({ force = false } = {}) {
   if (!linkClient) return linkStatusCache;
   const health = await refreshLinkHealth(force);
   const hasToken = await linkClient.hasToken();
-  linkTokenKnown = hasToken;
+  noteTokenKnown(hasToken);
   const next = ThunderLink.linkStatusFrom({
     healthOk: health.ok,
     hasToken,
@@ -434,7 +480,10 @@ async function refreshLinkStatus({ force = false } = {}) {
   return linkStatusCache;
 }
 async function refreshLinkJobs() {
-  if (!linkClient || !(await linkClient.hasToken())) return;
+  if (!linkClient) return;
+  const hasToken = await linkClient.hasToken();
+  noteTokenKnown(hasToken);
+  if (!hasToken) return;
   const result = await linkClient.listJobs();
   if (!result.ok) {
     if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
@@ -510,7 +559,7 @@ async function pairLink() {
   const result = await linkClient.pair();
   linkHealthCache.at = 0;
   if (result.ok) {
-    linkTokenKnown = true;
+    noteTokenKnown(true);
     await refreshLinkStatus({ force: true });
     void linkClient.connectEvents();
     void refreshLinkJobs();
@@ -562,7 +611,7 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
   // lose that fallback for no reason.
   const health = await refreshLinkHealth(ThunderLink.startsWork(action));
   const hasToken = await linkClient.hasToken();
-  linkTokenKnown = hasToken;
+  noteTokenKnown(hasToken);
   const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true });
   if (path === "app-not-running") {
     void refreshLinkStatus({ force: true });
@@ -632,7 +681,7 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
 // a restart without waiting for the next download.
 if (linkClient) {
   linkClient.hasToken().then((hasToken) => {
-    linkTokenKnown = hasToken;
+    noteTokenKnown(hasToken);
     if (hasToken) void linkClient.connectEvents();
   }).catch(() => {});
 }
@@ -840,12 +889,23 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
 // GET is the faithful retry and can mint a fresh redirect.
 const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 let interceptEnabled = true;
+// The download decision waits for interceptReady, so the
+// default above only stands when storage cannot be read. The
+// Firefox navigation decision cannot wait, so it also checks
+// the loaded flag: a navigation in the first moments after a
+// worker start is left with the browser rather than cancelled
+// against a stored off setting nobody has read yet.
+let interceptSettingLoaded = false;
 const interceptReady = (api.storage?.local?.get({ [INTERCEPT_SETTING_KEY]: true }) || Promise.resolve({}))
-  .then((stored) => { interceptEnabled = stored?.[INTERCEPT_SETTING_KEY] !== false; })
+  .then((stored) => {
+    interceptEnabled = stored?.[INTERCEPT_SETTING_KEY] !== false;
+    interceptSettingLoaded = true;
+  })
   .catch(() => {});
 api.storage?.onChanged?.addListener((changes, area) => {
   if (area === "local" && changes && Object.prototype.hasOwnProperty.call(changes, INTERCEPT_SETTING_KEY)) {
     interceptEnabled = changes[INTERCEPT_SETTING_KEY].newValue !== false;
+    interceptSettingLoaded = true;
   }
 });
 function downloadsCancel(id) {
@@ -1346,11 +1406,19 @@ if (typeof api.alarms?.create === "function" && typeof api.alarms?.onAlarm?.addL
     resumeDownloadAll();
     // The worker may have slept through the socket's death; the
     // 30 s alarm is the heartbeat that reconnects it while a
-    // pairing exists.
+    // pairing exists. On Firefox it also keeps the health and
+    // token answer the navigation decision trusts current, so
+    // an app opened or closed since the last click is known
+    // before the next one.
     if (linkClient && linkTokenKnown) void linkClient.connectEvents();
+    if (IS_FIREFOX) void refreshLinkStatus({ force: true });
   });
 } else {
-  setInterval(() => { flushInterceptQueue(); resumeDownloadAll(); }, 30000);
+  setInterval(() => {
+    flushInterceptQueue();
+    resumeDownloadAll();
+    if (IS_FIREFOX) void refreshLinkStatus({ force: true });
+  }, 30000);
 }
 // Rehydrate the queue after a worker restart (see above): entries
 // recorded before the restart retry at once — the desktop app may
@@ -1619,51 +1687,89 @@ const downloadAllReady = (async () => {
   if (downloadAllRun && !downloadAllRun.finishedAt) void resumeDownloadAll();
 })();
 
-// Slice 6: Firefox blocking build. Firefox supports blocking
-// webRequest; Chrome MV3 does not. On Firefox only, a NAVIGATION to
-// a direct media file (link click, address bar, open in new tab) is
-// cancelled and handed to the intercept queue, so the desktop engine
-// takes the download over. Playlists (.m3u8/.mpd), segments and media
-// fetches are never blocked — cancelling those would break playback.
-// Guarded by runtime.getBrowserInfo, a Firefox-only API: the
-// `browser` namespace alone is NOT a Firefox signal anymore, since
-// Chrome 148 exposes every extension API under `browser` too
-// (developer.chrome.com/docs/extensions/develop/concepts/browser-namespace),
-// so the old `typeof browser !== "undefined"` check ran this path on
-// Chrome as well — and Chrome throws for a blocking listener because
-// the Chrome manifest does not request webRequestBlocking. The
-// registration is wrapped in try/catch as well, so a permission error
-// can never kill the service worker at startup again.
-const IS_FIREFOX = typeof globalThis.browser?.runtime?.getBrowserInfo === "function";
-const MEDIA_FILE_NAV_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+// Firefox supports blocking webRequest; Chrome MV3 does not,
+// and the Chrome manifest does not request webRequestBlocking,
+// so this listener registers on Firefox only and the
+// registration is wrapped so a permission error can never kill
+// the worker at startup.
+//
+// Only a main-frame navigation to a direct media file (link
+// click, address bar, open in new tab) is cancelled and handed
+// to the intercept queue. A sub-frame loading a media file is
+// an embedded player, not a download the user asked for, so it
+// is never cancelled or queued; found media still offers it in
+// the panel and popup. Playlists, segments and media fetches
+// are not media files here either, since cancelling those
+// would break playback.
+//
+// The listener answers synchronously from state this worker
+// already holds, so the decision in link.js leaves anything
+// not yet known with the browser: the intercept setting or the
+// token not loaded yet, no pairing, or the app not known to be
+// answering. That last one is where this differs from Chrome
+// interception, which acts on a download the browser already
+// started and queues it for a closed app to retry and then
+// fall back. Here nothing has started, so cancelling while
+// the app is closed would only trade an immediate browser
+// download for that retry wait. Health and token state are
+// primed below, refreshed on the 30 s alarm, updated on every
+// token save or clear, and refreshed again after a media
+// navigation that had to be left on a stale answer, so the
+// next click decides on a current one. A token the app has
+// revoked without this browser hearing a 401 yet can still be
+// cancelled into the queue once; the queue then stops on
+// pairing-needed with a stored notice and the cleared token
+// keeps later navigations with the browser.
+//
+// A submission, a remembered Authorization header, a
+// remembered sign-in challenge, or credentials in the address
+// keep the navigation with the browser, the same marks the
+// download decision checks. This decision runs before the
+// request is sent, so a sign-in challenge or an Authorization
+// header on this very navigation is not visible yet; only an
+// earlier request to the same address, remembered from its
+// challenge or its headers, keeps it with the browser. A first
+// typed sign-in on a media navigation can therefore still be
+// taken over here and fail in the app. That is a Firefox limit
+// of deciding before the request is sent; the download
+// decision does not have it, because there the challenge
+// comes first.
 if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
+  void refreshLinkStatus({ force: true });
+  let lastHealthRefreshAt = Date.now();
   try {
     api.webRequest.onBeforeRequest.addListener((details) => {
-      if (!interceptEnabled || !linkTokenKnown) return {};
-      if (!/^https?:\/\//i.test(details.url || "")) return {};
-      if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
-      // A submission to a media address carries a body the app
-      // cannot repeat, so the browser keeps it. This decision
-      // runs before the request is sent, so a sign-in challenge
-      // or an Authorization header on this very navigation is
-      // not visible yet; only an earlier request to the same
-      // address, remembered from its challenge or its headers,
-      // keeps it with the browser. A first typed sign-in on a
-      // media navigation can therefore still be taken over here
-      // and fail in the app. That is a Firefox limit of deciding
-      // before the request is sent; the download decision does
-      // not have it, because there the challenge comes first.
-      const method = String(details.method || "GET").toUpperCase();
-      const signIn = wasAuthChallenged(details.url, "") || urlHasCredentials(details.url);
-      if ((method !== "GET" && method !== "HEAD") || needsOriginalRequest(details.url, "")
-        || signIn) {
+      const healthAgeMs = linkHealthCache.at ? Date.now() - linkHealthCache.at : Infinity;
+      const decision = ThunderLink ? ThunderLink.mediaNavigationDecision({
+        type: details.type,
+        url: details.url,
+        method: details.method,
+        interceptEnabled,
+        interceptSettingLoaded,
+        tokenKnown: linkTokenKnown,
+        tokenLoaded: linkTokenLoaded,
+        healthOk: linkHealthCache.ok,
+        healthAgeMs,
+        needsOriginalRequest: needsOriginalRequest(details.url, ""),
+        authChallenged: wasAuthChallenged(details.url, ""),
+        urlHasCredentials: urlHasCredentials(details.url)
+      }) : "leave";
+      if (decision === "take-over") {
+        queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
+        return { cancel: true };
+      }
+      if (decision === "leave-sign-in" || decision === "leave-original-request") {
         recordInterceptSkipped(details.url, safeFilenameFromUrl(details.url, "download.bin"),
-          signIn ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
+          decision === "leave-sign-in" ? INTERCEPT_AUTH_SKIPPED_MESSAGE : undefined);
         return {};
       }
-      queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
-      return { cancel: true };
-    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] }, ["blocking"]);
+      if (ThunderLink?.isMediaFileUrl(details.url) && healthAgeMs > 1500
+        && Date.now() - lastHealthRefreshAt > 1500) {
+        lastHealthRefreshAt = Date.now();
+        void refreshLinkStatus({ force: true });
+      }
+      return {};
+    }, { urls: ["<all_urls>"], types: ["main_frame"] }, ["blocking"]);
   } catch (_) { /* Blocking webRequest is best-effort; a permission error must never kill the worker. */ }
 }
 

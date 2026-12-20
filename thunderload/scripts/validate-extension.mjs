@@ -140,6 +140,11 @@ for (const [name, manifest] of [["Chromium", chromium], ["Firefox", firefox]]) {
 if (!background.includes("thunderload.interceptQueue.v1")) throw new Error("background.js must persist the intercept queue so a worker restart cannot drop a waiting download");
 if (!background.includes('"GET_INTERCEPT_STATUS"')) throw new Error("background.js must report the waiting intercept queue to the panel/popup");
 if (!background.includes("onBeforeRequest") || !background.includes('"blocking"')) throw new Error("background.js must cancel direct-media navigations on Firefox only");
+// The blocking listener takes over top-level navigations
+// only: a sub-frame loading a media file is an embedded
+// player, never a download to cancel and queue.
+if (!background.includes('types: ["main_frame"] }, ["blocking"]')) throw new Error("background.js must register the blocking navigation listener for main_frame only");
+if (!background.includes("mediaNavigationDecision")) throw new Error("background.js must decide media navigations through the tested decision in link.js");
 if (!content.includes("hls.subtitles.download")) throw new Error("content.js must forward subtitle downloads to the desktop app");
 for (const [name, text] of [["content.js", content], ["popup.js", popup]]) {
   if (!text.includes("Live · ")) throw new Error(name + " must prefix live rows with Live");

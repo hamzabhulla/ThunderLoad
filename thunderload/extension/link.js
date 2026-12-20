@@ -195,6 +195,85 @@
       .some((name) => /^(?:proxy-)?authorization$/i.test(String(name || "")));
   }
 
+  // Direct media files a top-level navigation can hand to the
+  // app. Playlists and segments are not here: cancelling those
+  // would break playback, and the panel and popup already offer
+  // them as found media.
+  const MEDIA_FILE_URL = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|pdf|zip)(?:$|[?#])/i;
+  function isMediaFileUrl(url) {
+    return /^https?:\/\//i.test(String(url || "")) && MEDIA_FILE_URL.test(String(url || ""));
+  }
+
+  // How old the last health answer may be before a navigation
+  // takeover stops trusting it. The background refreshes health
+  // on its 30 s alarm, so a minute leaves room for one slow or
+  // missed refresh without acting on an answer from long ago.
+  const MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS = 60000;
+
+  // Whether a Firefox media navigation may be cancelled and
+  // handed to the app. The blocking listener that asks this is
+  // synchronous, so every input is state the background already
+  // holds, and anything not yet known answers leave: the
+  // browser handling the navigation itself is always a working
+  // outcome, while cancelling one the app cannot take is not.
+  //
+  // Only a main-frame navigation counts. A sub-frame loading a
+  // media file is an embedded player doing its job, not a
+  // download the user asked for, and found media still reaches
+  // the panel and popup for it. A top-level navigation to a
+  // media file is the download link click, the address bar, or
+  // the new tab, which is the takeover the intercept setting
+  // promises.
+  //
+  // The app must be known to be answering, not just paired.
+  // Chrome interception acts on a download the browser already
+  // started, so a paired browser queues it and a closed app
+  // earns retries and then the browser fallback. Here nothing
+  // has started yet: cancelling the navigation while the app
+  // is closed would trade an immediate browser download or
+  // playback for that same retry wait, so a closed or unknown
+  // app leaves the navigation alone. A health answer that
+  // turns stale between the check and the queue still lands in
+  // the queue, where only a closed app earns the fallback.
+  //
+  // Requests the app cannot repeat stay with the browser: a
+  // remembered sign-in challenge or credentials in the address
+  // report as leave-sign-in, a submission or a remembered
+  // Authorization header as leave-original-request, so the
+  // caller can record why. Those two only report when the
+  // takeover would otherwise have happened; a navigation the
+  // extension was never going to touch needs no explanation.
+  // A HEAD navigation repeats fine but asks for no file, so it
+  // simply leaves.
+  function mediaNavigationDecision({
+    type,
+    url,
+    method,
+    interceptEnabled,
+    interceptSettingLoaded,
+    tokenKnown,
+    tokenLoaded,
+    healthOk,
+    healthAgeMs,
+    needsOriginalRequest,
+    authChallenged,
+    urlHasCredentials
+  } = {}) {
+    if (type !== "main_frame") return "leave";
+    if (!isMediaFileUrl(url)) return "leave";
+    if (!interceptSettingLoaded || !interceptEnabled) return "leave";
+    if (!tokenLoaded || !tokenKnown) return "leave";
+    if (!healthOk || !Number.isFinite(healthAgeMs)
+      || healthAgeMs < 0 || healthAgeMs > MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS) return "leave";
+    if (authChallenged || urlHasCredentials) return "leave-sign-in";
+    const verb = String(method || "GET").toUpperCase();
+    if (needsOriginalRequest || (verb !== "GET" && verb !== "HEAD")) {
+      return "leave-original-request";
+    }
+    if (verb !== "GET") return "leave";
+    return "take-over";
+  }
+
   // Maps one engine action onto the link API, or returns null
   // when the link server has no endpoint for it. The payload is
   // the object the background builds for the action, session
@@ -1048,6 +1127,9 @@
     engineTimeoutMs,
     startsWork,
     requestNeedsOriginalRequest,
+    isMediaFileUrl,
+    MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS,
+    mediaNavigationDecision,
     mapActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,

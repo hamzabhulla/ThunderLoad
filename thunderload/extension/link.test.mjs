@@ -572,5 +572,70 @@ check("cookies alone repeat through the session",
   ThunderLink.requestNeedsOriginalRequest("GET", ["Cookie", "User-Agent"]), false);
 check("missing header list is empty", ThunderLink.requestNeedsOriginalRequest("GET", undefined), false);
 
+// Firefox media navigation takeover: only a main-frame GET to
+// a media file, with the setting and token loaded, pairing
+// known, and the app known to be answering on a fresh health
+// check. Everything else stays with the browser, and the
+// sign-in and original-request answers only report when the
+// takeover would otherwise have happened.
+const readyNav = {
+  type: "main_frame",
+  url: "https://cdn.test/movie.mp4?token=1",
+  method: "GET",
+  interceptEnabled: true,
+  interceptSettingLoaded: true,
+  tokenKnown: true,
+  tokenLoaded: true,
+  healthOk: true,
+  healthAgeMs: 1000,
+  needsOriginalRequest: false,
+  authChallenged: false,
+  urlHasCredentials: false
+};
+const nav = (overrides) => ThunderLink.mediaNavigationDecision({ ...readyNav, ...overrides });
+check("main-frame media navigation is taken over", nav({}), "take-over");
+check("embedded player frame is left alone", nav({ type: "sub_frame" }), "leave");
+check("embedded frame submission is not reported", nav({ type: "sub_frame", method: "POST", authChallenged: true }), "leave");
+check("media fetch is left alone", nav({ type: "media" }), "leave");
+check("playlist navigation is left alone", nav({ url: "https://cdn.test/stream.m3u8" }), "leave");
+check("manifest navigation is left alone", nav({ url: "https://cdn.test/stream.mpd" }), "leave");
+check("page navigation is left alone", nav({ url: "https://cdn.test/watch" }), "leave");
+check("non-http media address is left alone", nav({ url: "ftp://cdn.test/movie.mp4" }), "leave");
+check("media extension must end the path", nav({ url: "https://cdn.test/movie.mp4.exe" }), "leave");
+check("uppercase media extension is taken over", nav({ url: "https://cdn.test/MOVIE.MP4" }), "take-over");
+check("media fragment address is taken over", nav({ url: "https://cdn.test/movie.mp4#t=3" }), "take-over");
+check("setting not loaded yet leaves the navigation", nav({ interceptSettingLoaded: false }), "leave");
+check("intercept off leaves the navigation", nav({ interceptEnabled: false }), "leave");
+check("token not loaded yet leaves the navigation", nav({ tokenLoaded: false }), "leave");
+check("unpaired browser keeps the navigation", nav({ tokenKnown: false }), "leave");
+check("closed app leaves the navigation with the browser", nav({ healthOk: false }), "leave");
+check("unknown health leaves the navigation", nav({ healthAgeMs: Infinity }), "leave");
+check("missing health age leaves the navigation", nav({ healthAgeMs: undefined }), "leave");
+check("health at the freshness limit is trusted",
+  nav({ healthAgeMs: ThunderLink.MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS }), "take-over");
+check("stale health leaves the navigation",
+  nav({ healthAgeMs: ThunderLink.MEDIA_NAVIGATION_HEALTH_MAX_AGE_MS + 1 }), "leave");
+check("negative health age leaves the navigation", nav({ healthAgeMs: -1 }), "leave");
+check("submission stays with the browser", nav({ method: "POST" }), "leave-original-request");
+check("remembered original request stays with the browser",
+  nav({ needsOriginalRequest: true }), "leave-original-request");
+check("remembered sign-in challenge stays with the browser",
+  nav({ authChallenged: true }), "leave-sign-in");
+check("credentials in the address stay with the browser",
+  nav({ urlHasCredentials: true }), "leave-sign-in");
+check("sign-in reason wins over a submission",
+  nav({ method: "POST", authChallenged: true }), "leave-sign-in");
+check("HEAD navigation asks for no file", nav({ method: "HEAD" }), "leave");
+check("lowercase get is taken over", nav({ method: "get" }), "take-over");
+check("missing method reads as GET", nav({ method: undefined }), "take-over");
+check("submission is not reported while the app is closed",
+  nav({ method: "POST", healthOk: false }), "leave");
+check("sign-in is not reported while unpaired",
+  nav({ authChallenged: true, tokenKnown: false }), "leave");
+check("empty decision input leaves the navigation",
+  ThunderLink.mediaNavigationDecision(), "leave");
+check("media file address check", ThunderLink.isMediaFileUrl("https://cdn.test/song.flac"), true);
+check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https://cdn.test/stream.m3u8"), false);
+
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);
