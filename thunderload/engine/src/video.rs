@@ -166,7 +166,7 @@ fn client() -> Result<Client> {
 }
 
 pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Result<Vec<VideoVariant>> {
-    // N2: the full public-URL validator, not a scheme-only check —
+    // The full public-URL validator, not a scheme-only check,
     // a localhost/private target is refused here, and every redirect
     // hop is re-validated by the client's redirect policy.
     let parsed = crate::session::validate_public_http_url(url).context("Invalid media URL")?;
@@ -217,7 +217,7 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
                 .context("The server rejected both media inspection requests");
             // A 401/403 from the probe is the login wall, not a
             // generic inspection failure — show the label alone
-            // (Slice 5); anything else keeps its context.
+            // Anything else keeps its context.
             match probed {
                 Ok(response) => response,
                 Err(error) => match auth_failure_label(&error) {
@@ -322,7 +322,7 @@ fn hls_encryption_reason(body: &str) -> Option<String> {
     for line in body.lines().map(str::trim) {
         if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
             let method = attr(attributes, "METHOD").unwrap_or_default();
-            // AES-128 is downloadable (Slice 4: decrypted in-engine, key
+            // AES-128 is downloadable (decrypted in-engine, key
             // fetched with the same session as the playlist). Anything
             // else — SAMPLE-AES, or a method this code has never seen —
             // is protected content and stays refused, never attempted.
@@ -614,9 +614,9 @@ fn attr(input: &str, name: &str) -> Option<String> {
 }
 
 /// Splits an HLS attribute list on commas that sit outside double
-/// quotes, so `NAME="English, US"` stays one attribute (Slice 7a,
-/// Gemini 15c: the old `input.split(',')` cut it in half and the name
-/// came back as just `English`). A comma inside a quoted value is data,
+/// quotes, so `NAME="English, US"` stays one attribute. A plain
+/// `input.split(',')` would cut it in half and the name would come
+/// back as just `English`. A comma inside a quoted value is data,
 /// not a separator.
 fn split_attr_list(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -810,9 +810,9 @@ fn xml_attributes(element: &quick_xml::events::BytesStart<'_>) -> Result<HashMap
 }
 
 /// Parses an ISO 8601 duration (`PT5M`, `PT1H30M`, `P1D`, `P0DT0H5M0S`,
-/// `P1DT2H`) into seconds. The day component was rejected before (Slice
-/// 7a, Gemini 15b: `strip_prefix("PT")` dropped any `P[n]D...` value),
-/// which silently dropped the duration of any MPD that uses it. Garbage
+/// `P1DT2H`) into seconds. A plain `strip_prefix("PT")` would drop
+/// any `P[n]D...` value and silently lose the duration of any MPD
+/// that uses it. Garbage
 /// is still rejected: no `P` prefix, no component at all, an unknown
 /// designator, a time component without `T`, or a non-positive total.
 fn parse_iso_duration(value: &str) -> Option<f64> {
@@ -1847,7 +1847,7 @@ fn parse_dash_representations(body: &str, manifest_url: &str) -> Vec<VideoVarian
     if !document.is_static || document.protected || document.periods.is_empty() {
         let note = if !document.is_static {
             // Live DASH is labelled Live and honestly refused: the
-            // engine has no live DASH recorder in this slice (HLS live
+            // engine has no live DASH recorder yet (HLS live
             // recording exists; DASH would need a segment-timeline
             // follower that does not exist yet). The row is a label,
             // not a fake download.
@@ -2088,7 +2088,7 @@ struct HlsSegmentRef {
     url: String,
     /// (start offset, length) when the segment is an EXT-X-BYTERANGE slice.
     range: Option<(u64, u64)>,
-    /// AES-128 encryption for this segment, if any (Slice 4). The key is
+    /// AES-128 encryption for this segment, if any. The key is
     /// fetched at download time and never persisted — only its URI and
     /// IV are stored, so a resume re-fetches the key fresh.
     #[serde(default)]
@@ -2127,8 +2127,8 @@ struct HlsKeyRef {
     iv: Option<[u8; 16]>,
 }
 
-/// What the user picked from an HLS master playlist (Slice 4, Gemini
-/// claim 4). HLS variants carry no representation id of their own, so
+/// What the user picked from an HLS master playlist. HLS variants
+/// carry no representation id of their own, so
 /// the variant's identity is its media playlist URL, and the audio
 /// rendition's identity is its GROUP-ID — the same two values the
 /// `VideoVariant` already carries as `url` and `audio_representation_id`.
@@ -2171,9 +2171,9 @@ struct HlsJobState {
     audio_segments: Vec<HlsSegmentRef>,
     audio_init_done: bool,
     audio_done: Vec<usize>,
-    /// The user's selection from the master playlist (Slice 4): the
+    /// The user's selection from the master playlist: the
     /// chosen variant's media playlist URL and audio GROUP-ID. Both None
-    /// on checkpoints written before Slice 4 (`#[serde(default)]`) and
+    /// on older checkpoints (`#[serde(default)]`) and
     /// on bare media playlists, which have no master to select from.
     /// A different selection is a different job: its segment list and
     /// output file differ, so it must not reuse this checkpoint.
@@ -2236,19 +2236,19 @@ struct HlsMediaPlaylist {
     init: Option<HlsSegmentRef>,
     segments: Vec<HlsSegmentRef>,
     /// The playlist's #EXT-X-MEDIA-SEQUENCE (default 0): the sequence
-    /// number of segments[0]. The live recorder (Slice 6) uses it to
+    /// number of segments[0]. The live recorder uses it to
     /// skip segments it has already recorded; the VOD path ignores it.
     media_sequence: u64,
 }
 
 /// Parses one HLS media playlist: segment URIs, the EXT-X-MAP init segment
-/// and EXT-X-BYTERANGE slices, and `#EXT-X-KEY` AES-128 encryption (Slice
-/// 4). The key URI and IV ride on each segment as an `HlsKeyRef`; the
+/// and EXT-X-BYTERANGE slices, and `#EXT-X-KEY` AES-128 encryption.
+/// The key URI and IV ride on each segment as an `HlsKeyRef`; the
 /// key itself is fetched at download time, never here. A playlist without
 /// EXT-X-ENDLIST is a live/unfinished playlist and is rejected; a
 /// `#EXT-X-KEY` with METHOD=SAMPLE-AES (or any other method that is not
 /// NONE or AES-128) is protected content and is rejected, never attempted.
-/// (Slice 6) `parse_hls_live_media_playlist` is the same parser with the
+/// `parse_hls_live_media_playlist` is the same parser with the
 /// ENDLIST requirement lifted, for the live recorder.
 fn parse_hls_media_playlist(body: &str, base: &Url) -> Result<HlsMediaPlaylist> {
     parse_hls_media_playlist_inner(body, base, false)
@@ -2406,7 +2406,7 @@ async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&Sessio
     let request = apply_session_manifest(session, client.get(url), url);
     // A 401/403 here is an auth failure, not a fetch failure: the
     // manifest fetch is the first request that meets the login wall,
-    // so relabel it before it reaches the panel (Slice 5).
+    // so relabel it before it reaches the panel.
     let response = request.send().await.map_err(map_auth_error)?;
     let mut response = response.error_for_status().map_err(map_auth_error)?;
     let final_url = response.url().clone();
@@ -2431,13 +2431,13 @@ async fn fetch_text_with(client: &Client, url: &str, session: Option<&SessionHea
 /// Fetches the playlist (master first, then the chosen media playlist and
 /// its audio rendition, if any) and turns it into a download plan.
 ///
-/// `selection` (Slice 4, Gemini claim 4) is what the user picked from
+/// `selection` is what the user picked from
 /// the master playlist: the variant's media playlist URL and its audio
 /// GROUP-ID. With no selection the first (highest listed) variant is
 /// chosen, matching the old behaviour. A selection that names a variant
 /// or audio group the master no longer lists is an error, not a silent
 /// fall back to a different quality — the user asked for that quality.
-/// (Slice 6) A selection that names an audio rendition's playlist
+/// A selection that names an audio rendition's playlist
 /// instead is the audio-only row: the plan is that playlist alone.
 /// When `playlist_url` is a bare media playlist (no master), there is
 /// nothing to select from and the selection is ignored. Live playlists,
@@ -2961,7 +2961,7 @@ fn hls_segment_path(work_dir: &Path, mark: HlsSegmentMark) -> PathBuf {
 }
 
 /// Fetches every unfinished segment of an HLS plan, in parallel up to
-/// `connections` (Slice 7b — the caller's value, already clamped),
+/// `connections` (the caller's value, already clamped),
 /// writing each finished segment's index into the checkpoint as it
 /// lands. Returns Completed when every segment is on disk, or the
 /// Paused/Cancelled outcome — with the checkpoint written (paused) or
@@ -2970,7 +2970,7 @@ fn hls_segment_path(work_dir: &Path, mark: HlsSegmentMark) -> PathBuf {
 /// checkpoint keeps the finished segments, so the caller can resume or,
 /// for a 401/403, refresh the playlist and retry.
 ///
-/// Pause/cancel are prompt (Slice 4, Gemini claim 5): the loop waits on
+/// Pause/cancel are prompt: the loop waits on
 /// `tasks.join_next()` AND `control.changed()` together, so a stop during
 /// a slow segment returns as soon as the control flips instead of after
 /// the in-flight segment finishes. The watch guard is only ever borrowed
@@ -3154,9 +3154,9 @@ async fn run_hls_segments(
 /// resumes instead of restarting. A 401/403 from a segment or key fetch
 /// re-resolves the playlist (refreshing expired signed URLs) and retries
 /// the missing segments, bounded by `MAX_SEGMENT_URL_REFRESHES`.
-/// `selection` is what the user picked from the master playlist (Slice 4,
-/// Gemini claim 4); `HlsSelection::none()` keeps the old first-variant
-/// behaviour. `connections` is the segment parallelism (Slice 7b — the
+/// `selection` is what the user picked from the master playlist;
+/// `HlsSelection::none` keeps the old first-variant
+/// behaviour. `connections` is the segment parallelism (the
 /// desktop Settings value, clamped 1..=16).
 pub async fn download_hls_resumable(
     playlist_url: &str,
@@ -3183,7 +3183,7 @@ pub async fn download_hls_resumable(
     let work_dir = hls_work_dir(target);
     let meta_path = hls_metadata_path(target);
     // A resume reuses the handoff stored with the checkpoint when the
-    // caller has none (F2): a desktop resume of a browser-started job
+    // caller has none: a desktop resume of a browser-started job
     // mints a fresh job id, so the stored JobRecord session is
     // unreachable — the checkpoint is the only copy left. Read it before
     // resolving the plan so the playlist fetch itself is authenticated.
@@ -3275,7 +3275,7 @@ pub async fn download_hls_resumable(
     }
     let downloaded_bytes = Arc::new(AtomicU64::new(already_downloaded));
 
-    // Signed-URL refresh (Slice 4): a 401/403 from a segment (or key)
+    // Signed-URL refresh: a 401/403 from a segment (or key)
     // fetch usually means the signed URLs expired mid-download. Re-resolve
     // the playlist with the same session and selection, swap the fresh
     // URLs into the plan, and retry the segments that are still missing.
@@ -3474,7 +3474,7 @@ fn live_window_skip(next_sequence: Option<u64>, media_sequence: u64, window_len:
 /// stream does not poll forever.
 const LIVE_STALL_LIMIT: u64 = 10;
 
-/// Records a live HLS stream as it arrives (Slice 6). The media playlist
+/// Records a live HLS stream as it arrives. The media playlist
 /// is polled every TARGETDURATION (default 6 s, clamped 2–30 s); each
 /// poll downloads only the segments whose sequence numbers have not been
 /// recorded yet, in order, appending them to a single `.ts` file with the
@@ -3599,7 +3599,7 @@ pub async fn download_hls_live(
                         phase: "recording".into(),
                         // A live recording has no total segment count —
                         // the window keeps growing — so only the done
-                        // count is reported (Slice 7b).
+                        // count is reported.
                         segments_done: Some(recorded),
                         segments_total: None,
                     });
@@ -3648,7 +3648,7 @@ pub async fn download_hls_live(
                 if recorded == 0 {
                     let _ = fs::remove_file(target).await;
                 }
-                // Slice 6 fix round 2 (nit 1): when nothing was
+                // When nothing was
                 // recorded the target is gone with it, so claiming the
                 // partial was kept lies — the message says so only
                 // when a partial actually survives.
@@ -3977,7 +3977,7 @@ enum JoinNextOutcome<T> {
 }
 
 /// Awaits the next finished task in a segment `JoinSet`, or a control
-/// change, whichever comes first (Slice 4, Gemini claim 5).
+/// change, whichever comes first.
 /// `ControlChanged` means the control changed — the caller re-checks
 /// `control.borrow()` and stops, or carries on when the change was a
 /// no-op (e.g. a Running send) — or the task set is empty. A closed
@@ -4008,7 +4008,7 @@ async fn join_next_or_control<T: Send + 'static>(
 }
 
 /// Removes one track's in-progress segment temp files from the work
-/// dir (Slice 7a, claim 5 nit). A segment is written to
+/// dir. A segment is written to
 /// `{prefix}-{index:06}.segment.tmp` and renamed into place only on
 /// success, so any `.segment.tmp` left when the track stops or fails is
 /// garbage: an aborted task can never clean up after itself, and a
@@ -4057,8 +4057,8 @@ async fn download_dash_track(
     if refs.is_empty() { return Err(anyhow!("DASH representation contains no media URLs")); }
 
     let mut tasks = tokio::task::JoinSet::new();
-    // A second receiver watches for control changes (Slice 4, Gemini
-    // claim 5): `changed()` needs &mut, and the coordinator's own
+    // A second receiver watches for control changes: `changed()`
+    // needs &mut, and the coordinator's own
     // receiver is borrowed at loop tops only.
     let mut control_watch = control.clone();
     let mut stopped: Option<DownloadControl> = None;
@@ -4169,9 +4169,9 @@ async fn download_dash_track(
             });
             Ok::<PathBuf, anyhow::Error>(path)
         });
-        // Segments run concurrently up to `connections` (Slice 7b —
+        // Segments run concurrently up to `connections` (
         // the caller's value, already clamped; was the hardcoded
-        // DEFAULT_RESUMABLE_CONNECTIONS before Slice 4, then the
+        // DEFAULT_RESUMABLE_CONNECTIONS before, then the
         // constant itself).
         // The drain waits on the next finished segment OR a control
         // change, so a pause/cancel during a slow segment returns
@@ -4301,7 +4301,7 @@ fn dash_mux_extension(video: &DashResolvedTrack, audio: &DashResolvedTrack) -> &
     // is valid; AAC-in-WebM is not), and H.264 video with Opus audio
     // goes to MP4 too (H.264 cannot go in WebM at all). Either-track
     // WebM would mux an unplayable file for those mixed pairs. The
-    // audit's real case — VP9 + Opus both WebM — still lands in .webm.
+    // VP9 + Opus, both WebM, still lands in .webm.
     if is_webm(&video.mime_type, &video.codecs) && is_webm(&audio.mime_type, &audio.codecs) {
         "webm"
     } else {
@@ -4550,7 +4550,7 @@ async fn remove_dash_resume_files(target: &Path) {
     let _ = fs::remove_file(target).await;
 }
 
-/// Which kind of media checkpoint a sidecar describes (Slice 5: the job
+/// Which kind of media checkpoint a sidecar describes (the job
 /// store reads checkpoints to import orphaned jobs and to report segment
 /// progress, without re-running the downloaders).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4600,7 +4600,7 @@ pub(crate) fn media_checkpoint_info(meta_path: &Path, target: &Path) -> Option<M
         let (done, total) = (state.done_segments(), state.total_segments());
         // The selection is the job's identity for a resume: an orphaned
         // HLS job must re-resolve the master with the same variant and
-        // audio it started with (Slice 4), not fall back to the first
+        // audio it started with, not fall back to the first
         // variant. Old checkpoints carry no selection (None = first).
         return Some(MediaCheckpointInfo {
             kind: MediaKind::Hls,
@@ -4812,7 +4812,7 @@ pub async fn download_dash_resumable(
     connections: usize,
 ) -> Result<DownloadOutcome> {
     // A resume reuses the handoff stored with the checkpoint when the
-    // caller has none (F2) — read it before resolving the plan so the
+    // caller has none, read it before resolving the plan so the
     // manifest fetch itself is authenticated. An explicit caller
     // session always wins.
     let meta_path = partial_download_metadata_path(target);
@@ -4951,7 +4951,7 @@ async fn download_dash_resumable_with_plan(
     let completed = Arc::new(AtomicUsize::new(already_completed));
     let downloaded_bytes = Arc::new(AtomicU64::new(already_downloaded));
 
-    // Signed-URL refresh (Slice 4): a 401/403 from a segment fetch
+    // Signed-URL refresh: a 401/403 from a segment fetch
     // usually means the signed URLs expired mid-download. Re-resolve the
     // manifest with the same session and representation ids, swap the
     // fresh URLs into the plan, and retry the tracks that are still
@@ -5150,10 +5150,9 @@ mod tests {
         assert!(unsupported_hls_reason("#EXTM3U\n#EXTINF:5,\nsegment.ts").is_some());
     }
 
-    /// Day components are real ISO 8601 durations (Slice 7a, Gemini
-    /// 15b): `P1D` is a day, `P0DT0H5M0S` is five minutes. Before the
-    /// fix both parsed as None and the MPD duration was silently
-    /// dropped. The existing time-only cases and the garbage cases
+    /// Day components are real ISO 8601 durations: `P1D` is a day,
+    /// `P0DT0H5M0S` is five minutes. Both must parse, or the MPD
+    /// duration is silently dropped. The existing time-only cases and the garbage cases
     /// keep their old answers.
     #[test]
     fn parse_iso_duration_accepts_day_components() {
@@ -5175,9 +5174,10 @@ mod tests {
     }
 
     /// A comma inside a quoted attribute value is data, not a
-    /// separator (Slice 7a, Gemini 15c): `NAME="English, US"` is one
-    /// attribute. Before the fix the split cut it in half and the name
-    /// came back as just `English`. Unquoted values are unaffected.
+    /// separator: `NAME="English, US"` is one
+    /// attribute. A plain split would cut it in half and the name
+    /// would come back as just `English`. Unquoted values are
+    /// unaffected.
     #[test]
     fn attr_keeps_commas_inside_quoted_values() {
         let attributes = "TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"en\",NAME=\"English, US\",DEFAULT=YES,URI=\"audio.m3u8\"";
@@ -5305,7 +5305,7 @@ mod tests {
         assert!(unsupported_hls_reason("#EXTM3U\n#EXT-X-BYTERANGE:10@0\nseg.ts\n#EXT-X-ENDLIST").is_none());
     }
 
-    // --- Slice 4: AES-128 ---
+    // --- AES-128 ---
 
     #[test]
     fn hls_aes128_media_playlist_parses_key_and_default_iv() {
@@ -5863,8 +5863,7 @@ mod tests {
         // WebM at all.
         let opus_audio = track("audio/webm", Some("opus"));
         assert_eq!(dash_mux_extension(&mp4_video, &opus_audio), "mp4");
-        // Both tracks WebM-family is the real WebM case (the audit's
-        // VP9 + Opus pair, previously muxed to .mp4 with +faststart).
+        // Both tracks WebM-family (VP9 + Opus) is the real WebM case.
         assert_eq!(dash_mux_extension(&webm_video, &opus_audio), "webm");
         // Codecs alone (no webm mime) still mean WebM — but only when
         // the audio is WebM-family too.
@@ -6686,7 +6685,7 @@ mod tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claims 7 + 14): a DASH download at connections=1
+    // A DASH download at connections=1
     // completes with exact bytes and reports real per-segment counts on
     // the live channel — init + media segments against the plan total.
     #[tokio::test]
@@ -6738,7 +6737,7 @@ mod tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claim 7): the same concurrency proof for DASH
+    // The same concurrency proof for DASH
     // at connections=2 — the engine fills exactly 2 segment fetches,
     // not the default 8. The barrier makes the peak deterministic: if
     // the engine opened 8, the peak would read 7+ and fail this test.
@@ -6866,7 +6865,7 @@ mod tests {
     }
 
     /// A segment that fails after its temp file is created must not
-    /// leave the temp behind (Slice 7a, claim 5 nit). Segment 2 is
+    /// leave the temp behind. Segment 2 is
     /// served with an empty body, so its task creates
     /// `video-p0-000002.segment.tmp` and then errors on the empty
     /// file; the download aborts, but the finished segments and the
@@ -6917,7 +6916,7 @@ mod tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // --- Slice 4: signed-URL refresh ---
+    // --- Signed-URL refresh ---
 
     /// A test server that simulates signed-URL expiry for DASH: the MPD
     /// it serves embeds segment URLs with a `?token=N` query. A segment
@@ -7086,7 +7085,7 @@ mod tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // --- Slice 4: prompt pause/cancel (Gemini claim 5) ---
+    // --- Prompt pause/cancel ---
 
     #[tokio::test]
     async fn dash_pause_is_prompt_during_slow_segment() {
@@ -7367,7 +7366,7 @@ mod tests {
             multi_period: false,
         };
         assert!(state.matches_plan(&state));
-        // A referer/UA-only change still matches (F4): the checkpoint is
+        // A referer/UA-only change still matches: the checkpoint is
         // reused instead of restarting and deleting finished segments.
         let mut changed = state.clone();
         let session = changed.session.as_mut().unwrap();
@@ -7454,7 +7453,7 @@ mod tests {
         tokio::fs::remove_dir_all(out_dir).await.unwrap();
     }
 
-    // --- Slice 6: live / subtitles / audio-only / fps ---
+    // --- Live / subtitles / audio-only / fps ---
 
     #[test]
     fn hls_master_subtitles_and_frame_rate_surface_on_variants() {
@@ -7931,7 +7930,7 @@ mod hls_download_tests {
         download_hls_resumable(url, &selection, target, session.as_ref(), control_rx, progress_tx, Arc::new(GlobalRateLimiter::new()), DEFAULT_RESUMABLE_CONNECTIONS).await
     }
 
-    // Slice 7b (Gemini claim 7): the same resumable HLS path, but the
+    // The same resumable HLS path, but the
     // caller chooses the connection count instead of the default.
     async fn run_resumable_with_connections(
         url: &str,
@@ -8096,7 +8095,7 @@ mod hls_download_tests {
 
     #[tokio::test]
     async fn hls_target_name_uses_resolved_container_extension() {
-        // Gemini claim 6: a TS HLS download gets a .ts name and an
+        // A TS HLS download gets a .ts name and an
         // fMP4 one gets .mp4 — the desktop path reserves the target
         // from the resolved extension, not from the caller's filename
         // alone (which misnamed every TS stream as .mp4).
@@ -8196,7 +8195,7 @@ mod hls_download_tests {
 
         // Phase 2: resume with NO session — a desktop resume of a
         // browser-started job mints a fresh job id, so no stored session
-        // is available. The checkpoint must supply it (F2): without the
+        // is available. The checkpoint must supply it: without the
         // fix the playlist fetch goes out without cookies and the server
         // answers 403.
         let (_control_tx, control_rx) = fresh_control();
@@ -8215,7 +8214,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// Slice 5: a 401/403 from inspect is the login wall, not a bare
+    /// A 401/403 from inspect is the login wall, not a bare
     /// status — the panel must show the login label. Covers both
     /// inspect paths: the manifest fetch (fetch_text_with) and the
     /// HEAD/one-byte-GET probe for extensionless URLs.
@@ -8338,7 +8337,7 @@ mod hls_download_tests {
 
     #[tokio::test]
     async fn hls_byterange_server_ignoring_range_streams_window_without_buffering() {
-        // D3 regression: the server ignores Range and answers 200 with
+        // Regression: the server ignores Range and answers 200 with
         // the whole resource. The download must still produce exact bytes
         // — and must not answer any request with 206, proving the
         // 200-fallback path was taken (the old code buffered the whole
@@ -8370,7 +8369,7 @@ mod hls_download_tests {
 
     #[tokio::test]
     async fn hls_map_byterange_seeds_offset_continuation_for_same_uri_segments() {
-        // D4 regression: the MAP range (bytes 0-9 of part.bin) and the
+        // Regression: the MAP range (bytes 0-9 of part.bin) and the
         // first segment range (no offset) share one URI, so the segment
         // must continue after the init range (bytes 10-19), not restart
         // at byte 0. The second segment has an explicit offset (20).
@@ -8395,7 +8394,7 @@ mod hls_download_tests {
 
     #[tokio::test]
     async fn hls_wrong_content_range_on_206_is_rejected() {
-        // D5 regression: the server answers 206 with a Content-Range
+        // Regression: the server answers 206 with a Content-Range
         // for a different span than requested. The download must error
         // (keeping its checkpoint) instead of silently assembling the
         // wrong bytes.
@@ -8647,7 +8646,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // --- Slice 4: AES-128 end-to-end, selection, refresh, concurrency ---
+    // --- AES-128 end-to-end, selection, refresh, concurrency ---
 
     #[tokio::test]
     async fn hls_aes128_download_completes_with_exact_bytes() {
@@ -8713,7 +8712,7 @@ mod hls_download_tests {
         // picks the 360p variant: the download must fetch ONLY the 360p
         // segments + the audio, never the 720p segments (the old code
         // always took the first variant and silently dropped the audio
-        // when given a child playlist — Gemini claim 4).
+        // when given a child playlist).
         let ffmpeg = ffmpeg_available().await;
         let directory = std::env::temp_dir().join(format!("thunderload-hls-select-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&directory).await.unwrap();
@@ -8994,7 +8993,7 @@ mod hls_download_tests {
 
     #[tokio::test]
     async fn hls_resume_after_rotation_uses_fresh_urls_without_refresh() {
-        // Regression test for the Slice 4 re-audit MINOR: on resume the
+        // Regression test: on resume the
         // saved checkpoint's stale segment URLs were kept and the fresh
         // URLs from the resume-time resolve discarded, so the first
         // missing segment 403'd and burned one of the two refreshes.
@@ -9199,7 +9198,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claim 7): the same concurrency proof at
+    // The same concurrency proof at
     // connections=2 — the engine fills exactly 2 segment fetches, not
     // the default 8. The barrier makes the peak deterministic: if the
     // engine opened 8, the peak would read 8 and fail this test.
@@ -9238,7 +9237,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // Slice 7b (Gemini claim 14): the live progress channel reports
+    // The live progress channel reports
     // real per-segment counts for an HLS download — every segment
     // event carries done/total, and the complete event reports all
     // segments done.
@@ -9278,7 +9277,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    // --- Slice 6: audio-only selection, live recording, subtitles ---
+    // --- Audio-only selection, live recording, subtitles ---
 
     #[tokio::test]
     async fn hls_audio_only_selection_downloads_only_the_audio_track() {
@@ -9382,7 +9381,7 @@ mod hls_download_tests {
         (format!("http://{address}"), shutdown, handle)
     }
 
-    /// Slice 6 fix round 2 (nit 1): a live playlist that never lists
+    /// A live playlist that never lists
     /// a segment — same shape as the stalled server, but the window is
     /// always empty, so the recorder stalls with nothing recorded.
     fn spawn_empty_live_hls_server() -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
@@ -9512,7 +9511,7 @@ mod hls_download_tests {
         (format!("http://{address}"), shutdown, handle)
     }
 
-    /// Slice 6 fix (MINOR 2b): a refused live fMP4 recording must leave
+    /// A refused live fMP4 recording must leave
     /// no empty target file behind. The target is created before the
     /// first playlist fetch; the refusal used to return without
     /// removing it, so a failed recording left a 0-byte file on disk.
@@ -9589,7 +9588,7 @@ mod hls_download_tests {
         (format!("http://{address}"), shutdown, handle)
     }
 
-    /// Slice 6 fix (MINOR 2a): a stalled live playlist — no new
+    /// A stalled live playlist, no new
     /// segments for LIVE_STALL_LIMIT consecutive polls — must stop with
     /// a stall error instead of polling forever. The partial recording
     /// of what arrived before the stall is kept.
@@ -9611,7 +9610,7 @@ mod hls_download_tests {
         let result = result.expect("the stalled recorder must stop on its own instead of polling forever");
         let error = result.expect_err("a stalled live playlist must fail, not complete");
         assert!(error.to_string().contains("stall"), "the error must label the stall, got: {error}");
-        // Slice 6 fix round 2 (nit 1): segments arrived before the
+        // Segments arrived before the
         // stall, so the message must say the partial was kept.
         assert!(error.to_string().contains("The partial recording was kept."), "a stall after segments arrived must say the partial was kept, got: {error}");
         let bytes = tokio::fs::read(&target).await.unwrap();
@@ -9661,7 +9660,7 @@ mod hls_download_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
-    /// Slice 6 fix round 2 (nit 1): a live playlist that never lists
+    /// A live playlist that never lists
     /// a segment stalls with nothing recorded — the empty target is
     /// removed, so the error must NOT claim a partial was kept.
     #[tokio::test]

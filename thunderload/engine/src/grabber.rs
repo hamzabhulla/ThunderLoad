@@ -1,4 +1,4 @@
-//! Site grabber (Slice 7, crawl added for the IDM #13 blocker): collect
+//! Site grabber: collect
 //! downloadable media URLs from one page, or crawl a whole site starting
 //! from that page.
 //!
@@ -61,7 +61,7 @@ pub const MAX_CRAWL_PAGES: usize = 100;
 pub const MAX_CRAWL_DEPTH: usize = 5;
 pub const MAX_CRAWL_ITEMS: usize = 1000;
 
-/// Largest page body the desktop grabber will read (R3). Real link
+/// Largest page body the desktop grabber will read. Real link
 /// pages are kilobytes; 8 MiB is far above any of them.
 pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -191,7 +191,7 @@ impl CrawlOptions {
 
 fn classify(path: &str) -> Option<GrabKind> {
     // Decode first: a path like `/file%2Emp4` has no literal dot, so
-    // classify the decoded form (F6). The extension itself is what
+    // classify the decoded form. The extension itself is what
     // matters, and a decoded `%2F` cannot change that.
     let decoded = percent_decode(path);
     let lower = decoded.to_ascii_lowercase();
@@ -239,7 +239,7 @@ fn name_for(url: &Url, kind: GrabKind) -> String {
         // A playlist assembles to one MP4 file, so the item is named
         // after the playlist stem with an .mp4 extension — the same
         // name the extension popup derives for the same stream.
-        // Slice 7c (Gemini claim 9): only a known media extension is
+        // Only a known media extension is
         // replaced, so "my.video" keeps its name ("my.video.mp4")
         // instead of losing ".video" to "my.mp4".
         GrabKind::Hls | GrabKind::Dash => with_extension(&safe_filename(&decoded, "video"), "mp4"),
@@ -321,7 +321,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 /// Blank out spans of the lowercased HTML that are not markup — inline
 /// `<script>`/`<style>` bodies and `<!-- -->` comments — so a `src=`
 /// string inside JavaScript or a comment is not mistaken for a real
-/// attribute (F5). Blanking replaces chars with spaces, so byte
+/// attribute. Blanking replaces chars with spaces, so byte
 /// positions stay aligned with the original HTML the values are read
 /// from.
 fn blank_non_markup(lower: &str) -> String {
@@ -373,7 +373,7 @@ struct AttrValue {
 ///
 /// The old scan searched the whole document for the substrings `src`
 /// / `href`, so it matched inside other attributes' quoted values
-/// and in bare body text (M-19). This walk only ever looks inside
+/// and in bare body text. This walk only ever looks inside
 /// `<...>` tags: it finds the next `<`, takes the tag up to its `>`
 /// outside quotes, then walks the attributes left to right, skipping
 /// each value whole — quoted or unquoted — so a `src=` string inside
@@ -728,7 +728,7 @@ fn shared_client() -> Result<reqwest::Client> {
 /// so pages that need a login or load media with JavaScript may come
 /// back empty. The extension's live-DOM scan is the full path for
 /// those pages. Callers that DO hold a session use
-/// `grab_page_media_with_session` (Slice 5): the session's cookies,
+/// `grab_page_media_with_session`: the session's cookies,
 /// Referer and User-Agent are applied to the page fetch, so a
 /// login-walled page answers instead of 403ing.
 pub async fn grab_page_media(page_url: &str) -> Result<PageMediaList> {
@@ -762,7 +762,7 @@ async fn fetch_page_html(
         .send()
         .await
         .context("Could not fetch the page")?;
-    // A 401/403 is the login wall — show the label alone (Slice 5);
+    // A 401/403 is the login wall, show the label alone;
     // anything else keeps its context.
     let mut response = response.error_for_status().context("The page request failed").map_err(
         |error| match crate::session::auth_failure_label(&error) {
@@ -771,7 +771,7 @@ async fn fetch_page_html(
         },
     )?;
     let final_url = response.url().to_string();
-    // Read the body in chunks with a size cap (R3): an unbounded
+    // Read the body in chunks with a size cap: an unbounded
     // `response.text()` lets a huge or streaming page eat memory for
     // the full 30 s timeout. 8 MiB is far above any real link page.
     let mut body: Vec<u8> = Vec::new();
@@ -1019,7 +1019,7 @@ mod tests {
 
     #[test]
     fn comment_opener_inside_script_does_not_blank_the_rest() {
-        // P2: a `<!--` inside JavaScript is not a comment opener — the
+        // A `<!--` inside JavaScript is not a comment opener, the
         // old order blanked from it to the end of the document, so the
         // real link below the script was lost.
         let list = extract_page_media(
@@ -1156,8 +1156,8 @@ mod tests {
 
     #[test]
     fn ignores_src_inside_another_attributes_quoted_value() {
-        // M-19: a `src=` string inside another attribute's quoted
-        // value is not a real attribute — the audit's example. The
+        // A `src=` string inside another attribute's quoted
+        // value is not a real attribute. The
         // real link in the same document is still extracted.
         let list = extract_page_media(
             &html(
@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn ignores_src_and_href_in_bare_body_text() {
-        // M-19: `src=`/`href=` in bare text is not an attribute.
+        // `src=`/`href=` in bare text is not an attribute.
         let list = extract_page_media(
             &html(
                 r#"the clip is at src=https://example.com/phantom.mp4 and
@@ -1202,7 +1202,7 @@ mod tests {
 
     #[test]
     fn ignores_src_and_href_inside_textarea_and_title() {
-        // M-19: `<textarea>` and `<title>` hold raw text, not markup,
+        // `<textarea>` and `<title>` hold raw text, not markup,
         // so markup-looking text inside them is not a real attribute.
         let list = extract_page_media(
             &html(
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn ignores_src_and_href_inside_xmp() {
-        // M-19 follow-up: `<xmp>` holds raw text like `<textarea>`
+        // `<xmp>` holds raw text like `<textarea>`
         // and `<title>`, so markup-looking text inside it is not a
         // real attribute.
         let list = extract_page_media(
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn extract_page_links_ignores_href_in_text_and_attribute_values() {
-        // The same M-19 shapes must not yield crawl links either.
+        // The same shapes must not yield crawl links either.
         let links = extract_page_links(
             &html(
                 r#"see href=https://example.com/ghost.html for details
@@ -1248,8 +1248,8 @@ mod tests {
 
     #[test]
     fn ignores_src_inside_quoted_value_with_space_before_it() {
-        // M-19 audit FAIL: with a space inside the quoted value
-        // before the inner `src=`, the value skip used to stop at
+        // A space inside the quoted value before the inner `src=`
+        // must not stop the value skip at
         // that space and re-enter mid-value, yielding a phantom
         // entry for the inner URL. The real link must still be
         // extracted.
@@ -1309,7 +1309,7 @@ mod tests {
 
     #[test]
     fn extract_page_links_ignores_href_inside_quoted_value_with_space_before_it() {
-        // The same M-19 shape must not yield a crawl link either.
+        // The same shape must not yield a crawl link either.
         let links = extract_page_links(
             &html(
                 r#"<div title="see href=https://example.com/phantom.html here"></div>
@@ -1743,7 +1743,7 @@ mod tests {
     }
 
     /// A server that accepts but never answers must fail within the
-    /// 30 s total timeout instead of hanging the Tauri command (F4).
+    /// 30 s total timeout instead of hanging the Tauri command.
     /// Ignored in the normal suite: it deliberately waits out the
     /// timeout. Run with `cargo test -p thunderload-engine -- --ignored`.
     #[tokio::test]
@@ -1804,7 +1804,7 @@ mod tests {
         assert!(grab_page_media("not a url").await.is_err());
     }
 
-    /// Slice 5: the grabber with a session can fetch a login-walled
+    /// The grabber with a session can fetch a login-walled
     /// page (cookies + Referer + UA on the page fetch); without one
     /// the 403 carries the login label instead of a bare status.
     #[tokio::test]

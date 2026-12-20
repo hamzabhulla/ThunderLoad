@@ -434,7 +434,7 @@ impl TokenStore {
         // Re-pairing the same browser replaces its old entry (and
         // kills the old token) instead of piling up duplicate rows
         // in Settings. The label comes from the extension, so two
-        // browsers that share a label share an entry; Slice 2 sends
+        // Browsers that share a label share an entry; the extension sends
         // distinct labels per browser.
         let previous = self.browsers.clone();
         self.browsers.retain(|entry| entry.browser != browser);
@@ -1951,7 +1951,7 @@ mod tests {
         let auth = format!("Authorization: Bearer {token}\r\n");
 
         // Audio-only pick: audio id alone collapses to a bare audio
-        // selector on the desktop side (M-34), so validation passes.
+        // selector on the desktop side, so validation passes.
         let (status, _body) = http(
             handle.port(),
             &post(

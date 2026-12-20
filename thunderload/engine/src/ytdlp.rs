@@ -1,4 +1,4 @@
-//! yt-dlp routing (Slice 3, option b — on-demand tools).
+//! yt-dlp routing (on-demand tools).
 //!
 //! YouTube's desktop web client serves SABR over UMP: `adaptiveFormats`
 //! arrive without a `url`, so no sniffer — however good — can produce a
@@ -7,16 +7,15 @@
 //! direct URLs. The same routing covers the other API-driven social
 //! sites (Instagram, TikTok, X, Facebook, Reddit, Twitch, Vimeo).
 //!
-//! Bundling (Hamza's decision, option b): NEITHER tool is bundled —
-//! the installer stays ~5 MB. yt-dlp and Deno download on first use,
+//! Neither tool is bundled, so the installer stays ~5 MB. yt-dlp
+//! and Deno download on first use,
 //! with explicit user consent (the download button IS the consent —
 //! never a silent background fetch), visible progress, and SHA256
 //! verification against the pinned hashes below before use.
 //!
-//! Licenses (verified live 2026-11-17): yt-dlp is Unlicense (public
-//! domain — the research report's §8 table says "GPL", which is
-//! wrong); Deno is MIT. Nothing is bundled, so no installer change —
-//! the license facts live here, where the tools are resolved.
+//! Licenses: yt-dlp is Unlicense (public domain) and Deno is MIT.
+//! Nothing is bundled, so the license facts live here, where the
+//! tools are resolved.
 //!
 //! Player-client chain (measured live 2026-11-17 on Big Buck Bunny,
 //! `aqz-KE-bpKQ`): `default,android_vr` returns 54 formats up to
@@ -29,7 +28,7 @@
 //! Direct download, not extract-only: yt-dlp downloads the video
 //! itself. Extract-only would hand the engine signed googlevideo URLs
 //! that expire in 60–180 s and force the engine to re-implement
-//! fragment downloading — that is Slice 4's work, duplicated.
+//! fragment downloading, which duplicates the media engine.
 
 use anyhow::{anyhow, Context, Result};
 use crate::download::{
@@ -102,9 +101,7 @@ pub const DENO_ZIP_MACOS_X86_64_SHA256: &str =
 /// docs for the live measurement behind this order.
 pub const PLAYER_CLIENT_CHAIN: &str = "default,android_vr,tv,ios,web_safari";
 
-/// Per-OS download URLs (P0-13b): the old code returned the Windows
-/// asset URL on every platform, so a Linux/macOS download fetched a
-/// `.exe` / Windows zip it could never run. yt-dlp ships one
+/// Per-OS download URLs. yt-dlp ships one
 /// standalone binary per OS (`yt-dlp.exe`, `yt-dlp_linux`,
 /// `yt-dlp_macos`); Deno ships one zip per OS+arch.
 const YTDLP_DOWNLOAD_URL_WINDOWS: &str =
@@ -129,7 +126,7 @@ pub const DENO_ZIP_SIZE_BYTES: u64 = 42_917_472;
 
 /// One of the two on-demand tools. Internal ids only — the UI renders
 /// the plain display name ("yt-dlp" / "Deno") wherever it talks about
-/// a download, per Hamza's final call: the name is shown on both the
+/// a download, the name is shown on both the
 /// consent step and the progress step, never a generic label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,7 +150,7 @@ impl YtDlpTool {
             YtDlpTool::Deno => "Deno",
         }
     }
-    /// On-disk file name for this platform (P0-13b): the `.exe`
+    /// On-disk file name for this platform: the `.exe`
     /// suffix is Windows-only — Linux/macOS ship plain `yt-dlp`
     /// and `deno` binaries.
     pub fn file_name(self) -> &'static str {
@@ -174,7 +171,7 @@ impl YtDlpTool {
             }
         }
     }
-    /// Download URL for this platform's release asset (P0-13b).
+    /// Download URL for this platform's release asset.
     pub fn download_url(self) -> &'static str {
         match self {
             YtDlpTool::YtDlp => {
@@ -516,7 +513,7 @@ fn verify_tool_digest(tool: YtDlpTool, digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// On-disk trust (MINOR 10): the tools live in a user-writable
+/// On-disk trust: the tools live in a user-writable
 /// folder, so a hash checked once at download time is not enough — a
 /// binary swapped in afterwards would run unchecked, and a
 /// user-dropped manual file was trusted on sight. Every launch
@@ -1232,7 +1229,7 @@ pub struct YtDlpInspect {
     pub title: Option<String>,
     pub variants: Vec<VideoVariant>,
     /// True when this result came from the generic extractor fallback
-    /// (Slice 6): the page had no site-specific extractor, so yt-dlp
+    /// the page had no site-specific extractor, so yt-dlp
     /// read whatever generic formats the page itself exposes. The
     /// caller never lets a generic result overwrite a real inspect.
     pub generic: bool,
@@ -1368,7 +1365,7 @@ pub async fn inspect_page(
 /// panel's VideoVariant rows. Fails with ToolsMissing when yt-dlp is
 /// not on disk yet (the caller shows the consent UI), and with a
 /// plain-language failure label otherwise.
-/// `force_generic` (Slice 6) runs yt-dlp with `--force-generic-extractor`:
+/// `force_generic` runs yt-dlp with `--force-generic-extractor`:
 /// the fallback when sniffing and the normal inspect found nothing
 /// usable for a page. The generic extractor reads whatever formats the
 /// page itself exposes (direct media links, embedded players) — it
@@ -1382,7 +1379,7 @@ pub async fn inspect_page_with(
     session: Option<&SessionHeaders>,
     force_generic: bool,
 ) -> Result<YtDlpInspect> {
-    // N2: the full public-URL validator, not a scheme-only check.
+    // The full public-URL validator, not a scheme-only check.
     crate::session::validate_public_http_url(url).context("Invalid page URL")?;
     // Verified before executing: missing → ToolsMissing (consent UI),
     // swapped → a plain refusal. Never run an unverified binary.
@@ -1548,10 +1545,10 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             }
         }
     };
-    // Live info (Slice 6): yt-dlp reports it at the top level. Every
+    // Live info: yt-dlp reports it at the top level. Every
     // row from a live info dict is a live row — the UIs prefix "Live · ".
     let is_live = info.get("is_live").and_then(|value| value.as_bool()).unwrap_or(false);
-    // Subtitles (Slice 6): yt-dlp's `subtitles` dict maps language →
+    // Subtitles: yt-dlp's `subtitles` dict maps language →
     // [{url, ext, ...}]. One row per language, first usable entry only,
     // attached to every video variant. Formats the downloader cannot
     // serve (anything but a direct vtt/ttml/srt file) are skipped, never
@@ -1931,7 +1928,7 @@ impl std::error::Error for YtDlpFailure {}
 /// A progress line for a completed transfer smaller than this is
 /// the m3u8 manifest fetch, not media: yt-dlp prints
 /// `100.0%|780|780` for the playlist before the media lines start,
-/// and that line must never set the job total (Hamza's video showed
+/// and that line must never set the job total (this once left
 /// the Size column frozen at the manifest's 780 B). A real media
 /// file under this size would lose its progress lines, the download
 /// itself still completes and the finish path reports 100%, but no
@@ -2186,7 +2183,7 @@ pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
         total,
         percent,
         phase: "Downloading".into(),
-        // yt-dlp reports bytes only — no segment counts (Slice 7b).
+        // yt-dlp reports bytes only, no segment counts.
         segments_done: None,
         segments_total: None,
     })
@@ -2269,7 +2266,7 @@ pub async fn download_page(
     mut control: watch::Receiver<DownloadControl>,
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
 ) -> Result<(DownloadOutcome, Option<PathBuf>)> {
-    // N2: the full public-URL validator, not a scheme-only check.
+    // The full public-URL validator, not a scheme-only check.
     crate::session::validate_public_http_url(url).context("Invalid page URL")?;
     let trimmed_selector = format_selector.trim();
     if trimmed_selector.is_empty() {
@@ -2436,7 +2433,7 @@ pub async fn download_page(
     // Pause and Cancel are latched: a control change observed while
     // the child is still running kills the process tree immediately
     // (no waiting for the current fragment — that wait is the old
-    // Pause/Cancel hang, Gemini claim 5).
+    // Pause/Cancel hang).
     let outcome: Result<(DownloadOutcome, Option<PathBuf>)> = loop {
         tokio::select! {
             line = line_rx.recv() => {
@@ -2461,8 +2458,7 @@ pub async fn download_page(
                                 // staying responsive to Pause/Cancel —
                                 // a bare child.wait() here would ignore
                                 // a pause until the child exits on its
-                                // own (same class as Gemini claim 5,
-                                // narrower window).
+                                // own, in a narrower window.
                                 let waited = loop {
                                     tokio::select! {
                                         result = child.wait() => {
@@ -2540,8 +2536,8 @@ pub async fn download_page(
     // The drain tasks must not hold up the return. An orphaned child
     // (e.g. ffmpeg outliving a killed yt-dlp) can keep a pipe's write
     // end open long after the direct child is gone, so awaiting the
-    // drains would delay Pause/Cancel by the orphan's lifetime — the
-    // same class as Gemini claim 5. The outcome no longer needs
+    // drains would delay Pause/Cancel by the orphan's lifetime.
+    // The outcome no longer needs
     // anything from them: finish_download already read the stderr
     // text it needed, and no stdout line after the break matters.
     // Abort instead of awaiting; the pipes close with the tasks.
@@ -3330,7 +3326,7 @@ mod tests {
         assert!(failure_label("something totally new").contains("download helper"));
     }
 
-    // Slice 6: live info marks every row live, fps rides on the format,
+    // Live info marks every row live, fps rides on the format,
     // and the subtitles dict attaches one entry per language.
     #[tokio::test]
     async fn map_formats_marks_live_and_attaches_subtitles_and_fps() {
@@ -3409,7 +3405,7 @@ mod tests {
 
     #[test]
     fn tool_file_names_and_download_urls_are_per_os() {
-        // P0-13b: no `.exe` and no Windows asset URL off Windows.
+        // No `.exe` and no Windows asset URL off Windows.
         if cfg!(target_os = "windows") {
             assert_eq!(YtDlpTool::YtDlp.file_name(), "yt-dlp.exe");
             assert_eq!(YtDlpTool::Deno.file_name(), "deno.exe");
@@ -3511,7 +3507,7 @@ mod tests {
     // platform tool file (`yt-dlp` / `yt-dlp.exe`).
     // They execute on Unix only — Windows CreateProcess cannot run a
     // text file named .exe (ERROR_BAD_EXE_FORMAT), and Windows CI runs
-    // `cargo test --workspace`, so the three Slice 3 tests that spawned
+    // `cargo test --workspace`, so the three tests that spawned
     // the fake would fail there. Every test that SPAWNS the fake is
     // therefore #[cfg(unix)]; the pure-function tests run everywhere.
     // A portable (compiled) fake is a follow-up, not this fix.
@@ -3745,7 +3741,7 @@ exec sleep 30
 
     #[tokio::test]
     async fn cleanup_partial_removes_partials_but_keeps_unrelated_files() {
-        // P0-01: call cleanup_partial directly — a real video.mp4.part
+        // Call cleanup_partial directly, a real video.mp4.part
         // must go, while a video.pdf sharing the same stem (the decoy)
         // and the finished video.mp4 must survive. The whitelist is
         // "{stem}." + .part / .part-Frag / .ytdl / .temp. — a file
