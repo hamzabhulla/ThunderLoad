@@ -1,4 +1,4 @@
-// ThunderLoad MAIN-world media hook (Slice 2).
+// ThunderLoad MAIN-world media hook.
 //
 // Runs in the page's own JavaScript world (manifest content_scripts
 // "world": "MAIN", document_start) so it can see what the isolated
@@ -93,8 +93,8 @@
   }
 
   // Handshake: the isolated content script pings for the token; the
-  // hook answers with HELLO, echoing the PING's nonce (Slice 3
-  // MINOR (a)) so the content script can tell a fresh HELLO from a
+  // hook answers with HELLO, echoing the PING's nonce, so the
+  // content script can tell a fresh HELLO from a
   // replayed one. The hook also announces itself once at startup
   // (in case a listener is already attached) — that HELLO carries
   // no nonce and is ignored until a PING is answered.

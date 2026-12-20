@@ -90,7 +90,7 @@
     return { state: "app-not-running", path: "none" };
   }
 
-  // Slice 3: opening the closed app from the extension. The
+  // Opening the closed app from the extension. The
   // installer registers thunderload:// for the app, and the bare
   // open URL is the only one this extension ever fires: it carries
   // no download, no arguments, nothing for the app to act on

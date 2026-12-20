@@ -42,8 +42,6 @@ Browser downloads need one pairing per browser. No extension ID to copy:
 2. Open the ThunderLoad extension in the browser and click Connect.
 3. ThunderLoad shows an Allow prompt naming the browser. Choose Allow once and that browser stays paired; it reconnects on its own after that. Paired browsers are listed in Settings → Browser link, where any of them can be removed.
 
-<!-- Screenshots: pending real screenshots from Hamza's machine (docs/screenshots/desktop-queue.png, extension-popup.png, demo.gif). No AI-generated imagery — add the section back once the files exist. -->
-
 ## Features
 
 **Downloads that survive interruptions**

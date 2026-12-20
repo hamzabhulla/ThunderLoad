@@ -24,7 +24,7 @@ for (const [name,manifest] of [["Chromium",chromium],["Firefox",firefox]]) {
   if (!manifest.host_permissions?.includes("<all_urls>")) throw new Error(name+" must request <all_urls> host access for automatic detection");
   const script = manifest.content_scripts?.[0];
   if (!script || !script.matches?.includes("<all_urls>") || !script.js?.includes("content.js") || script.run_at !== "document_idle" || script.all_frames !== true) throw new Error(name+" must auto-inject content.js on every page (all frames, document_idle)");
-  // Slice 2: the MAIN-world hook (hook.js) runs in the page's own
+  // The MAIN-world hook (hook.js) runs in the page's own
   // JavaScript world at document_start so it can wrap MediaSource /
   // fetch / XHR before page scripts run. Chrome supports world MAIN
   // since 111 (manifest requires 116); Firefox since 128 (manifest
@@ -34,20 +34,16 @@ for (const [name,manifest] of [["Chromium",chromium],["Firefox",firefox]]) {
   if (!hook || !hook.js?.includes("hook.js") || hook.run_at !== "document_start" || hook.all_frames !== true) throw new Error(name+" must inject hook.js in the MAIN world at document_start (all frames)");
 }
 if (!firefox.browser_specific_settings?.gecko?.id) throw new Error("Firefox manifest needs a stable Gecko add-on ID");
-// Slice 6: Firefox blocking build + GenericIE + interception transport
+// Firefox blocking build + GenericIE + interception transport
 // + live/subtitles. Firefox — and only Firefox — requests
 // webRequestBlocking so the background can cancel a navigation to a
 // direct media file and hand it to the desktop engine; Chrome MV3
 // cannot block, so its manifest must NOT carry the permission.
 if (!firefox.permissions?.includes("webRequestBlocking")) throw new Error("Firefox manifest must request webRequestBlocking for the blocking download handoff");
 if (chromium.permissions?.includes("webRequestBlocking")) throw new Error("Chromium manifest must NOT request webRequestBlocking (MV3 cannot block)");
-// P1 #28 (Gemini cross-check): the gate never checked
-// data_collection_permissions, alarms, or manifest parity, so it
-// would have passed the AMO auto-reject gap. MERGE ORDER: the
-// data_collection_permissions field lands in Slice F (P0 #6,
-// PR #35), still unmerged — this gate FAILS on origin/main until
-// PR #35 merges. That is the gate working as intended: do not
-// weaken it to a warning and do not add the field here.
+// Check data_collection_permissions too: without it AMO rejects
+// the submission outright, and a missing field would otherwise
+// pass this validator unnoticed.
 // Categories per MDN browser_specific_settings (gecko):
 // required holds "none" alone, or one or more of the personal-data
 // categories; optional holds one or more of those plus
@@ -79,21 +75,21 @@ for (const key of ["permissions", "optional_permissions", "host_permissions"]) {
   for (const permission of chromiumSet) if (!firefoxSet.has(permission)) throw new Error("Permission " + JSON.stringify(permission) + " is in manifest.json " + key + " but missing from manifest.firefox.json");
   for (const permission of firefoxSet) if (!chromiumSet.has(permission) && !(key === "permissions" && FIREFOX_ONLY_PERMISSIONS.has(permission))) throw new Error("Permission " + JSON.stringify(permission) + " is in manifest.firefox.json " + key + " but missing from manifest.json");
 }
-// Slice 3: yt-dlp routing contract. The background must handle the
+// yt-dlp routing contract. The background must handle the
 // new YTDLP message types; the panel and popup must show the tool by
 // name on the consent + progress steps ("yt-dlp download ho raha
 // hai" / "Deno download ho raha hai") and must never show a generic
-// "downloading tool" label. No manifest permission was added for
-// this slice (the tools run in the desktop app, not the extension).
+// "downloading tool" label. No manifest permission is needed for
+// this (the tools run in the desktop app, not the extension).
 const background = await readFile(resolve(ext, "background.js"), "utf8");
 // The background uses the alarms API for its 30 s intercept-flush
 // ticker (alarms.create + onAlarm). The same background.js ships in
 // both builds, so both manifests must declare the permission: the
 // code falls back to setInterval without it, which is unreliable
 // in an MV3 service worker, so a missing declaration would silently
-// degrade the flush instead of failing loudly. (PRIVACY.md
-// disclosure of alarms is Slice 2's job; this gate checks
-// manifest-vs-code consistency only.)
+// degrade the flush instead of failing loudly. The alarms
+// disclosure lives in PRIVACY.md; this check covers
+// manifest-vs-code consistency only.
 if (background.includes("alarms.create") || background.includes("alarms.onAlarm")) {
   for (const [name, manifest] of [["Chromium", chromium], ["Firefox", firefox]]) {
     if (!manifest.permissions?.includes("alarms")) throw new Error(name + " manifest must declare the alarms permission used by background.js");
@@ -112,7 +108,7 @@ for (const [name, text] of [["content.js", content], ["popup.js", popup]]) {
 }
 if (!content.includes("YTDLP_INSPECT") || !content.includes("YTDLP_DOWNLOAD")) throw new Error("content.js must run the yt-dlp panel flow");
 if (!popup.includes("YTDLP_INSPECT") || !popup.includes("YTDLP_DOWNLOAD")) throw new Error("popup.js must run the yt-dlp inspect flow");
-// Slice 5: auth forwarding + IDM-style panel contract. yt-dlp
+// Auth forwarding + IDM-style panel contract. yt-dlp
 // inspect and download must carry the page URL as the referer, so a
 // login-walled video inspects and downloads with the session instead
 // of 403ing (cookies + UA ride the session bundle).
@@ -123,7 +119,7 @@ if (!background.includes("referer: pageUrl") || !background.includes("referer: m
 if (!background.includes("jobId")) throw new Error("background.js must pass the jobId through to the panel");
 if (!content.includes("p-progress") || !content.includes("download.progress")) throw new Error("content.js must show live download progress in the panel");
 if (!content.includes("p-title-text")) throw new Error("content.js must show the video/page title at the top of the panel");
-// Slice 6: Firefox blocking build + GenericIE + interception transport
+// Firefox blocking build + GenericIE + interception transport
 // + live/subtitles. The generic result lives on a separate cache key
 // and never overwrites a real inspect; an intercepted download is
 // queued and retried instead of dropped; the panel/popup show live
