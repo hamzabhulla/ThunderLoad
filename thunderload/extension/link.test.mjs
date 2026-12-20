@@ -554,5 +554,23 @@ function fakeClock() {
     "Download all: 1 started, progress could not be saved.");
 }
 
+// Requests the app cannot repeat as a plain GET stay with the
+// browser: a submission body and an Authorization header never
+// reach the downloads API or the session bundle.
+check("plain GET repeats", ThunderLink.requestNeedsOriginalRequest("GET", ["Accept", "Referer"]), false);
+check("HEAD repeats", ThunderLink.requestNeedsOriginalRequest("HEAD", []), false);
+check("missing method reads as GET", ThunderLink.requestNeedsOriginalRequest(undefined, []), false);
+check("POST needs the original", ThunderLink.requestNeedsOriginalRequest("POST", ["Content-Type"]), true);
+check("PUT needs the original", ThunderLink.requestNeedsOriginalRequest("put", []), true);
+check("Authorization needs the original",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Accept", "Authorization"]), true);
+check("header name case does not matter",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["authorization"]), true);
+check("Proxy-Authorization needs the original",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Proxy-Authorization"]), true);
+check("cookies alone repeat through the session",
+  ThunderLink.requestNeedsOriginalRequest("GET", ["Cookie", "User-Agent"]), false);
+check("missing header list is empty", ThunderLink.requestNeedsOriginalRequest("GET", undefined), false);
+
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

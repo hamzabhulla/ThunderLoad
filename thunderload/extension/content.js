@@ -1104,7 +1104,7 @@
       // that succeeds clears it; a direct panel runs no inspect.
       if (panelPrimary?.kind === "Direct media") return;
       panelDownloadState = { label: "Download", phase: "error", text: (notice.error || "Download failed.") + (notice.detail ? " (" + notice.detail + ")" : ""), fromNotice: true };
-    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown") {
+    } else if (notice.kind === "intercept-fallback" || notice.kind === "context-fallback" || notice.kind === "browser-fallback" || notice.kind === "intercept-failed" || notice.kind === "intercept-unknown" || notice.kind === "intercept-skipped") {
       // A fallback notice has no tabId, so it is matched by URL
       // instead, and shown with the same sentence the popup uses.
       // A failed fallback is a stored failure like any other,

@@ -155,20 +155,48 @@ function engineErrorMessage(message) {
 // the stored notice is shown again on later opens.
 const BROWSER_FALLBACK_MESSAGE = "Download started in the browser. Connect the desktop app for engine downloads.";
 
-// URLs of browser downloads this extension started itself. The
-// interceptor skips a marked URL once, so a fallback or subtitle
-// download is never cancelled and re-routed to the app. Chrome
-// leaves byExtensionId empty on the onCreated snapshot, so this
-// mark is the only guard that works there. It is added before the
-// download starts because onCreated can fire before the download
-// call resolves; the timeout clears a mark whose onCreated never
-// fires, so a later manual download of the same URL is skipped
-// for a minute at most, and skipping only means it downloads in
-// the browser anyway.
-const fallbackUrls = new Set();
+// URLs of browser downloads this extension started itself, with
+// the filename each one was started under. The interceptor skips
+// a marked URL once, so a fallback or subtitle download is never
+// cancelled and re-routed to the app. Chrome leaves byExtensionId
+// empty on the onCreated snapshot, so this mark is the only guard
+// that works there. The filename rides along because the
+// filename-determination listener below has to hand it back:
+// registering that listener makes Chrome name the download from
+// the server response and drop the name passed to
+// downloads.download, so the chosen name only survives if the
+// listener suggests it again. Marks queue per URL, so two own
+// downloads of one URL under different names each keep theirs.
+// A mark is added before the download starts because the events
+// can fire before the download call resolves; the timeout clears
+// a mark whose event never fires, so a later manual download of
+// the same URL is skipped for a minute at most, and skipping
+// only means it downloads in the browser anyway.
+const fallbackUrls = new Map();
+function markFallbackUrl(url, filename) {
+  const marks = fallbackUrls.get(url) || [];
+  const mark = { filename: filename || "" };
+  marks.push(mark);
+  fallbackUrls.set(url, marks);
+  return mark;
+}
+function takeFallbackMark(url) {
+  const marks = fallbackUrls.get(url);
+  if (!marks || !marks.length) return null;
+  const mark = marks.shift();
+  if (!marks.length) fallbackUrls.delete(url);
+  return mark;
+}
+function dropFallbackMark(url, mark) {
+  const marks = fallbackUrls.get(url);
+  if (!marks) return;
+  const at = marks.indexOf(mark);
+  if (at >= 0) marks.splice(at, 1);
+  if (!marks.length) fallbackUrls.delete(url);
+}
 
 async function browserDownload(url, filename) {
-  fallbackUrls.add(url);
+  const mark = markFallbackUrl(url, filename);
   const options = { url, filename: filename || undefined, saveAs: false, conflictAction: "uniquify" };
   try {
     if (globalThis.browser && typeof globalThis.browser.downloads?.download === "function") {
@@ -186,7 +214,7 @@ async function browserDownload(url, filename) {
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   } finally {
-    setTimeout(() => fallbackUrls.delete(url), 60000);
+    setTimeout(() => dropFallbackMark(url, mark), 60000);
   }
 }
 // H7: Firefox MV3 <all_urls> host access is granted at install (FF
@@ -776,16 +804,40 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   return { ok: false, cause: result?.cause || null, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
 }
 
-// Download interception: every browser download goes through
-// ThunderLoad instead of the browser. onCreated fires when the
-// download starts, before any bytes land, so cancel + erase + a
-// engine start swaps the app in with no partial file left behind.
-// Only a closed app hands the file back to the browser (see the
-// queue below); any other failure stops with a stored notice.
-// Own downloads (started
-// by this extension, e.g. the context-menu fallback) are never
-// intercepted — that would loop forever. Incognito and non-http(s)
-// downloads stay with the browser.
+// Download interception: browser downloads go through
+// ThunderLoad instead of the browser, where the app can repeat
+// the request on its own. Only a closed app hands the file back
+// to the browser (see the queue below); any other failure stops
+// with a stored notice. Own downloads (started by this
+// extension, e.g. the context-menu fallback) are never
+// intercepted, that would loop forever. Incognito, non-http(s)
+// and other extensions' downloads stay with the browser: another
+// extension may have started its download with a method or
+// headers of its own, and none of that is visible here.
+//
+// The decision runs at filename determination where the browser
+// offers it (Chrome). At onCreated the item carries the final
+// URL after redirects but no filename yet, so reading the name
+// there hands the app a URL-derived guess instead of the
+// server-provided Content-Disposition name. The determination
+// event carries both, and the download cannot complete until
+// the listener answers, so the checks below can run first and
+// the cancel lands before any file is finished. Bytes can still
+// arrive while the answer is held, they are discarded with the
+// cancelled download. Firefox has no determination event, so
+// there the decision runs at onCreated and the name is whatever
+// the item carries at that point, which can still be the
+// URL-derived one. That is a Firefox limit, not a choice.
+//
+// The app is handed the final URL, the address that actually
+// served the file, with the page referer and the session bundle
+// captured for that URL. Repeating the original address would
+// make the app re-walk a redirect chain that may need the
+// browser's cookies on the first hop, which the origin-pinned
+// session bundle would not send to the file's origin anyway.
+// The original address is kept on the queue entry for the
+// closed-app browser fallback, where repeating the user's own
+// GET is the faithful retry and can mint a fresh redirect.
 const INTERCEPT_SETTING_KEY = "interceptBrowserDownloads";
 let interceptEnabled = true;
 const interceptReady = (api.storage?.local?.get({ [INTERCEPT_SETTING_KEY]: true }) || Promise.resolve({}))
@@ -801,56 +853,256 @@ function downloadsCancel(id) {
   return new Promise((resolve) => { api.downloads.cancel(id, () => resolve()); });
 }
 function downloadsErase(id) {
-  if (globalThis.browser && typeof globalThis.browser.downloads?.erase === "function") return globalThis.browser.downloads.erase(id);
-  return new Promise((resolve) => { api.downloads.erase(id, () => resolve()); });
+  // Erase takes a query, not an id: passing the bare number
+  // quietly erases nothing and leaves the cancelled entry in
+  // the browser's download list.
+  if (globalThis.browser && typeof globalThis.browser.downloads?.erase === "function") return globalThis.browser.downloads.erase({ id });
+  return new Promise((resolve) => { api.downloads.erase({ id }, () => resolve()); });
+}
+function downloadsSearch(id) {
+  if (globalThis.browser && typeof globalThis.browser.downloads?.search === "function") return globalThis.browser.downloads.search({ id });
+  return new Promise((resolve) => { api.downloads.search({ id }, (items) => resolve(items || [])); });
 }
 function cleanDownloadFilename(name, fallback) {
   const cleaned = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").slice(0, 180);
   return cleaned || fallback;
 }
-async function interceptDownload(downloadItem) {
+function downloadFilename(item, url) {
+  const fromItem = String(item?.filename || "").split(/[\\/]/).pop() || "";
+  return cleanDownloadFilename(fromItem, safeFilenameFromUrl(url, "download.bin"));
+}
+function urlHasCredentials(url) {
+  try {
+    const parsed = new URL(url);
+    return !!(parsed.username || parsed.password);
+  } catch (_) { return false; }
+}
+function urlWithoutCredentials(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  } catch (_) { return String(url || ""); }
+}
+
+// Requests the app cannot repeat: a non-GET method carries a
+// body and an Authorization header carries a credential, and
+// the downloads API exposes neither. The only place either is
+// visible is the request itself, so navigation requests are
+// observed as they are sent and the ones that need their
+// original request are remembered by URL for a few minutes,
+// long enough for a slow server to answer and turn the request
+// into a download. Only the method and the header names are
+// read, never a header value, and nothing here is stored or
+// sent anywhere. A redirect hop of a remembered request is
+// remembered too, so a form submission that redirects to the
+// file still matches the download it becomes. Matching is by
+// URL, so a plain GET of an address that was submitted to
+// minutes earlier is left with the browser as well; that is
+// the safe direction, the file still downloads, and the notice
+// says why. What this cannot see stays a limit: a download
+// another extension started through the downloads API never
+// crosses webRequest (those are skipped by byExtensionId), a
+// custom header a service worker or another extension added is
+// not recognised, and a worker restart between the request and
+// the download forgets the observation. Basic auth is its own
+// case: the browser answers the challenge below webRequest, so
+// no Authorization header is ever observed for it. Credentials
+// carried in the download address itself are visible and are
+// checked at the decision; credentials the user typed into the
+// browser prompt are not visible anywhere here.
+const ORIGINAL_REQUEST_TTL_MS = 10 * 60 * 1000;
+const ORIGINAL_REQUEST_MAX = 200;
+const originalRequestUrls = new Map();
+const originalRequestIds = new Map();
+function rememberOriginalRequest(url, requestId) {
+  const now = Date.now();
+  for (const [key, at] of originalRequestUrls) {
+    if (now - at >= ORIGINAL_REQUEST_TTL_MS) originalRequestUrls.delete(key);
+  }
+  while (originalRequestUrls.size >= ORIGINAL_REQUEST_MAX) {
+    const oldest = originalRequestUrls.keys().next().value;
+    if (oldest === undefined) break;
+    originalRequestUrls.delete(oldest);
+  }
+  if (url) originalRequestUrls.set(urlWithoutCredentials(url), now);
+  if (requestId) {
+    while (originalRequestIds.size >= ORIGINAL_REQUEST_MAX) {
+      const oldest = originalRequestIds.keys().next().value;
+      if (oldest === undefined) break;
+      originalRequestIds.delete(oldest);
+    }
+    originalRequestIds.set(requestId, now);
+  }
+}
+function needsOriginalRequest(url, finalUrl) {
+  const now = Date.now();
+  for (const candidate of [url, finalUrl]) {
+    if (!candidate) continue;
+    const at = originalRequestUrls.get(urlWithoutCredentials(candidate));
+    if (at && now - at < ORIGINAL_REQUEST_TTL_MS) return true;
+  }
+  return false;
+}
+if (api.webRequest?.onSendHeaders) {
+  try {
+    api.webRequest.onSendHeaders.addListener((details) => {
+      try {
+        const headerNames = (details.requestHeaders || []).map((header) => header.name);
+        const needsOriginal = ThunderLink
+          ? ThunderLink.requestNeedsOriginalRequest(details.method, headerNames)
+          : String(details.method || "GET").toUpperCase() !== "GET";
+        if (needsOriginal || originalRequestIds.has(details.requestId)) {
+          rememberOriginalRequest(details.url, details.requestId);
+        }
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] }, ["requestHeaders"]);
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+if (api.webRequest?.onBeforeRedirect) {
+  try {
+    api.webRequest.onBeforeRedirect.addListener((details) => {
+      try {
+        if (originalRequestIds.has(details.requestId) || needsOriginalRequest(details.url, "")) {
+          rememberOriginalRequest(details.redirectUrl, details.requestId);
+        }
+      } catch (_) { /* Observation is best-effort. */ }
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+for (const eventName of ["onCompleted", "onErrorOccurred"]) {
+  if (!api.webRequest?.[eventName]) continue;
+  try {
+    api.webRequest[eventName].addListener((details) => {
+      originalRequestIds.delete(details.requestId);
+    }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] });
+  } catch (_) { /* A permission error must never kill the worker. */ }
+}
+
+const INTERCEPT_SKIPPED_MESSAGE = "Download started in the browser. This download needs the original browser request, so ThunderLoad cannot repeat it in the app.";
+function recordInterceptSkipped(url, filename) {
+  recordDownloadNotice({
+    kind: "intercept-skipped",
+    url: urlWithoutCredentials(url),
+    filename,
+    ok: true,
+    message: INTERCEPT_SKIPPED_MESSAGE
+  });
+}
+
+// One download, one decision. answer is the filename suggestion
+// callback where the browser offers one and a no-op otherwise;
+// every path answers exactly once, and a download the browser
+// keeps is answered as soon as the decision is made.
+const handledDownloadIds = new Set();
+async function takeOverDownload(downloadItem, answer) {
+  if (!downloadItem || typeof downloadItem.id !== "number") { answer(); return; }
+  if (handledDownloadIds.has(downloadItem.id)) { answer(); return; }
+  handledDownloadIds.add(downloadItem.id);
+  while (handledDownloadIds.size > 500) {
+    handledDownloadIds.delete(handledDownloadIds.values().next().value);
+  }
+  // This download was started by the extension itself
+  // (browserDownload marks every URL it starts), so it must
+  // never be re-intercepted. The mark is consumed here,
+  // one-shot, and its filename is suggested back so the name
+  // the download was started under survives determination.
+  const ownMark = takeFallbackMark(downloadItem.url);
+  if (ownMark) {
+    answer(ownMark.filename
+      ? { filename: ownMark.filename, conflictAction: "uniquify" }
+      : undefined);
+    return;
+  }
+  if (downloadItem.byExtensionId) { answer(); return; }
+  if (!/^https?:\/\//i.test(downloadItem.url || "")) { answer(); return; }
+  if (downloadItem.state === "complete" || downloadItem.incognito) { answer(); return; }
   await interceptReady;
-  if (!interceptEnabled) return;
-  if (!downloadItem || typeof downloadItem.id !== "number") return;
-  // This download was started by the extension itself (browserDownload
-  // marks every URL it starts), so it must never be re-intercepted.
-  // The mark is consumed here, one-shot; the byExtensionId check
-  // below is only the second line of defence.
-  if (fallbackUrls.has(downloadItem.url)) { fallbackUrls.delete(downloadItem.url); return; }
-  if (downloadItem.byExtensionId && downloadItem.byExtensionId === api.runtime.id) return;
-  if (!/^https?:\/\//i.test(downloadItem.url || "")) return;
-  if (downloadItem.state === "complete") return;
-  if (downloadItem.incognito) return;
+  if (!interceptEnabled) { answer(); return; }
   // Interception only takes a download over when this browser
   // is paired: an automatic action must never pop the Allow
   // dialog, and an unpaired browser keeps its own downloads.
-  if (!(linkClient && await linkClient.hasToken())) return;
-  const fromItem = String(downloadItem.filename || "").split(/[\\/]/).pop() || "";
-  const filename = cleanDownloadFilename(fromItem, safeFilenameFromUrl(downloadItem.url, "download.bin"));
-  try { await downloadsCancel(downloadItem.id); } catch (_) { /* Already finished or gone. */ }
+  // The wait is bounded because the browser is holding the
+  // download's completion on the answer; a token read that
+  // never settles leaves the download with the browser.
+  const paired = linkClient
+    ? await Promise.race([
+      linkClient.hasToken().catch(() => false),
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+    ])
+    : false;
+  if (!paired) { answer(); return; }
+  const originalUrl = downloadItem.url;
+  const finalUrl = /^https?:\/\//i.test(downloadItem.finalUrl || "")
+    ? downloadItem.finalUrl
+    : originalUrl;
+  const filename = downloadFilename(downloadItem, finalUrl);
+  if (needsOriginalRequest(originalUrl, finalUrl)
+    || urlHasCredentials(originalUrl) || urlHasCredentials(finalUrl)) {
+    recordInterceptSkipped(originalUrl, filename);
+    answer();
+    return;
+  }
+  // The user may have cancelled while the checks ran, or a
+  // small file may already be finished on the onCreated path.
+  // Either way the browser's outcome stands and nothing is
+  // queued on top of it.
+  const before = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (!before || before.state !== "in_progress") { answer(); return; }
+  try { await downloadsCancel(downloadItem.id); } catch (_) { /* Checked again below. */ }
+  const after = (await downloadsSearch(downloadItem.id).catch(() => []))[0];
+  if (!after || after.state !== "interrupted") {
+    // The cancel did not take, so the browser still owns this
+    // download. Queueing it as well would download it twice.
+    answer();
+    return;
+  }
+  // The handoff is queued, not fire-and-forget: if the app is
+  // down the download waits for it instead of being silently
+  // dropped.
+  queueIntercept(finalUrl, filename, downloadItem.referrer || "", originalUrl);
+  answer();
+  // Erase runs after the answer: while filename determination
+  // is still held open the browser keeps the entry, and the
+  // erase quietly does nothing.
   try { await downloadsErase(downloadItem.id); } catch (_) { /* History entry already gone. */ }
-  // Slice 6: the handoff is queued, not fire-and-forget: if the
-  // app is down the download waits for it instead of being
-  // silently dropped.
-  queueIntercept(downloadItem.url, filename, downloadItem.referrer || "");
 }
-if (api.downloads?.onCreated) {
-  api.downloads.onCreated.addListener((downloadItem) => { interceptDownload(downloadItem).catch(() => {}); });
+if (api.downloads?.onDeterminingFilename) {
+  api.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    let answered = false;
+    const answer = (suggestion) => {
+      if (answered) return;
+      answered = true;
+      try { suggest(suggestion); } catch (_) {
+        try { suggest(); } catch (_) { /* The browser names it. */ }
+      }
+    };
+    takeOverDownload(downloadItem, answer).catch(() => answer());
+    return true;
+  });
+} else if (api.downloads?.onCreated) {
+  api.downloads.onCreated.addListener((downloadItem) => {
+    takeOverDownload(downloadItem, () => {}).catch(() => {});
+  });
 }
 
 // Slice 6: interception transport. An intercepted download is
-// QUEUED (dedupe by URL, in-flight guard, entry removed before
-// any fallback). Only an app that is not running earns retries
+// QUEUED under its own entry id, never deduped by URL: a second
+// download of the same address while the first is still waiting
+// is a second download the user asked for, under the same name
+// or a different one, and dropping it would lose it silently.
+// Only an app that is not running earns retries
 // (5s, 15s, 30s) and then the browser download exactly once as
 // the last resort. Pairing needed, an engine error, or an
 // outcome the app may already have accepted stops at once with
 // a stored notice, never a browser copy. That "exactly once"
 // used to rest only on
-// interceptDownload's byExtensionId check, but a failed engine
+// the byExtensionId check, but a failed engine
 // download was observed looping back into the queue and downloading
 // in the browser again and again, so browserDownload marks its
-// URL in fallbackUrls before starting the download, and
-// interceptDownload skips a marked URL one-shot. The mark is the
+// URL in fallbackUrls before starting the download, and the
+// interceptor skips a marked URL one-shot. The mark is the
 // guarantee; byExtensionId is only the second line of defence. The
 // queue is flushed when the event stream reconnects and every
 // 30 s, so a download intercepted while the desktop app was
@@ -861,12 +1113,18 @@ const interceptQueue = new Map();
 // in-memory Map would silently drop a download intercepted while the
 // desktop app was down the moment the worker was killed — the exact
 // loss this queue exists to prevent. Only the resumable fields are
-// stored (url, filename, referer, attempts); timers and the in-flight
+// stored (id, url, originalUrl, filename, referer, attempts);
+// timers and the in-flight
 // flag are rebuilt on rehydrate, and a rehydrated entry retries at
 // once instead of waiting for its next delay.
 const INTERCEPT_QUEUE_KEY = "thunderload.interceptQueue.v1";
+let interceptSeq = 0;
+function nextInterceptId() {
+  interceptSeq += 1;
+  return Date.now() + "-" + interceptSeq;
+}
 function persistInterceptQueue() {
-  const saved = Array.from(interceptQueue.values()).map((entry) => ({ url: entry.url, filename: entry.filename, referer: entry.referer, attempts: entry.attempts }));
+  const saved = Array.from(interceptQueue.values()).map((entry) => ({ id: entry.id, url: entry.url, originalUrl: entry.originalUrl || entry.url, filename: entry.filename, referer: entry.referer, attempts: entry.attempts }));
   api.storage?.local?.set({ [INTERCEPT_QUEUE_KEY]: saved }).catch(() => {});
 }
 function pendingIntercepts() {
@@ -910,7 +1168,7 @@ async function tryIntercept(entry) {
   // removed by another invocation — the entry object still exists in
   // the timer's closure, so without this check a stale run would start
   // a second fallback download for an entry that is already gone.
-  if (!interceptQueue.has(entry.url)) return;
+  if (interceptQueue.get(entry.id) !== entry) return;
   if (entry.inFlight) return;
   entry.inFlight = true;
   // Automatic action: requestEngine uses the link when paired
@@ -931,7 +1189,7 @@ async function tryIntercept(entry) {
       clearDownloadNotice();
     }
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
     return;
   }
@@ -943,7 +1201,7 @@ async function tryIntercept(entry) {
     // answer was lost. The stored notice is what the popup and
     // panel show on open.
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
     if (started?.cause === "outcome-unknown") {
       recordDownloadNotice({ kind: "intercept-unknown", url: entry.url, filename: entry.filename, ok: false, error: started.error });
@@ -957,9 +1215,12 @@ async function tryIntercept(entry) {
     // No retry timer may survive the entry: a pending timer firing
     // later would re-run this branch and start a second fallback.
     clearTimeout(entry.timer);
-    interceptQueue.delete(entry.url);
+    interceptQueue.delete(entry.id);
     persistInterceptQueue();
-    const downloaded = await browserDownload(entry.url, entry.filename);
+    // The browser fallback repeats the address the user
+    // originally asked for, not the final URL the app was
+    // handed, so a redirect can be walked again from the start.
+    const downloaded = await browserDownload(entry.originalUrl || entry.url, entry.filename);
     if (downloaded?.ok) {
       recordDownloadNotice({ kind: "intercept-fallback", url: entry.url, filename: entry.filename, ok: true, message: BROWSER_FALLBACK_MESSAGE });
     } else {
@@ -973,10 +1234,9 @@ async function tryIntercept(entry) {
   clearTimeout(entry.timer);
   entry.timer = setTimeout(() => { tryIntercept(entry).catch(() => {}); }, INTERCEPT_RETRY_DELAYS_MS[entry.attempts - 1]);
 }
-function queueIntercept(url, filename, referer) {
-  if (interceptQueue.has(url)) return;
-  const entry = { url, filename, referer, attempts: 0, timer: null, inFlight: false };
-  interceptQueue.set(url, entry);
+function queueIntercept(url, filename, referer, originalUrl) {
+  const entry = { id: nextInterceptId(), url, originalUrl: originalUrl || url, filename, referer, attempts: 0, timer: null, inFlight: false };
+  interceptQueue.set(entry.id, entry);
   persistInterceptQueue();
   tryIntercept(entry).catch(() => {});
 }
@@ -1009,8 +1269,12 @@ api.storage?.local?.get(INTERCEPT_QUEUE_KEY)
   .then((stored) => {
     const saved = Array.isArray(stored?.[INTERCEPT_QUEUE_KEY]) ? stored[INTERCEPT_QUEUE_KEY] : [];
     for (const item of saved) {
-      if (!item?.url || interceptQueue.has(item.url)) continue;
-      interceptQueue.set(item.url, { url: item.url, filename: item.filename || safeFilenameFromUrl(item.url, "download.bin"), referer: item.referer || "", attempts: typeof item.attempts === "number" ? item.attempts : 0, timer: null, inFlight: false });
+      if (!item?.url) continue;
+      // Entries saved before ids existed get one here; a saved
+      // id that collides with a live entry is replaced, so two
+      // waiting downloads never share an entry.
+      const id = item.id && !interceptQueue.has(item.id) ? item.id : nextInterceptId();
+      interceptQueue.set(id, { id, url: item.url, originalUrl: item.originalUrl || item.url, filename: item.filename || safeFilenameFromUrl(item.url, "download.bin"), referer: item.referer || "", attempts: typeof item.attempts === "number" ? item.attempts : 0, timer: null, inFlight: false });
     }
     if (interceptQueue.size) flushInterceptQueue();
   })
@@ -1287,6 +1551,19 @@ if (IS_FIREFOX && api.webRequest?.onBeforeRequest) {
       if (!interceptEnabled || !linkTokenKnown) return {};
       if (!/^https?:\/\//i.test(details.url || "")) return {};
       if (!MEDIA_FILE_NAV_EXT.test(details.url)) return {};
+      // A submission to a media address carries a body the app
+      // cannot repeat, so the browser keeps it. An Authorization
+      // header on this very request is not visible yet at this
+      // point, only one remembered from an earlier request to
+      // the same address, so a first basic-auth navigation can
+      // still be taken over here. That is a Firefox limit of
+      // deciding before the request is sent.
+      const method = String(details.method || "GET").toUpperCase();
+      if ((method !== "GET" && method !== "HEAD") || needsOriginalRequest(details.url, "")
+        || urlHasCredentials(details.url)) {
+        recordInterceptSkipped(details.url, safeFilenameFromUrl(details.url, "download.bin"));
+        return {};
+      }
       queueIntercept(details.url, safeFilenameFromUrl(details.url, "download.bin"), details.initiator || details.originUrl || details.documentUrl || "");
       return { cancel: true };
     }, { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] }, ["blocking"]);

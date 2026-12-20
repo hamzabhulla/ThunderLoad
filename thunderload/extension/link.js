@@ -178,6 +178,23 @@
     return typeof value === "string" && value.trim() ? value : undefined;
   }
 
+  // Whether a browser request can be repeated by the app as a
+  // plain GET. A form submission or any other non-GET method
+  // carries a body the downloads API never exposes, and an
+  // Authorization header carries a credential the app does not
+  // have: the session bundle forwards cookies, the user agent
+  // and the referer, never an auth header. A download started
+  // by such a request must stay with the browser, which already
+  // holds the working request, instead of being cancelled and
+  // re-fetched without the part that made it work. Only the
+  // method and the header names are inputs, never header values.
+  function requestNeedsOriginalRequest(method, headerNames) {
+    const verb = String(method || "GET").toUpperCase();
+    if (verb !== "GET" && verb !== "HEAD") return true;
+    return (Array.isArray(headerNames) ? headerNames : [])
+      .some((name) => /^(?:proxy-)?authorization$/i.test(String(name || "")));
+  }
+
   // Maps one engine action onto the link API, or returns null
   // when the link server has no endpoint for it. The payload is
   // the object the background builds for the action, session
@@ -1030,6 +1047,7 @@
     LONG_ENGINE_TIMEOUT_MS,
     engineTimeoutMs,
     startsWork,
+    requestNeedsOriginalRequest,
     mapActionToLink,
     normalizeLinkReply,
     normalizeLinkEvent,

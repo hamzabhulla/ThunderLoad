@@ -1141,12 +1141,18 @@ async function scanActiveTab() {
           : ((storedNotice.error || "Download all finished with failures.")
             + (storedNotice.detail ? " " + storedNotice.detail : ""));
       }
-    } else if (storedNotice?.kind === "intercept-failed" || storedNotice?.kind === "intercept-unknown") {
-      // No browser download ran for these, so no "Browser download
-      // failed" prefix, and no tab match either: the notice URL is
-      // the file the user tried to download, not this tab's page,
-      // and hiding it would leave the missing download unexplained.
-      if (!lastFallbackNotice) lastFallbackNotice = storedNotice.error || "Download failed.";
+    } else if (storedNotice?.kind === "intercept-failed" || storedNotice?.kind === "intercept-unknown" || storedNotice?.kind === "intercept-skipped") {
+      // No tab match for these: the notice URL is the file the
+      // user tried to download, not this tab's page, and hiding
+      // it would leave the outcome unexplained. A skipped
+      // download is running in the browser and says so; a failed
+      // intercept never reached the browser, so no "Browser
+      // download failed" prefix either.
+      if (!lastFallbackNotice) {
+        lastFallbackNotice = storedNotice.ok
+          ? (storedNotice.message || "Download started in the browser.")
+          : (storedNotice.error || "Download failed.");
+      }
     } else if (storedNotice) {
       // A fallback carries no tabId, so the background passes it
       // through for every tab. Match it against this tab first, or a
