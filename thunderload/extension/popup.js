@@ -543,16 +543,11 @@ function renderOtherMedia(others) {
   return details;
 }
 function render() {
-  // A bulk run owns the Rescan button: a mid-run render (a download
-  // event, a settled ping) rebuilds the list but must not re-enable
-  // it — only downloadAll() re-enables it, when the run ends. This
-  // only ever disables; scanActiveTab still owns re-enabling after
-  // a scan, so a render during a scan leaves that alone.
-  if (bulkRunning) rescanBtn.disabled = true;
   sourceList.replaceChildren();
   appendHostPermissionNote();
   appendDownloadErrorNote();
   appendFallbackNote();
+  appendDownloadAllNote();
   // The inspected quality list belongs to the primary source
   // it was inspected from. A re-render must not wipe it: a download
   // completing or erroring, a late ping success, or a host-permission
@@ -725,10 +720,7 @@ async function startYtDlpVariant(variant) {
   // path, so a probed format that vanishes on the download run
   // degrades instead of failing. Older variants without it fall
   // back to the plain representationId+audio build.
-  const formatSelector = variant.formatSelector
-    || (variant.audioRepresentationId
-      ? variant.representationId + "+" + variant.audioRepresentationId
-      : variant.representationId);
+  const formatSelector = ytdlpFormatSelector(variant);
   const filename = ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4";
   // Background waits 30 s for the start call; 120 s here
   // because a first download may pair first (Allow prompt, 60 s).
@@ -909,16 +901,13 @@ function isMediaSegmentUrl(candidate) {
   } catch (_) { return false; }
 }
 // One-click Download All. The items are exactly what the
-// popup lists: the primary video's best variant plus every
-// other-media row. Each item runs through its own existing per-row
-// download function — downloadOne for a sniffed source (which
-// inspects the source and picks its best variant, exactly like
-// the primary button does when no variants are known yet) and
-// startYtDlpVariant for the yt-dlp best format — so every gate
-// that applies to a single click applies here too, per item. The
-// scan-time gates (segment/manifest exclusion, single-file
-// handling) apply by construction: only listed items are ever
-// queued. Subtitles are not media items and are left out.
+// popup lists: the primary video plus every other-media row,
+// minus duplicates of the same media. The list is handed to the
+// background, which runs it one item at a time through the same
+// per-item gates a single click uses (inspect, segment refusal,
+// single-file browser fallback when the app is closed), so
+// closing this popup cannot abandon the items that have not
+// started yet. Subtitles are not media items and are left out.
 //
 // The yt-dlp card and the sniffed rows can describe the same video:
 // render() returns early in the yt-dlp branch without ever setting
@@ -926,143 +915,146 @@ function isMediaSegmentUrl(candidate) {
 // excluded nothing and a sniffed row for the same video queued a
 // second download of it. The background only suppresses googlevideo
 // rows and YouTube DASH manifests when yt-dlp formats exist, and
-// deliberately never suppresses rows for a generic-fallback result
-// — so the dedupe has to happen here, in downloadAllItems.
-let bulkRunning = false;
-let bulkTotal = 0;
-let bulkDone = 0;
-let bulkFailed = 0;
-function downloadAllItems() {
+// deliberately never suppresses rows for a generic-fallback result,
+// so that dedupe happens here, in downloadAllPlan. Sniffed rows
+// among themselves are deduped by media identity in link.js: an
+// HLS master and a DASH manifest for one video, or one file under
+// two signed URLs, queue once.
+let bulkRun = null;
+let scanSettled = false;
+function ytdlpFormatSelector(variant) {
+  return variant.formatSelector
+    || (variant.audioRepresentationId
+      ? variant.representationId + "+" + variant.audioRepresentationId
+      : variant.representationId);
+}
+function downloadAllPlan() {
   const items = [];
-  // A sniffed row for the same video is dropped on the only
-  // identity both sides carry: the media URL. A yt-dlp variant's
-  // `url` is the format's own URL (the manifest URL for an HLS/DASH
-  // format, the direct file URL for a generic format) and a sniffed
-  // row's `url` is the URL sniffing caught — equal URLs are the same
-  // stream. A row whose URL is the page URL itself (a tab opened
-  // straight on a media file) is the same video too. Neither side
-  // carries any other shared identity (no page/master link on a
-  // variant, no video id on a sniffed row), so a sniffed master
-  // manifest whose URL yt-dlp never reports as a format URL — an
-  // HLS master next to its rendition playlists — is not caught by
+  let skippedDuplicates = 0;
+  let skipped = 0;
+  // A sniffed row for the same video as the yt-dlp card is
+  // dropped on the only identity both sides carry: the media
+  // URL. A yt-dlp variant's `url` is the format's own URL (the
+  // manifest URL for an HLS/DASH format, the direct file URL for
+  // a generic format) and a sniffed row's `url` is the URL
+  // sniffing caught, so equal URLs are the same stream. A row
+  // whose URL is the page URL itself (a tab opened straight on a
+  // media file) is the same video too. Neither side carries any
+  // other shared identity, so a sniffed master manifest whose
+  // URL yt-dlp never reports as a format URL is not caught by
   // the URL dedupe; the kind check in the loop below covers it.
   let ytdlpUrls = null;
   if (ytdlpVariants?.length) {
-    // Snapshot the best variant: the closure must not re-read the
-    // module variable at run time, or a mid-run rescan replacing
-    // ytdlpVariants would make it download a different format — or
-    // throw on an undefined variant when the new list is empty.
+    // Snapshot the best format now: the background gets plain
+    // values, so a later rescan cannot change what runs.
     const bestYtDlp = ytdlpVariants[0];
-    items.push({ label: ytdlpTitle || "This video", download: () => startYtDlpVariant(bestYtDlp) });
+    items.push({
+      type: "ytdlp",
+      label: ytdlpTitle || "This video",
+      formatSelector: ytdlpFormatSelector(bestYtDlp),
+      filename: ytdlpTitle ? ytdlpTitle + ".mp4" : "video.mp4"
+    });
     ytdlpUrls = new Set(ytdlpVariants.map((variant) => variant.url).filter(Boolean));
   } else if (primarySource) {
-    items.push({ label: otherLabel(primarySource), download: () => downloadOne(primarySource) });
+    items.push({ type: "source", label: otherLabel(primarySource), url: primarySource.url, kind: primarySource.kind });
   }
   for (const source of sources.filter((item) => item !== primarySource)) {
-    if (ytdlpUrls && (ytdlpUrls.has(source.url) || source.url === pageUrl)) continue;
-    // A manifest/playlist row is the same video the yt-dlp card
-    // already represents: yt-dlp's format URLs are the rendition
-    // playlist URLs, never the master manifest URL, so the exact-URL
-    // dedupe above cannot catch the master row and Download All
-    // would queue the video twice — once via the yt-dlp card, once
-    // via downloadOne re-inspecting the master. Skip it here, in the
-    // yt-dlp branch only: with no yt-dlp card the manifest row is
-    // the only way to download that video, so it stays in the bulk
-    // list. The row itself stays listed with its per-row button
-    // working — only the bulk list skips it.
+    if (ytdlpUrls && (ytdlpUrls.has(source.url) || source.url === pageUrl)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    // A manifest row is the same video the yt-dlp card already
+    // represents: yt-dlp's format URLs are the rendition
+    // playlist URLs, never the master manifest URL, so the
+    // exact-URL dedupe above cannot catch the master row and
+    // Download All would queue the video twice. Skip it here, in
+    // the yt-dlp branch only: with no yt-dlp card the manifest
+    // row is the only way to download that video, so it stays in
+    // the bulk list. The row itself stays listed with its
+    // per-row button working; only the bulk list skips it, and
+    // the summary counts it as skipped.
     //
     // Known limitation: on a page with a second, different video
-    // whose manifest row is listed, Download All will not bulk-queue
-    // that second video either — it stays available via its per-row
-    // button. That is the accepted cost of this extension-only fix:
-    // true manifest identity would need an engine field (the
-    // manifest URL on the yt-dlp format) outside this fix's file
-    // boundary. No directory-prefix or substring match is used here
-    // for the same reason: a genuinely different video sharing a
-    // CDN directory must never be silently skipped.
-    if (ytdlpUrls && (source.kind === "HLS playlist" || source.kind === "DASH manifest")) continue;
-    items.push({ label: otherLabel(source), download: () => downloadOne(source) });
+    // whose manifest row is listed, Download All will not
+    // bulk-queue that second video either; it stays available
+    // via its per-row button. True manifest identity would need
+    // an engine field (the manifest URL on the yt-dlp format)
+    // outside this fix's file boundary.
+    if (ytdlpUrls && (source.kind === "HLS playlist" || source.kind === "DASH manifest")) {
+      skipped += 1;
+      continue;
+    }
+    items.push({ type: "source", label: otherLabel(source), url: source.url, kind: source.kind });
   }
-  return items;
+  const plan = globalThis.ThunderLink?.dedupeDownloadAllItems
+    ? ThunderLink.dedupeDownloadAllItems(items)
+    : { items, skippedDuplicates: 0 };
+  return {
+    items: plan.items,
+    skippedDuplicates: skippedDuplicates + plan.skippedDuplicates,
+    skipped
+  };
 }
 // The Download All button: hidden when there is less than a list
 // to download (one item already has its own button; zero items
-// means nothing to download), disabled with a running count while
-// a bulk download is in progress. render() rebuilds it from the
-// bulk state, so a re-render mid-run (a download event, a settled
-// ping) keeps the same label and disabled state.
+// means nothing to download), disabled with a running count
+// while the background run is in progress. render() rebuilds it
+// from the run state the background reports, so reopening the
+// popup mid-run shows the same progress.
 function appendDownloadAllButton() {
-  const items = downloadAllItems();
-  if (items.length < 2) return;
+  const plan = downloadAllPlan();
+  const running = bulkRun?.running === true;
+  if (plan.items.length < 2 && !running) return;
   const button = el("button", "primary primary-btn",
-    bulkRunning ? "Downloading all… " + bulkDone + "/" + bulkTotal : "Download all (" + items.length + ")");
+    running ? "Downloading all… " + bulkRun.done + "/" + bulkRun.total : "Download all (" + plan.items.length + ")");
   button.id = "downloadAllBtn";
-  button.disabled = bulkRunning;
+  button.disabled = running;
   button.addEventListener("click", () => { void downloadAll(); });
   sourceList.append(button);
 }
-function updateBulkButton() {
-  const button = document.getElementById("downloadAllBtn");
-  if (!button) return;
-  button.disabled = true;
-  button.textContent = "Downloading all… " + bulkDone + "/" + bulkTotal;
+// Run progress while it runs, and the honest summary after it
+// ends on this page. The background also stores the summary as
+// the last download notice, so it survives even if this popup
+// was closed for the whole run.
+function appendDownloadAllNote() {
+  if (!bulkRun) return;
+  if (bulkRun.running) {
+    sourceList.append(el("div", "intercept-note",
+      "Download all is running in the background: " + bulkRun.done + " of " + bulkRun.total
+      + " done. You can close this popup."));
+    return;
+  }
+  if (!bulkRun.finishedAt || bulkRun.pageUrl !== pageUrl) return;
+  sourceList.append(el("div", "ytdlp-note", bulkRun.summary));
+  if (bulkRun.failures?.length) {
+    sourceList.append(el("div", "ytdlp-note", bulkRun.failures.join(" · ")));
+  }
 }
-// Closing the popup mid-run abandons the rest of the run: this
-// loop lives in the popup's own JS context, so items that have not
-// started yet never start once the popup is gone, while downloads
-// already started keep running in the desktop engine — the popup
-// only starts them, it does not carry them. This cannot be fixed
-// from the popup; a run that must survive the popup closing would
-// have to live in the background worker instead.
 async function downloadAll() {
-  if (bulkRunning) return;
-  const items = downloadAllItems();
-  if (items.length < 2) return;
-  bulkRunning = true;
-  bulkTotal = items.length;
-  bulkDone = 0;
-  bulkFailed = 0;
-  const failures = [];
-  // A rescan mid-run replaces sources/ytdlpVariants while the loop
-  // is still working through the list built at click time, so the
-  // not-yet-started items would act on the new state. Rescan stays
-  // disabled until the run ends; render() re-asserts this on every
-  // mid-run rebuild, and the finally below re-enables it.
-  rescanBtn.disabled = true;
-  updateBulkButton();
-  // One item at a time, in list order: the app handles one
-  // inspect + start per call, and a failure must not abort the
-  // items after it.
+  if (bulkRun?.running) return;
+  const plan = downloadAllPlan();
+  if (plan.items.length < 2) return;
   try {
-    for (const item of items) {
-      try {
-        const result = await item.download();
-        if (result?.ok === false) throw new Error(result?.error || "Could not start this download.");
-      } catch (error) {
-        bulkFailed++;
-        failures.push(item.label + ": " + engineErrorMessage(error));
-      } finally {
-        bulkDone++;
-        updateBulkButton();
-      }
+    // The reply only says the background took the list; the run
+    // itself reports progress over DOWNLOAD_ALL_CHANGED and on
+    // the next scan, so this wait stays short.
+    const result = await sendMessageTimeout({
+      type: "DOWNLOAD_ALL",
+      items: plan.items,
+      skippedDuplicates: plan.skippedDuplicates,
+      skipped: plan.skipped,
+      pageUrl,
+      tabId: activeTabId
+    }, 15000);
+    if (result?.run) bulkRun = result.run;
+    if (!result?.ok) {
+      showToast(result?.error || "Could not start Download all.");
+    } else {
+      showToast("Download all started in the background. You can close this popup.");
     }
-  } finally {
-    bulkRunning = false;
-    rescanBtn.disabled = false;
+  } catch (error) {
+    showToast(engineErrorMessage(error));
   }
-  // A failure stays visible like a single download failure
-  // (appendDownloadErrorNote) instead of vanishing with the toast;
-  // a clean run clears any earlier failure note.
-  if (failures.length) {
-    lastDownloadError = "Download all: " + (bulkTotal - bulkFailed) + " of " + bulkTotal + " started.";
-    lastDownloadDetail = failures.join(" · ");
-  } else {
-    lastDownloadError = null;
-    lastDownloadDetail = null;
-  }
-  showToast(failures.length
-    ? "Download all: " + (bulkTotal - bulkFailed) + " of " + bulkTotal + " started, " + bulkFailed + " failed."
-    : "Download all: " + bulkTotal + " downloads started.");
   render();
 }
 async function startVariant(variant, source, action) {
@@ -1122,6 +1114,8 @@ async function scanActiveTab() {
     if (!result?.ok) throw new Error(result?.error || "Cannot scan this page");
     pageUrl = result.pageUrl || "";
     activeTabId = result.tabId ?? null;
+    scanSettled = true;
+    if (result.downloadAll !== undefined) bulkRun = result.downloadAll;
     sources = result.sources || [];
     sourcesTruncated = result.truncated === true;
     // Undefined (an older background without the field) means
@@ -1136,6 +1130,16 @@ async function scanActiveTab() {
       if (!lastDownloadError) {
         lastDownloadError = storedNotice.error || "Download failed.";
         lastDownloadDetail = storedNotice.detail || null;
+      }
+    } else if (storedNotice?.kind === "download-all") {
+      // The run note above already shows this summary when the
+      // run state came with the scan; the stored notice is the
+      // fallback for when it did not.
+      if (!bulkRun && !lastFallbackNotice) {
+        lastFallbackNotice = storedNotice.ok
+          ? (storedNotice.message || "Download all finished.")
+          : ((storedNotice.error || "Download all finished with failures.")
+            + (storedNotice.detail ? " " + storedNotice.detail : ""));
       }
     } else if (storedNotice?.kind === "intercept-failed" || storedNotice?.kind === "intercept-unknown") {
       // No browser download ran for these, so no "Browser download
@@ -1193,12 +1197,7 @@ async function scanActiveTab() {
     sources = []; sourcesTruncated = false; render();
     showToast(error.message || String(error));
   } finally {
-    // A bulk run owns the Rescan button too: if one started while
-    // this scan was in flight (a stale list re-rendered mid-scan
-    // can show the Download All button), the scan ending must not
-    // re-enable Rescan under it — downloadAll() re-enables it when
-    // the run ends.
-    if (run === scanRun) rescanBtn.disabled = bulkRunning;
+    if (run === scanRun) rescanBtn.disabled = false;
   }
 }
 // The GenericIE fallback inspect for the popup. Runs only
@@ -1286,6 +1285,12 @@ api.runtime.onMessage.addListener((message) => {
         node.classList.remove("hidden");
       }
     }
+  }
+  if (message?.type === "DOWNLOAD_ALL_CHANGED") {
+    const wasRunning = bulkRun?.running === true;
+    bulkRun = message.run || null;
+    if (wasRunning && bulkRun && !bulkRun.running) showToast(bulkRun.summary);
+    if (scanSettled) render();
   }
   if (message?.type === "LINK_STATUS_CHANGED" || message?.type === "LINK_JOBS") {
     if (message.status) linkStatus = message.status;

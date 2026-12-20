@@ -399,5 +399,66 @@ function fakeClock() {
   check("poll made at least one health read", transportCalls.length >= 1, true);
 }
 
+// Download All identity: the same media under two delivery
+// formats or two signed URLs is one download, a different
+// episode or part is not.
+{
+  const key = ThunderLink.mediaIdentityKey;
+  check("hls master and dash manifest are one media",
+    key("https://cdn.test/videos/abc/master.m3u8"), key("https://cdn.test/videos/abc/manifest.mpd"));
+  check("format directory does not split one media",
+    key("https://cdn.test/hls/abc/master.m3u8"), key("https://cdn.test/dash/abc/manifest.mpd"));
+  check("rendition playlist matches the master",
+    key("https://cdn.test/videos/abc/720p.m3u8"), key("https://cdn.test/videos/abc/master.m3u8"));
+  check("signed copies of one file match",
+    key("https://cdn.test/movie.mp4?sig=aaa&expires=111"),
+    key("https://cdn.test/movie.mp4?expires=222&signature=bbb"));
+  check("presigned copies of one file match",
+    key("https://cdn.test/movie.mp4?X-Amz-Signature=aaa&X-Amz-Expires=60"),
+    key("https://cdn.test/movie.mp4?X-Amz-Signature=bbb&X-Amz-Expires=90"));
+  check("quality copies of one file match",
+    key("https://cdn.test/movie_720p.mp4"), key("https://cdn.test/movie_1080p.mp4"));
+  check("different episodes stay apart",
+    key("https://cdn.test/show/ep1/master.m3u8") === key("https://cdn.test/show/ep2/master.m3u8"), false);
+  check("different parts stay apart",
+    key("https://cdn.test/movie-part1.mp4") === key("https://cdn.test/movie-part2.mp4"), false);
+  check("kept query value stays in the identity",
+    key("https://cdn.test/play.m3u8?id=1") === key("https://cdn.test/play.mpd?id=2"), false);
+  check("audio next to video stays apart",
+    key("https://cdn.test/movie.mp3") === key("https://cdn.test/movie.mp4"), false);
+  check("another host stays apart",
+    key("https://a.test/movie.mp4") === key("https://b.test/movie.mp4"), false);
+  const plan = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/v/master.m3u8", kind: "HLS playlist" },
+    { url: "https://cdn.test/v/manifest.mpd", kind: "DASH manifest" },
+    { url: "https://cdn.test/other.mp4?sig=1", kind: "Direct media" },
+    { url: "https://cdn.test/other.mp4?sig=2", kind: "Direct media" },
+    { url: "https://cdn.test/ep2/master.m3u8", kind: "HLS playlist" }
+  ]);
+  check("dedupe keeps one of each media", plan.items.length, 3);
+  check("dedupe counts the skipped rows", plan.skippedDuplicates, 2);
+  const upgraded = ThunderLink.dedupeDownloadAllItems([
+    { url: "https://cdn.test/v/movie.mp4", kind: "Direct media" },
+    { url: "https://cdn.test/v/movie.m3u8", kind: "HLS playlist" }
+  ]);
+  check("a manifest replaces the direct copy", upgraded.items[0].kind, "HLS playlist");
+  const summary = ThunderLink.summarizeDownloadAll({
+    skippedDuplicates: 2,
+    items: [
+      { state: "started" }, { state: "browser" }, { state: "failed" },
+      { state: "not-started" }, { state: "pending" }
+    ]
+  });
+  check("summary counts every state",
+    [summary.started, summary.browserStarted, summary.failed, summary.notStarted, summary.remaining, summary.done],
+    [1, 1, 1, 1, 1, 4]);
+  check("summary text names every count",
+    ThunderLink.downloadAllSummaryText({
+      skippedDuplicates: 2,
+      items: [{ state: "started" }, { state: "browser" }, { state: "failed" }, { state: "not-started" }]
+    }),
+    "Download all: 1 started, 1 started in the browser, 2 duplicates skipped, 1 failed, 1 not started.");
+}
+
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

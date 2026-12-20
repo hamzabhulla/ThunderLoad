@@ -500,6 +500,129 @@
     return fallback || "Could not connect to the ThunderLoad app. Open the app and try again.";
   }
 
+  // Download All identity. Two listed rows are the same media when
+  // they share a host, a directory and a file stem once the parts
+  // that only name a delivery format are removed: a manifest name
+  // (master, manifest, playlist, index, stream, main, video, dash,
+  // hls), a trailing quality or format token (movie_720p,
+  // movie-hls), a path segment that is only a format name
+  // (/hls/<id>/ against /dash/<id>/), and signature or tracking
+  // query params. Everything else stays in the key, so a different
+  // episode or part (a different directory, stem or kept query
+  // value such as ?id=2) and an audio file next to a video file
+  // never merge. A different host never merges either: a mirror
+  // copy is left alone rather than guessed at.
+  const SIGNATURE_PARAMS = new Set([
+    "sig", "signature", "token", "access_token", "auth", "authorization",
+    "expires", "expire", "expiry", "exp", "policy", "key-pair-id",
+    "keypairid", "awsaccesskeyid", "hdnea", "hdnts", "__hdnea__",
+    "__hdnts__", "__token__", "st", "se", "sp", "sr", "sv", "spr",
+    "srt", "ss", "skt", "ske", "sks", "skv", "hash", "secure"
+  ]);
+  const GENERIC_STEMS = new Set([
+    "master", "manifest", "playlist", "index", "stream", "main",
+    "video", "dash", "hls", "chunklist", "media"
+  ]);
+  const VIDEO_EXTS = new Set(["m3u8", "mpd", "mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "flv", "3gp", "ts", "m2ts"]);
+  const AUDIO_EXTS = new Set(["mp3", "m4a", "aac", "opus", "flac", "wav", "ogg", "oga"]);
+  function isSignatureParam(name) {
+    const lower = name.toLowerCase();
+    return SIGNATURE_PARAMS.has(lower) || lower.startsWith("x-amz-")
+      || lower.startsWith("x-goog-") || lower.startsWith("utm_");
+  }
+  function mediaIdentityKey(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return "raw:" + String(url || ""); }
+    if (!/^https?:$/i.test(parsed.protocol)) return "raw:" + String(url || "");
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const filename = segments.length ? segments[segments.length - 1] : "";
+    const dot = filename.lastIndexOf(".");
+    const ext = dot > 0 ? filename.slice(dot + 1).toLowerCase() : "";
+    const kept = [];
+    for (const [name, value] of parsed.searchParams) {
+      if (!isSignatureParam(name)) kept.push(name + "=" + value);
+    }
+    kept.sort();
+    const query = kept.length ? "?" + kept.join("&") : "";
+    const host = parsed.host.toLowerCase();
+    if (!VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext)) {
+      return host + parsed.pathname + query;
+    }
+    const mediaClass = AUDIO_EXTS.has(ext) ? "audio" : "video";
+    const directory = segments.slice(0, -1)
+      .filter((segment) => !/^(?:hls|dash)$/i.test(segment))
+      .join("/");
+    let stem = (dot > 0 ? filename.slice(0, dot) : filename).toLowerCase();
+    if (GENERIC_STEMS.has(stem) || /^(?:\d{3,4}p?|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|high|medium|low)$/.test(stem)) {
+      stem = "";
+    } else {
+      stem = stem.replace(/[-_](?:\d{3,4}p|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|hls|dash)$/, "");
+      if (GENERIC_STEMS.has(stem)) stem = "";
+    }
+    return host + "/" + directory + "/" + stem + "|" + mediaClass + query;
+  }
+  function isManifestItem(item) {
+    return item?.kind === "HLS playlist" || item?.kind === "DASH manifest";
+  }
+  // Drops rows that are the same media as an earlier row. A
+  // manifest replaces a direct file for the same media, since the
+  // inspect can pick its best quality; the first row otherwise
+  // wins, so the primary the popup chose stays first. Rows with
+  // no media URL (the yt-dlp card item) are never merged here;
+  // the popup already keeps sniffed copies of that video out.
+  function dedupeDownloadAllItems(items) {
+    const kept = [];
+    const indexByKey = new Map();
+    let skippedDuplicates = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item?.url) { kept.push(item); continue; }
+      const key = mediaIdentityKey(item.url);
+      const existing = indexByKey.get(key);
+      if (existing === undefined) {
+        indexByKey.set(key, kept.length);
+        kept.push(item);
+        continue;
+      }
+      skippedDuplicates += 1;
+      if (isManifestItem(item) && !isManifestItem(kept[existing])) {
+        kept[existing] = item;
+      }
+    }
+    return { items: kept, skippedDuplicates };
+  }
+  // Counts for one Download All run, from the item states the
+  // background records. Remaining is what has not settled yet,
+  // whether it is still queued or was never started.
+  function summarizeDownloadAll(run) {
+    const items = Array.isArray(run?.items) ? run.items : [];
+    const counts = {
+      total: items.length, started: 0, browserStarted: 0, failed: 0,
+      notStarted: 0, remaining: 0,
+      skippedDuplicates: run?.skippedDuplicates || 0,
+      skipped: run?.skipped || 0
+    };
+    for (const item of items) {
+      if (item?.state === "started") counts.started += 1;
+      else if (item?.state === "browser") counts.browserStarted += 1;
+      else if (item?.state === "failed") counts.failed += 1;
+      else if (item?.state === "not-started") counts.notStarted += 1;
+      else counts.remaining += 1;
+    }
+    counts.done = counts.total - counts.remaining;
+    return counts;
+  }
+  function downloadAllSummaryText(run) {
+    const counts = summarizeDownloadAll(run);
+    const parts = [counts.started + " started"];
+    if (counts.browserStarted) parts.push(counts.browserStarted + " started in the browser");
+    if (counts.skippedDuplicates) parts.push(counts.skippedDuplicates + " duplicates skipped");
+    if (counts.skipped) parts.push(counts.skipped + " skipped");
+    if (counts.failed) parts.push(counts.failed + " failed");
+    if (counts.notStarted) parts.push(counts.notStarted + " not started");
+    if (counts.remaining) parts.push(counts.remaining + " remaining");
+    return "Download all: " + parts.join(", ") + ".";
+  }
+
   // The client. All platform pieces are injected:
   //   fetchFn(url, options)      fetch-compatible
   //   WebSocketCtor              WebSocket constructor
@@ -841,6 +964,10 @@
     formatEta,
     jobProgressText,
     pairErrorMessage,
+    mediaIdentityKey,
+    dedupeDownloadAllItems,
+    summarizeDownloadAll,
+    downloadAllSummaryText,
     createLinkClient
   };
 

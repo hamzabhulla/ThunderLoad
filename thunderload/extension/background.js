@@ -468,7 +468,7 @@ function pollForOpenedApp() {
 // cause }) plus a path field. A pairing refusal runs nothing:
 // the reply names the refusal, the status stays
 // pairing-needed, and the next user tap offers pairing again.
-async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInitiated = false } = {}) {
+async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInitiated = false, pairingBudget = null } = {}) {
   const mappedProbe = ThunderLink ? ThunderLink.mapActionToLink(action, payload) : null;
   if (!linkClient || !mappedProbe) {
     return { ok: false, cause: "unsupported", error: "This action is not available in this build.", path: "link" };
@@ -493,6 +493,13 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
     return { ok: false, cause: "pairing-needed", error: ThunderLink.LINK_STATUS_TEXT["pairing-needed"], path: "link" };
   }
   if (path === "pair-then-link") {
+    // A bulk run carries one pairing budget across its items, so
+    // a declined prompt is never shown again for the next item.
+    if (pairingBudget?.attempted) {
+      void refreshLinkStatus({ force: true });
+      return { ok: false, cause: "pairing-needed", error: ThunderLink.LINK_STATUS_TEXT["pairing-needed"], path: "link" };
+    }
+    if (pairingBudget) pairingBudget.attempted = true;
     const paired = await pairLink();
     if (!paired.ok) {
       return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
@@ -514,7 +521,8 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
     // again and retries once; an automatic action reports
     // pairing-needed so the status line asks for pairing
     // instead of popping an Allow dialog nobody asked for.
-    if (userInitiated) {
+    if (userInitiated && !pairingBudget?.attempted) {
+      if (pairingBudget) pairingBudget.attempted = true;
       const paired = await pairLink();
       if (!paired.ok) {
         return { ok: false, error: paired.error, cause: paired.cause, path: "link" };
@@ -593,6 +601,12 @@ const SINGLE_FILE_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|
 // query param (?seq=, &seg=, range=) is a fragment, not the video.
 const SEGMENT_PATH = /(seg|segment|chunk|part)[-_ ]?\d+/i;
 const SEGMENT_QUERY = /(?:^|[?&])(?:seq|seg|segment|chunk|part|range)=\d/i;
+function safePathname(candidate) {
+  try { return new URL(candidate).pathname; } catch (_) { return ""; }
+}
+function safeSearch(candidate) {
+  try { return new URL(candidate).search; } catch (_) { return ""; }
+}
 function isSingleFileUrl(candidate) {
   try {
     const parsed = new URL(candidate);
@@ -605,16 +619,16 @@ function isSingleFileUrl(candidate) {
   } catch (_) { return false; }
 }
 
-async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false }) {
+async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVariant, forceDirect = false, pairingBudget = null, quietNotice = false }) {
   const name = filename || safeFilenameFromUrl(url, kind === "HLS playlist" ? "video.mp4" : "download.bin");
 
   async function browserFallbackDownload(candidate, fallbackName) {
     const downloaded = await browserDownload(candidate, fallbackName);
     if (!downloaded?.ok) {
-      recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR });
-      return { ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR };
+      if (!quietNotice) recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: false, error: downloaded?.error || APP_NOT_CONNECTED_ERROR });
+      return { ok: false, cause: "browser-download-failed", error: downloaded?.error || APP_NOT_CONNECTED_ERROR };
     }
-    recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: true, message: BROWSER_FALLBACK_MESSAGE });
+    if (!quietNotice) recordDownloadNotice({ kind: "browser-fallback", url: candidate, filename: fallbackName, ok: true, message: BROWSER_FALLBACK_MESSAGE });
     return { ok: true, browserDownload: true, message: BROWSER_FALLBACK_MESSAGE };
   }
   function mayBrowserFallback(candidate) {
@@ -645,7 +659,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // A Download tap is a user action: if the app is running but
     // this browser is not paired yet, requestEngine pairs first
     // (the Allow prompt in the app) and then inspects.
-    const inspected = await requestEngine("video.inspect", { url, referer: pageUrl || "" }, 30000, { userInitiated: true });
+    const inspected = await requestEngine("video.inspect", { url, referer: pageUrl || "" }, 30000, { userInitiated: true, pairingBudget });
     if (!inspected?.ok) {
       // PR 2: the inspect failed because the app is not running,
       // not because the media is bad. A direct single file may
@@ -653,7 +667,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
       // error, so a manifest never falls back and a declined
       // pairing is never bypassed silently.
       if (inspected?.cause === "app-not-running" && mayBrowserFallback(url)) return browserFallbackDownload(url, name);
-      return { ok: false, error: engineErrorMessage(inspected?.error || "Could not inspect this media source."), detail: inspected?.detail || null };
+      return { ok: false, cause: inspected?.cause || null, error: engineErrorMessage(inspected?.error || "Could not inspect this media source."), detail: inspected?.detail || null };
     }
     variants = Array.isArray(inspected.data?.variants) ? inspected.data.variants : [];
     const downloadable = variants.filter((item) => item?.downloadable && item?.url);
@@ -664,6 +678,15 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     }
   }
   const action = selected.kind === "hls" ? "video.download" : selected.kind === "dash" ? "dash.download" : "download.start";
+  // The inspect alone does not prove a single file: a lone
+  // segment answers its probe as video/mp4, so a segment shaped
+  // URL the inspect picked is refused here, the same guard the
+  // popup applies. A chosen variant or an explicit Download
+  // anyway is the user overruling it, so those pass.
+  if (action === "download.start" && !selectedVariant && !forceDirect
+    && (parseGoogleVideoSegment(selected.url) || SEGMENT_PATH.test(safePathname(selected.url)) || SEGMENT_QUERY.test(safeSearch(selected.url)))) {
+    return { ok: false, cause: "segment", error: "This looks like a single chunk of a streamed video, not the whole file, so it was not downloaded." };
+  }
   const result = await requestEngine(action, {
     url: selected.url,
     // Slice 4: the master playlist URL, so the engine can re-resolve it
@@ -678,7 +701,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
     // downloading a finished file — the host routes it to the live
     // recorder, which keeps the partial as the recording.
     live: !!(selected.isLive || selected.is_live)
-  }, 30000, { userInitiated: true });
+  }, 30000, { userInitiated: true, pairingBudget });
   if (result?.ok) {
     // jobId lets the panel show live progress for this download:
     // the app reports download.progress events with the same
@@ -698,7 +721,7 @@ async function quickDownloadMedia({ url, kind, pageUrl, filename, selectedVarian
   if (result?.cause === "app-not-running" && action === "download.start" && mayBrowserFallback(selected.url)) {
     return browserFallbackDownload(selected.url, safeFilenameFromUrl(selected.url, name));
   }
-  return { ok: false, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
+  return { ok: false, cause: result?.cause || null, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
 }
 
 // Download interception: every browser download goes through
@@ -917,13 +940,14 @@ if (typeof api.alarms?.create === "function" && typeof api.alarms?.onAlarm?.addL
   api.alarms.onAlarm.addListener((alarm) => {
     if (alarm?.name !== INTERCEPT_FLUSH_ALARM) return;
     flushInterceptQueue();
+    resumeDownloadAll();
     // The worker may have slept through the socket's death; the
     // 30 s alarm is the heartbeat that reconnects it while a
     // pairing exists.
     if (linkClient && linkTokenKnown) void linkClient.connectEvents();
   });
 } else {
-  setInterval(() => { flushInterceptQueue(); }, 30000);
+  setInterval(() => { flushInterceptQueue(); resumeDownloadAll(); }, 30000);
 }
 // Rehydrate the queue after a worker restart (see above): entries
 // recorded before the restart retry at once — the desktop app may
@@ -939,6 +963,231 @@ api.storage?.local?.get(INTERCEPT_QUEUE_KEY)
     if (interceptQueue.size) flushInterceptQueue();
   })
   .catch(() => {});
+
+// Download All runs here, not in the popup: the popup hands over
+// the listed items and can close at once, and the run keeps
+// starting items one at a time. The run is persisted as it goes,
+// so a worker restart resumes the items that had not started.
+// The item that was starting when the worker died is not retried:
+// the app may already have accepted it, so it is counted failed
+// with that said plainly. Progress and the final summary reach
+// the popup over DOWNLOAD_ALL_CHANGED and GET_ACTIVE_SOURCES, and
+// the summary is stored as the last download notice, so reopening
+// the popup after the run shows how it ended. Started jobs show
+// in the popup job list like any other download.
+const DOWNLOAD_ALL_KEY = "thunderload.downloadAll.v1";
+let downloadAllRun = null;
+let downloadAllRunning = false;
+function publicDownloadAllRun() {
+  if (!downloadAllRun || !ThunderLink) return null;
+  const counts = ThunderLink.summarizeDownloadAll(downloadAllRun);
+  return {
+    id: downloadAllRun.id,
+    pageUrl: downloadAllRun.pageUrl,
+    running: downloadAllRunning,
+    finishedAt: downloadAllRun.finishedAt || null,
+    summary: ThunderLink.downloadAllSummaryText(downloadAllRun),
+    stopReason: downloadAllRun.stopReason || null,
+    failures: downloadAllRun.items
+      .filter((item) => item.state === "failed")
+      .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download.")),
+    ...counts
+  };
+}
+function persistDownloadAllRun() {
+  if (!downloadAllRun) return;
+  try {
+    api.storage?.local?.set({ [DOWNLOAD_ALL_KEY]: downloadAllRun })?.catch(() => {});
+  } catch (_) { /* The run still continues in this worker. */ }
+}
+function broadcastDownloadAll() {
+  api.runtime.sendMessage({ type: "DOWNLOAD_ALL_CHANGED", run: publicDownloadAllRun() }).catch(() => {});
+}
+function cleanDownloadAllItems(items) {
+  const cleaned = [];
+  for (const item of Array.isArray(items) ? items.slice(0, MAX_SOURCES_PER_TAB) : []) {
+    const label = String(item?.label || "Download").slice(0, 180);
+    if (item?.type === "ytdlp" && typeof item.formatSelector === "string" && item.formatSelector) {
+      cleaned.push({
+        type: "ytdlp", label, formatSelector: item.formatSelector,
+        filename: String(item.filename || "video.mp4").slice(0, 180), state: "pending"
+      });
+    } else if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) {
+      cleaned.push({
+        type: "source", label, url: item.url,
+        kind: typeof item.kind === "string" ? item.kind : "Direct media", state: "pending"
+      });
+    }
+  }
+  return cleaned;
+}
+async function startYtDlpDownload(message, { pairingBudget = null } = {}) {
+  const result = await requestEngine("ytdlp.download", {
+    url: message.pageUrl, formatSelector: message.formatSelector,
+    filename: message.filename, referer: message.pageUrl
+  }, 30000, { userInitiated: true, pairingBudget });
+  const jobId = result?.ok ? (result.data?.jobId || null) : null;
+  if (jobId) {
+    if (typeof message.tabId === "number") jobTabById.set(jobId, message.tabId);
+    jobUrlById.set(jobId, message.pageUrl || "");
+    clearDownloadNotice();
+  }
+  return result?.ok
+    ? { ok: true, jobId, path: result.path || "link", message: result.message || "Download started in ThunderLoad." }
+    : { ok: false, cause: result?.cause || null, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) };
+}
+async function runDownloadAllItems(run) {
+  const pairingBudget = { attempted: run.pairingAttempted === true };
+  for (const item of run.items) {
+    if (item.state !== "pending") continue;
+    item.state = "starting";
+    persistDownloadAllRun();
+    broadcastDownloadAll();
+    let result;
+    try {
+      result = item.type === "ytdlp"
+        ? await startYtDlpDownload({
+          pageUrl: run.pageUrl, formatSelector: item.formatSelector,
+          filename: item.filename, tabId: run.tabId
+        }, { pairingBudget })
+        : await quickDownloadMedia({
+          url: item.url, kind: item.kind, pageUrl: run.pageUrl,
+          pairingBudget, quietNotice: true
+        });
+    } catch (error) {
+      result = { ok: false, error: error?.message || String(error) };
+    }
+    run.pairingAttempted = pairingBudget.attempted;
+    if (result?.ok && result.browserDownload) {
+      item.state = "browser";
+    } else if (result?.ok) {
+      item.state = "started";
+      if (result.jobId) {
+        if (typeof run.tabId === "number") jobTabById.set(result.jobId, run.tabId);
+        jobUrlById.set(result.jobId, item.url || run.pageUrl || "");
+        clearDownloadNotice();
+      }
+    } else {
+      item.state = "failed";
+      item.error = result?.error || "Could not start this download.";
+      if (result?.detail) item.error += " (" + result.detail + ")";
+      // One pairing attempt per run: a refusal, or pairing still
+      // needed after the attempt, ends the run instead of
+      // prompting again for every remaining item. The rest are
+      // counted not started, never silently dropped. A closed
+      // app does not end the run: single files still fall back
+      // to the browser per item, the same as the panel.
+      if (typeof result?.cause === "string" && result.cause.startsWith("pairing")) {
+        run.stopReason = item.error;
+        for (const rest of run.items) {
+          if (rest.state === "pending") rest.state = "not-started";
+        }
+      }
+    }
+    persistDownloadAllRun();
+    broadcastDownloadAll();
+  }
+  run.finishedAt = Date.now();
+  downloadAllRunning = false;
+  persistDownloadAllRun();
+  const counts = ThunderLink.summarizeDownloadAll(run);
+  const summary = ThunderLink.downloadAllSummaryText(run);
+  const failures = run.items
+    .filter((item) => item.state === "failed")
+    .map((item) => (item.label || "Download") + ": " + (item.error || "Could not start this download."));
+  recordDownloadNotice({
+    kind: "download-all", tabId: run.tabId, url: run.pageUrl,
+    ok: counts.failed === 0 && counts.notStarted === 0,
+    message: summary, error: summary,
+    detail: failures.length ? failures.join(" · ") : null
+  });
+  broadcastDownloadAll();
+}
+function launchDownloadAll(run) {
+  downloadAllRunning = true;
+  persistDownloadAllRun();
+  broadcastDownloadAll();
+  runDownloadAllItems(run).catch(() => {
+    downloadAllRunning = false;
+    broadcastDownloadAll();
+  });
+}
+async function startDownloadAll(message) {
+  await downloadAllReady;
+  if (!ThunderLink) return { ok: false, error: "This action is not available in this build." };
+  if (downloadAllRunning) {
+    return { ok: false, alreadyRunning: true, error: "Download all is already running.", run: publicDownloadAllRun() };
+  }
+  const pageUrl = typeof message.pageUrl === "string" ? message.pageUrl : "";
+  const cleaned = cleanDownloadAllItems(message.items);
+  // The popup already deduped its list; doing it again here keeps
+  // the counts honest whatever list a caller hands over.
+  const plan = ThunderLink
+    ? ThunderLink.dedupeDownloadAllItems(cleaned)
+    : { items: cleaned, skippedDuplicates: 0 };
+  if (!plan.items.length) return { ok: false, error: "Nothing to download." };
+  downloadAllRun = {
+    id: Date.now(),
+    pageUrl,
+    tabId: typeof message.tabId === "number" ? message.tabId : null,
+    items: plan.items,
+    skippedDuplicates: plan.skippedDuplicates
+      + (Number.isFinite(message.skippedDuplicates) ? Math.max(0, Math.floor(message.skippedDuplicates)) : 0),
+    skipped: Number.isFinite(message.skipped) ? Math.max(0, Math.floor(message.skipped)) : 0,
+    pairingAttempted: false,
+    stopReason: null,
+    finishedAt: null
+  };
+  launchDownloadAll(downloadAllRun);
+  return { ok: true, run: publicDownloadAllRun() };
+}
+// Resume after a worker restart. Pairing is never re-attempted
+// from here: if the app is up but this browser is not paired, the
+// remaining items stop as not started and the summary says why,
+// instead of an Allow prompt appearing with nobody watching. A
+// closed app still runs, so single files get their browser
+// fallback and the rest fail with the app-closed reason.
+async function resumeDownloadAll() {
+  await downloadAllReady;
+  const run = downloadAllRun;
+  if (!run || downloadAllRunning || run.finishedAt) return;
+  if (!run.items.some((item) => item.state === "pending" || item.state === "starting")) return;
+  downloadAllRunning = true;
+  for (const item of run.items) {
+    if (item.state === "starting") {
+      item.state = "failed";
+      item.error = "The ThunderLoad app did not confirm this download. It may have already started it, so check the app before trying again.";
+    }
+  }
+  const health = await refreshLinkHealth(true);
+  const hasToken = linkClient ? await linkClient.hasToken() : false;
+  if (health.ok && !hasToken) {
+    run.stopReason = ThunderLink.LINK_STATUS_TEXT["pairing-needed"];
+    for (const item of run.items) {
+      if (item.state === "pending") item.state = "not-started";
+    }
+    downloadAllRunning = false;
+    run.finishedAt = Date.now();
+    persistDownloadAllRun();
+    const summary = ThunderLink.downloadAllSummaryText(run);
+    recordDownloadNotice({
+      kind: "download-all", tabId: run.tabId, url: run.pageUrl, ok: false,
+      message: summary, error: summary, detail: run.stopReason
+    });
+    broadcastDownloadAll();
+    return;
+  }
+  downloadAllRunning = false;
+  launchDownloadAll(run);
+}
+const downloadAllReady = (async () => {
+  try {
+    const stored = await api.storage?.local?.get(DOWNLOAD_ALL_KEY);
+    const saved = stored?.[DOWNLOAD_ALL_KEY];
+    if (saved && Array.isArray(saved.items)) downloadAllRun = saved;
+  } catch (_) { /* No saved run to resume. */ }
+  if (downloadAllRun && !downloadAllRun.finishedAt) void resumeDownloadAll();
+})();
 
 // Slice 6: Firefox blocking build. Firefox supports blocking
 // webRequest; Chrome MV3 does not. On Firefox only, a NAVIGATION to
@@ -982,6 +1231,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "GET_ACTIVE_SOURCES") {
     (async () => {
       try {
+        await downloadAllReady;
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         if (!tab?.id) return sendResponse({ ok: false, error: "No active tab" });
         // Rehydrate persisted detections for this exact page first,
@@ -1087,11 +1337,19 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // down, still waiting for the handoff — the popup shows them
           // so the user knows the file is not lost.
           pendingIntercepts: pendingIntercepts(), lastDownloadNotice: scopedNotice,
+          downloadAll: publicDownloadAllRun(),
           linkStatus: linkStatusCache, linkJobs: linkJobsList() });
       } catch (error) {
         sendResponse({ ok: false, error: error?.message || "This page does not allow extension scanning" });
       }
     })();
+    return true;
+  }
+  if (message?.type === "DOWNLOAD_ALL") {
+    // The run lives here from this point; the reply only says it
+    // started, so closing the popup cannot abandon the items.
+    startDownloadAll(message).then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }
   if (message?.type === "ENGINE_REQUEST") {
@@ -1335,18 +1593,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // the same session, or a gated video fails after the inspect
     // succeeded. jobId is passed through so the panel can show live
     // progress for this download.
-    const senderTabId = sender.tab?.id;
-    requestEngine("ytdlp.download", { url: message.pageUrl, formatSelector: message.formatSelector, filename: message.filename, referer: message.pageUrl }, 30000, { userInitiated: true }).then((result) => {
-      const jobId = result?.ok ? (result.data?.jobId || null) : null;
-      if (jobId) {
-        if (typeof senderTabId === "number") jobTabById.set(jobId, senderTabId);
-        jobUrlById.set(jobId, message.pageUrl || "");
-        clearDownloadNotice();
-      }
-      sendResponse(result?.ok
-        ? { ok: true, jobId, path: result.path || "link", message: result.message || "Download started in ThunderLoad." }
-        : { ok: false, error: engineErrorMessage(result?.error || "ThunderLoad could not start this download."), detail: result?.detail || null, toolsMissing: normalizeMissingTool(result?.toolsMissing) });
-    });
+    startYtDlpDownload({ ...message, tabId: sender.tab?.id }).then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }
   // Slice 3: on-demand tool download. Called ONLY from the direct
