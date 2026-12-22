@@ -1199,8 +1199,9 @@ struct ResumeMetadata {
     /// loss, where the length can survive with zero-filled data
     /// behind it, so resume truncates the part back to this length
     /// and re-fetches the rest. It only ever moves after the part
-    /// file is synced. Absent in segmented checkpoints and in
-    /// checkpoints from older builds.
+    /// file is synced. Absent in segmented checkpoints. A
+    /// sequential checkpoint without it predates the field, so
+    /// resume trusts none of the part and restarts from byte 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     synced_len: Option<u64>,
 }
@@ -3060,20 +3061,24 @@ pub async fn download_url_resumable_with_connections(
             offset = 0;
             saved_metadata = None;
         } else if let Some(saved) = saved_metadata.as_ref() {
-            if saved.etag.is_none() && saved.last_modified.is_none() {
-                eprintln!("[ThunderLoad] resuming validator-less checkpoint for {url}: keeping {offset} bytes with no ETag or Last-Modified; the server's Content-Range total must match the saved total ({:?}) before any bytes are joined onto the prefix", saved.total);
-            }
             // A sequential part can be longer than the bytes known
             // to be on disk: a power loss keeps the length but not
             // the data behind the last sync. Drop that tail before
             // anything trusts the length as the resume offset.
+            // Checkpoints from before synced_len existed record no
+            // synced length, so none of the part can be trusted
+            // and the download restarts from byte 0.
             if saved.segments.is_none() {
-                if let Some(synced) = saved.synced_len.filter(|synced| *synced < offset) {
+                let synced = saved.synced_len.unwrap_or(0);
+                if synced < offset {
                     let file = fs::OpenOptions::new().write(true).open(&part).await?;
                     file.set_len(synced).await?;
                     drop(file);
                     offset = synced;
                 }
+            }
+            if offset > 0 && saved.etag.is_none() && saved.last_modified.is_none() {
+                eprintln!("[ThunderLoad] resuming validator-less checkpoint for {url}: keeping {offset} bytes with no ETag or Last-Modified; the server's Content-Range total must match the saved total ({:?}) before any bytes are joined onto the prefix", saved.total);
             }
         }
     }
@@ -4142,6 +4147,46 @@ mod resumable_http_tests {
     }
 
     #[tokio::test]
+    async fn legacy_checkpoint_without_synced_len_restarts_from_zero() {
+        // A checkpoint from before synced_len existed cannot prove
+        // any part bytes reached disk. Resuming past its length
+        // would keep a possible zero-filled hole, so the part is
+        // dropped and the file is fetched again from byte 0.
+        let (url, _version, shutdown, server) = spawn_range_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-legacy-checkpoint-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let part = partial_download_path(&target);
+        let mut partial = vec![b'A'; 100_000];
+        partial.resize(150_000, 0);
+        tokio::fs::write(&part, &partial).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(BODY_SIZE as u64),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &metadata).await.unwrap();
+
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn changed_etag_restarts_full_download_instead_of_joining_old_bytes() {
         let (url, version, shutdown, server) = spawn_range_server();
         let directory = std::env::temp_dir().join(format!("thunderload-etag-{}", uuid::Uuid::new_v4()));
@@ -5190,8 +5235,9 @@ mod resumable_http_tests {
 
     /// Seeds a complete sequential checkpoint: a part file holding all
     /// BODY_SIZE bytes plus metadata naming the same object (ETag "v1",
-    /// total BODY_SIZE). A resume of this checkpoint sends
-    /// `Range: bytes={BODY_SIZE}-`, which a correct server answers 416.
+    /// total BODY_SIZE) with the full length recorded as synced. A
+    /// resume of this checkpoint sends `Range: bytes={BODY_SIZE}-`,
+    /// which a correct server answers 416.
     async fn seed_complete_checkpoint(target: &std::path::Path, url: &str) {
         let part = partial_download_path(target);
         let metadata_path = partial_download_metadata_path(target);
@@ -5205,7 +5251,7 @@ mod resumable_http_tests {
             segments: None,
             dynamic: None,
             session: None,
-            synced_len: None,
+            synced_len: Some(BODY_SIZE as u64),
         };
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
     }
@@ -5702,7 +5748,8 @@ mod resume_metadata_tests {
     #[test]
     fn checkpoint_without_synced_len_still_parses() {
         // Checkpoints written before synced_len existed have no
-        // such field; they must keep parsing so old partials resume.
+        // such field; they must keep parsing so resume can restart
+        // them cleanly instead of failing on the sidecar.
         let legacy = br#"{"url":"https://example.test/file.bin","etag":"\"v1\"","last_modified":null,"total":1000}"#;
         let parsed: ResumeMetadata = serde_json::from_slice(legacy).unwrap();
         assert_eq!(parsed.synced_len, None);
