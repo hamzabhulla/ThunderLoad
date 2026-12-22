@@ -1602,6 +1602,20 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
         return Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
             .with_context(|| format!("Could not save resume metadata at {}", path.display()));
     }
+    // Callers resize or truncate the part file right after this
+    // returns, trusting the new checkpoint to describe the result.
+    // Sync the directory so a power loss cannot bring the old
+    // checkpoint back beside the resized part.
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(dir) = fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
+    }
     Ok(())
 }
 
@@ -2732,6 +2746,23 @@ async fn ensure_segmented_part(part: &Path, total: u64) -> Result<()> {
     Ok(())
 }
 
+/// Starts a segmented checkpoint with nothing marked done. The
+/// checkpoint is written before the part file is sized: a crash in
+/// between leaves nothing-done metadata beside a missing or short
+/// part, which resume simply refetches. Sizing first could leave a
+/// stale checkpoint with segments marked done beside a freshly
+/// sized sparse part, and resume would trust those marks and
+/// commit the zero-filled gaps.
+async fn start_segmented_checkpoint(
+    part: &Path,
+    metadata_path: &Path,
+    metadata: &ResumeMetadata,
+    total: u64,
+) -> Result<()> {
+    write_resume_metadata(metadata_path, metadata).await?;
+    ensure_segmented_part(part, total).await
+}
+
 /// Runs a segmented checkpoint, allowing exactly one clean restart if a
 /// segment discovers mid-flight that the object changed. A second change
 /// is NOT immediately a real error: two consecutive fresh validators
@@ -2821,8 +2852,7 @@ async fn run_segmented_with_restart(
                 let _ = fs::remove_file(metadata_path).await;
                 total = fresh_total;
                 metadata = fresh_segmented_metadata(url, total, connections, &fresh_server, session);
-                ensure_segmented_part(part, total).await?;
-                write_resume_metadata(metadata_path, &metadata).await?;
+                start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
             }
             SegmentedRun::ValidatorChanged => {
                 // Second fresh validator failed too: the validator
@@ -2836,8 +2866,7 @@ async fn run_segmented_with_restart(
                 let _ = fs::remove_file(metadata_path).await;
                 metadata.etag = None;
                 metadata.last_modified = None;
-                ensure_segmented_part(part, total).await?;
-                write_resume_metadata(metadata_path, &metadata).await?;
+                start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
                 let checkpoint = Arc::new(AsyncMutex::new(SegmentCheckpoint {
                     metadata_path: metadata_path.to_path_buf(),
                     metadata: metadata.clone(),
@@ -2944,8 +2973,7 @@ async fn download_segmented_resumable_fresh(
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
 ) -> Result<DownloadOutcome> {
     let metadata = fresh_segmented_metadata(url, total, connections, server, session);
-    ensure_segmented_part(part, total).await?;
-    write_resume_metadata(metadata_path, &metadata).await?;
+    start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
     run_segmented_with_restart(
         client,
         url,
@@ -3481,6 +3509,12 @@ async fn download_sequential_resumable(
         session: session.cloned(),
         synced_len: Some(start_offset),
     };
+    // Written before the part is truncated below. That is safe
+    // only because synced_len claims no bytes the truncation
+    // would remove: it is the append offset, or 0 for a restart.
+    // A crash before the truncation leaves the old prefix beside
+    // a checkpoint claiming none of it, and resume drops the
+    // prefix instead of joining the new object onto it.
     write_resume_metadata(&metadata_path, &current_metadata).await?;
     saved_metadata = Some(current_metadata);
 
@@ -4181,6 +4215,47 @@ mod resumable_http_tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
         assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_ahead_of_part_truncation_restarts_from_zero() {
+        // Crash state from a changed-object restart: the checkpoint
+        // already names the new object, but the part still holds
+        // the old object's prefix because the truncation never
+        // ran. synced_len is 0, so resume must drop the prefix
+        // and fetch the new object from byte 0, not append its
+        // tail to the old bytes.
+        let (url, version, shutdown, server) = spawn_range_server();
+        version.store(2, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("thunderload-untruncated-part-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let part = partial_download_path(&target);
+        tokio::fs::write(&part, vec![b'A'; 150_000]).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.clone(),
+            etag: Some("\"v2\"".into()),
+            last_modified: None,
+            total: Some(BODY_SIZE as u64),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: Some(0),
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &metadata).await.unwrap();
+
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'B'; BODY_SIZE]);
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -6781,8 +6856,8 @@ mod segmented_resumable_tests {
     use super::{
         download_url_resumable_with_connections, partial_download_metadata_path,
         partial_download_path, read_resume_metadata, reserve_download_path,
-        write_resume_metadata, DownloadControl, DownloadOutcome, GlobalRateLimiter,
-        ResumeMetadata, SegmentState,
+        start_segmented_checkpoint, write_resume_metadata, DownloadControl,
+        DownloadOutcome, GlobalRateLimiter, ResumeMetadata, SegmentState,
     };
     use std::{
         io::{Read, Write},
@@ -7074,6 +7149,102 @@ mod segmented_resumable_tests {
         assert_eq!(bytes, body_for(1, SMALL_BODY));
         assert!(!tokio::fs::try_exists(partial_download_path(&target)).await.unwrap());
         assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        fixture.stop();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_segmented_checkpoint_replaces_stale_marks_before_sizing_part() {
+        // A stale checkpoint can outlive its part file, for
+        // example when a crash lands after a completed part was
+        // renamed onto the target but before the checkpoint was
+        // removed. Starting fresh must replace those done marks
+        // before the part is sized, or a crash in between leaves
+        // them describing a sparse part and resume commits the
+        // zero-filled gaps. The part path is a directory here so
+        // sizing fails and the state at that point is visible.
+        let directory = temp_dir("seg-fresh-order");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let part = partial_download_path(&target);
+        tokio::fs::create_dir_all(&part).await.unwrap();
+        let metadata_path = partial_download_metadata_path(&target);
+        let ranges = super::chunk_ranges(SMALL_BODY as u64);
+        let stale = ResumeMetadata {
+            url: "http://127.0.0.1/file.bin".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(SMALL_BODY as u64),
+            connections: Some(4),
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: true })
+                    .collect(),
+            ),
+            dynamic: Some(true),
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&metadata_path, &stale).await.unwrap();
+        let fresh = ResumeMetadata {
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: false })
+                    .collect(),
+            ),
+            ..stale
+        };
+
+        let result = start_segmented_checkpoint(&part, &metadata_path, &fresh, SMALL_BODY as u64).await;
+        assert!(result.is_err(), "sizing a directory as the part file must fail");
+        let saved = read_resume_metadata(&metadata_path).await.expect("checkpoint metadata missing");
+        let segments = saved.segments.expect("segmented checkpoint must list segments");
+        assert!(
+            segments.iter().all(|segment| !segment.done),
+            "stale done marks must be replaced before the part is sized"
+        );
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_segmented_checkpoint_without_part_is_not_trusted() {
+        // The other half of the crash above: done marks with no
+        // part file at all. The next run must fetch every chunk
+        // again instead of trusting the marks.
+        let fixture = spawn_checkpoint_server(SMALL_BODY);
+        let directory = temp_dir("seg-stale-no-part");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let ranges = super::chunk_ranges(SMALL_BODY as u64);
+        let stale = ResumeMetadata {
+            url: fixture.url.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(SMALL_BODY as u64),
+            connections: Some(4),
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: true })
+                    .collect(),
+            ),
+            dynamic: Some(true),
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &stale).await.unwrap();
+
+        let outcome = resume(&fixture.url, &target, 4).await;
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fixture.range_requests.load(Ordering::Relaxed),
+            ranges.len(),
+            "every chunk must be fetched again"
+        );
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, body_for(1, SMALL_BODY));
         fixture.stop();
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
