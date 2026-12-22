@@ -42,7 +42,7 @@ fn hidden_tokio_command<S: AsRef<std::ffi::OsStr>>(program: S) -> TokioCommand {
 #[tauri::command]
 async fn inspect_video_url(url: String, referer: Option<String>) -> Result<Vec<thunderload_engine::VideoVariant>, String> {
     let session = SessionHeaders::with_referer(referer.as_deref());
-    inspect_video(&url, session.as_ref()).await.map_err(|error| error_text(&error))
+    inspect_video(&url, session.as_ref(), &rate_limiter()).await.map_err(|error| error_text(&error))
 }
 
 /// Site grabber: fetch one page and list its media links.
@@ -1148,7 +1148,7 @@ async fn start_hls_download(
     let name = match target_path {
         Some(_) => safe_filename(&filename, "video.mp4"),
         None => {
-            match hls_output_extension(&url, &selection, session.as_ref()).await {
+            match hls_output_extension(&url, &selection, session.as_ref(), &rate_limiter()).await {
                 Ok(extension) => with_extension(&safe_filename(&filename, "video.mp4"), &extension),
                 Err(error) => {
                     // The probe failed: no task exists, so drop the
@@ -2341,7 +2341,7 @@ impl LinkHost for DesktopLinkHost {
             let InspectRequest { kind, url, referer, generic, session } = request;
             let session = link_session(session, &url, referer);
             if kind == "video" {
-                let variants = inspect_video(&url, session.as_ref())
+                let variants = inspect_video(&url, session.as_ref(), &rate_limiter())
                     .await
                     .map_err(|error| LinkError::from_engine_error(&error))?;
                 Ok(json!({ "variants": variants }))
