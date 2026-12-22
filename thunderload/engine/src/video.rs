@@ -289,10 +289,18 @@ async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<(Stri
 
 /// A variant with a separate audio rendition is downloadable only when
 /// FFmpeg is available to mux the tracks, mirroring the DASH annotation.
+/// Runs last and only gates variants still on offer: a variant already
+/// refused for its own playlist (empty, encrypted, live audio, changing
+/// init) keeps that reason, and a live variant records the video track
+/// alone, so neither needs FFmpeg.
 async fn annotate_hls_audio(variants: &mut [VideoVariant]) {
     if variants.iter().all(|variant| variant.audio_representation_id.is_none()) { return; }
     if ffmpeg_available().await { return; }
-    for variant in variants.iter_mut().filter(|variant| variant.audio_representation_id.is_some()) {
+    for variant in variants.iter_mut().filter(|variant| {
+        variant.audio_representation_id.is_some()
+            && variant.downloadable
+            && variant.is_live != Some(true)
+    }) {
         variant.downloadable = false;
         variant.note = Some("This HLS playlist has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
     }
@@ -363,8 +371,9 @@ fn unsupported_hls_reason(body: &str) -> Option<String> {
 
 /// Shared tail of both HLS master inspect paths (by extension and by
 /// Content-Type): per-variant annotation (live + encryption), the
-/// separate-audio FFmpeg gate, then the audio-only row. Subtitles ride
-/// on the variants already (parse_hls_master attaches them).
+/// audio-only row and separate-audio checks, then the FFmpeg gate.
+/// Subtitles ride on the variants already (parse_hls_master attaches
+/// them).
 async fn finish_hls_master(
     variants: Vec<VideoVariant>,
     body: &str,
@@ -373,12 +382,6 @@ async fn finish_hls_master(
     rate_limiter: &Arc<GlobalRateLimiter>,
 ) -> Vec<VideoVariant> {
     let mut variants = variants;
-    // The FFmpeg gate runs first so a VOD variant with separate audio
-    // stays gated; annotate_hls_variants then overrides it for LIVE
-    // variants — live recording appends the video track's raw TS
-    // segments and never muxes, so no FFmpeg is needed there, and the
-    // audio-only row below is still offered separately.
-    annotate_hls_audio(&mut variants).await;
     annotate_hls_variants(&mut variants, session, rate_limiter).await;
     let unsupported_reason = unsupported_hls_master_reason(body);
     if let Some(reason) = &unsupported_reason {
@@ -392,6 +395,10 @@ async fn finish_hls_master(
         }
         annotate_hls_separate_audio_init(&mut variants, body, base, session, rate_limiter).await;
     }
+    // The FFmpeg gate runs last: it only refuses variants still on
+    // offer, so a playlist refused for its own sake keeps that reason
+    // on machines without FFmpeg too.
+    annotate_hls_audio(&mut variants).await;
     variants
 }
 
@@ -2150,7 +2157,9 @@ pub(crate) async fn ffmpeg_available() -> bool {
 async fn annotate_dash_variants(variants: &mut [VideoVariant]) {
     let available = ffmpeg_available().await;
     if available { return; }
-    for variant in variants.iter_mut().filter(|variant| variant.kind == "dash") {
+    // Only gate rows still on offer: a row already refused for its
+    // own manifest keeps that reason without FFmpeg too.
+    for variant in variants.iter_mut().filter(|variant| variant.kind == "dash" && variant.downloadable) {
         if variant.audio_representation_id.is_some() {
             variant.downloadable = false;
             variant.note = Some("This DASH MPD has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
