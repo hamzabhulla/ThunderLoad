@@ -522,7 +522,11 @@ async fn bench_hls(runs: usize) -> anyhow::Result<BenchResult> {
     let mut routes = HashMap::new();
     let mut expected = Vec::new();
     for index in 0..MEDIA_SEGMENTS {
-        let body = vec![(index % 251) as u8; SEGMENT_SIZE];
+        // TS-shaped body: sync byte at every packet boundary.
+        let mut body = vec![(index % 251) as u8; SEGMENT_SIZE];
+        for offset in (0..SEGMENT_SIZE).step_by(188) {
+            body[offset] = 0x47;
+        }
         routes.insert(format!("/seg{index}.ts"), body.clone());
         expected.extend_from_slice(&body);
     }

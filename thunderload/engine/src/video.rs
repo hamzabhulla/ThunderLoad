@@ -2751,6 +2751,175 @@ async fn decrypt_aes128_segment(raw: &Path, out: &Path, key: &[u8; 16], iv: &[u8
     Ok(plaintext_bytes)
 }
 
+/// True when a segment head starts like a media container this
+/// downloader assembles: MPEG-TS, an ISO BMFF box (fMP4 init and
+/// media segments), packed audio (ADTS, MP3, AC-3, FLAC, Ogg), a
+/// WebVTT fragment, or another common segment magic. Error pages
+/// served with a 200 status start with none of these, so a whole
+/// segment that matches none of them is not media data. The check is
+/// only a head sniff: a small packed-audio or WebVTT segment passes
+/// on its magic alone, with no minimum size beyond the magic itself.
+fn hls_segment_head_looks_like_media(head: &[u8], total: u64) -> bool {
+    let text = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+    if text.starts_with(b"WEBVTT") {
+        return true;
+    }
+    // MPEG-TS: sync byte at the start of the first packet and of the
+    // next one (188 bytes, or 192/204 for the M2TS and Reed-Solomon
+    // packet sizes). A lone sync byte in a shorter body is not a
+    // packet, so it does not count.
+    if head.first() == Some(&0x47) && total >= 188 {
+        if total == 188
+            || head.get(188) == Some(&0x47)
+            || head.get(192) == Some(&0x47)
+            || head.get(204) == Some(&0x47)
+        {
+            return true;
+        }
+    }
+    // ISO BMFF: a box header whose size fits inside the segment and
+    // whose type is printable ASCII. Text bodies fail the size check
+    // because their first bytes read as a huge box.
+    if head.len() >= 8 && head[4..8].iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+        let size = u32::from_be_bytes(head[0..4].try_into().unwrap()) as u64;
+        if size == 0 {
+            // The box runs to the end of the segment (a trailing mdat).
+            return true;
+        }
+        if size == 1 {
+            if head.len() >= 16 {
+                let large = u64::from_be_bytes(head[8..16].try_into().unwrap());
+                if (16..=total).contains(&large) {
+                    return true;
+                }
+            }
+        } else if (8..=total).contains(&size) {
+            return true;
+        }
+    }
+    // Packed audio and other segment magics.
+    if head.len() >= 2 {
+        let second = head[1];
+        // ADTS (layer bits always zero) and MPEG audio frames.
+        if head[0] == 0xff
+            && (matches!(second, 0xf0 | 0xf1 | 0xf8 | 0xf9)
+                || (second & 0xe0) == 0xe0 && (second & 0x06) != 0)
+        {
+            return true;
+        }
+        // AC-3 / E-AC-3 sync, and LOAS/LATM sync.
+        if head.starts_with(&[0x0b, 0x77]) || head[0] == 0x56 && second & 0xe0 == 0xe0 {
+            return true;
+        }
+    }
+    head.starts_with(b"ID3")
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"OggS")
+        || head.starts_with(b"FLV")
+        || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        || head.starts_with(&[0x7f, 0xfe, 0x80, 0x01])
+        || head.starts_with(&[0xfe, 0x7f, 0x01, 0x80])
+        || head.starts_with(&[0x00, 0x00, 0x01])
+        || head.starts_with(&[0x00, 0x00, 0x00, 0x01])
+        || head.starts_with(&[0xff, 0xd8, 0xff])
+        || head.starts_with(&[0x89, b'P', b'N', b'G'])
+        || head.starts_with(&[0x30, 0x26, 0xb2, 0x75])
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE".as_slice()))
+}
+
+/// True when a segment head is markup, JSON, or a playlist instead of
+/// media: the shapes an error or consent page takes when a server
+/// answers a segment request with a 200 status.
+fn hls_segment_head_is_error_page(head: &[u8]) -> bool {
+    let head = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+    let head = match head.iter().position(|byte| !byte.is_ascii_whitespace()) {
+        Some(start) => &head[start..],
+        None => return false,
+    };
+    matches!(head.first(), Some(b'<') | Some(b'{') | Some(b'['))
+        || head.starts_with(b"#EXTM3U")
+}
+
+fn hls_content_type_is_html(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else { return false; };
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Rejects a fetched segment that is empty or is an error page
+/// instead of media, so it is never marked done and assembled into a
+/// corrupt file. A whole media or init segment must start like a
+/// known container. A byte-range window can start mid-resource, so
+/// it is only rejected on an HTML content type or, at offset zero,
+/// an error-page head; its length is already checked exactly. A
+/// subtitle fragment is text, so it is rejected when it is markup
+/// or binary instead of WebVTT cues. The content type never rejects
+/// a body that does look like media: some servers label real
+/// segments as text/html.
+async fn validate_hls_segment_file(
+    path: &Path,
+    total: u64,
+    range: Option<(u64, u64)>,
+    content_type: Option<&str>,
+    subtitle: bool,
+) -> Result<()> {
+    if total == 0 {
+        return Err(anyhow!("The server returned an empty HLS segment instead of media data"));
+    }
+    use tokio::io::AsyncReadExt;
+    let mut file = fs::File::open(path).await
+        .with_context(|| format!("Could not open the fetched HLS segment at {}", path.display()))?;
+    let mut head = [0_u8; 1024];
+    let mut filled = 0;
+    while filled < head.len() {
+        let read = file.read(&mut head[filled..]).await
+            .with_context(|| format!("Could not read the fetched HLS segment at {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    let head = &head[..filled];
+    let media = hls_segment_head_looks_like_media(head, total);
+    let error_page = || {
+        anyhow!("The server returned an error page instead of an HLS segment; the segment was not saved")
+    };
+    if subtitle {
+        if hls_segment_head_is_error_page(head)
+            || head.contains(&0)
+            || hls_content_type_is_html(content_type) && !media
+        {
+            return Err(error_page());
+        }
+        return Ok(());
+    }
+    if let Some((start, _length)) = range {
+        if !media
+            && (hls_content_type_is_html(content_type)
+                || start == 0 && hls_segment_head_is_error_page(head))
+        {
+            return Err(error_page());
+        }
+        return Ok(());
+    }
+    if media {
+        Ok(())
+    } else {
+        Err(error_page())
+    }
+}
+
+/// True when a segment file left by an earlier run can still be
+/// trusted as finished: present, non-empty, and not an error page.
+/// A checkpoint written before segment validation existed can mark
+/// an empty or HTML segment done, and resume must fetch it again
+/// instead of assembling it.
+async fn hls_segment_file_is_usable(path: &Path, range: Option<(u64, u64)>) -> bool {
+    let Ok(metadata) = fs::metadata(path).await else { return false; };
+    validate_hls_segment_file(path, metadata.len(), range, None, false).await.is_ok()
+}
+
 /// Fetches one segment (whole file, or one EXT-X-BYTERANGE window of a
 /// larger resource) into `path`. A server that ignores Range and answers
 /// 200 is handled by slicing the requested window out of the full body;
@@ -2766,8 +2935,9 @@ async fn fetch_hls_segment(
     path: &Path,
     rate_limiter: &Arc<GlobalRateLimiter>,
     key_cache: &HlsKeyCache,
+    subtitle: bool,
 ) -> Result<u64> {
-    let result = fetch_hls_segment_inner(client, segment, session, path, rate_limiter, key_cache).await;
+    let result = fetch_hls_segment_inner(client, segment, session, path, rate_limiter, key_cache, subtitle).await;
     if result.is_err() {
         let _ = fs::remove_file(path).await;
         let _ = fs::remove_file(path.with_extension("tmp")).await;
@@ -2782,6 +2952,7 @@ async fn fetch_hls_segment_inner(
     path: &Path,
     rate_limiter: &Arc<GlobalRateLimiter>,
     key_cache: &HlsKeyCache,
+    subtitle: bool,
 ) -> Result<u64> {
     // SSRF: the segment URL comes from the playlist, not the user.
     // HLS masters already pass the entry-point check in
@@ -2812,6 +2983,13 @@ async fn fetch_hls_segment_inner(
         );
     }
     let response = request.send().await?.error_for_status()?;
+    // Kept for the content check after the body lands: an HTML
+    // content type on a body that is not media is an error page
+    // served with a 200 status.
+    let content_type = response.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let mut file = fs::File::create(&raw_path).await?;
     let mut bytes = 0_u64;
     if let Some((start, length)) = segment.range {
@@ -2870,16 +3048,20 @@ async fn fetch_hls_segment_inner(
         }
     }
     file.flush().await?;
+    drop(file);
     if let Some((key, iv)) = key {
-        // The raw file is closed before decrypting it (Windows keeps an
-        // open handle from blocking the read), and the ciphertext temp
-        // file is removed either way: a failed decrypt must not leave a
-        // stale partial behind for the next attempt to mistake for one.
-        drop(file);
+        // The ciphertext temp file is removed either way: a failed
+        // decrypt must not leave a stale partial behind for the next
+        // attempt to mistake for one. The plaintext is checked, not
+        // the ciphertext: an error page served instead of ciphertext
+        // only shows up as garbage after decryption.
         let plaintext = decrypt_aes128_segment(&raw_path, path, &key, &iv).await;
         let _ = fs::remove_file(&raw_path).await;
-        return plaintext;
+        let plaintext = plaintext?;
+        validate_hls_segment_file(path, plaintext, segment.range, content_type.as_deref(), subtitle).await?;
+        return Ok(plaintext);
     }
+    validate_hls_segment_file(path, bytes, segment.range, content_type.as_deref(), subtitle).await?;
     Ok(bytes)
 }
 
@@ -3038,7 +3220,7 @@ async fn run_hls_segments(
             let rate_limiter = rate_limiter.clone();
             let key_cache = key_cache.clone();
             tasks.spawn(async move {
-                let bytes = fetch_hls_segment(&client, &segment, session.as_ref(), &path, &rate_limiter, &key_cache).await?;
+                let bytes = fetch_hls_segment(&client, &segment, session.as_ref(), &path, &rate_limiter, &key_cache, false).await?;
                 Ok::<(HlsSegmentMark, u64), anyhow::Error>((mark, bytes))
             });
         }
@@ -3199,25 +3381,39 @@ pub async fn download_hls_resumable(
     let mut reused_checkpoint = false;
     if let Some(saved) = saved {
         if saved.matches_plan(&state) {
-            // A segment counts as done only when its file is actually on
-            // disk; a checkpoint entry without a file is re-downloaded.
+            // A segment counts as done only when its file is actually
+            // on disk and still looks like media; a checkpoint entry
+            // without a file, or with an empty or error-page file an
+            // older run saved as finished, is re-downloaded.
             let mut pruned = saved;
-            if pruned.video_init_done && !fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::VideoInit)).await.unwrap_or(false) {
+            if pruned.video_init_done
+                && !hls_segment_file_is_usable(
+                    &hls_segment_path(&work_dir, HlsSegmentMark::VideoInit),
+                    pruned.video_init.as_ref().and_then(|segment| segment.range),
+                ).await
+            {
                 pruned.video_init_done = false;
             }
             let mut kept_video_done = Vec::new();
             for index in pruned.video_done {
-                if fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::Video(index))).await.unwrap_or(false) {
+                let Some(segment) = pruned.video_segments.get(index) else { continue; };
+                if hls_segment_file_is_usable(&hls_segment_path(&work_dir, HlsSegmentMark::Video(index)), segment.range).await {
                     kept_video_done.push(index);
                 }
             }
             pruned.video_done = kept_video_done;
-            if pruned.audio_init_done && !fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::AudioInit)).await.unwrap_or(false) {
+            if pruned.audio_init_done
+                && !hls_segment_file_is_usable(
+                    &hls_segment_path(&work_dir, HlsSegmentMark::AudioInit),
+                    pruned.audio_init.as_ref().and_then(|segment| segment.range),
+                ).await
+            {
                 pruned.audio_init_done = false;
             }
             let mut kept_audio_done = Vec::new();
             for index in pruned.audio_done {
-                if fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::Audio(index))).await.unwrap_or(false) {
+                let Some(segment) = pruned.audio_segments.get(index) else { continue; };
+                if hls_segment_file_is_usable(&hls_segment_path(&work_dir, HlsSegmentMark::Audio(index)), segment.range).await {
                     kept_audio_done.push(index);
                 }
             }
@@ -3580,7 +3776,7 @@ pub async fn download_hls_live(
             }
             attempted_this_poll += 1;
             let sequence = parsed.media_sequence + index as u64;
-            match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await {
+            match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache, false).await {
                 Ok(bytes) => {
                     {
                         let mut input = fs::File::open(&segment_temp).await?;
@@ -3618,6 +3814,14 @@ pub async fn download_hls_live(
                         continue;
                     }
                     let _ = fs::remove_file(&segment_temp).await;
+                    // Nothing recorded yet: the target is still the
+                    // empty reservation, so it goes with the failure
+                    // instead of staying behind as a 0-byte recording.
+                    // A partial recording is kept as it stands.
+                    if recorded == 0 {
+                        drop(output);
+                        let _ = fs::remove_file(target).await;
+                    }
                     return Err(error);
                 }
             }
@@ -3719,7 +3923,7 @@ pub async fn download_hls_subtitles(
     let mut first = true;
     let result = async {
         for segment in &parsed.segments {
-            let _bytes = fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await?;
+            let _bytes = fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache, true).await?;
             let bytes = fs::read(&segment_temp).await?;
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
             // A UTF-8 byte-order mark at the start of a fragment is
@@ -7547,6 +7751,7 @@ mod tests {
 mod hls_download_tests {
     use super::{
         download_hls_live, download_hls_resumable, download_hls_subtitles, ffmpeg_available, hidden_command, hls_output_extension, hls_work_dir,
+        hls_content_type_is_html, hls_segment_head_is_error_page, hls_segment_head_looks_like_media,
         inspect_video, partial_download_metadata_path, validate_hls_content_range,
         DownloadControl, DownloadOutcome, GlobalRateLimiter, HlsSelection, SessionHeaders,
         DEFAULT_RESUMABLE_CONNECTIONS,
@@ -7578,6 +7783,8 @@ mod hls_download_tests {
         /// Paths for which the server answers with this Content-Range
         /// header value instead of the correct one.
         content_range_overrides: Arc<Mutex<HashMap<String, String>>>,
+        /// Paths served with this Content-Type header instead of none.
+        content_types: Arc<Mutex<HashMap<String, String>>>,
         /// When set, every request must carry exactly this Cookie
         /// header value or the server answers 403 (exercises the
         /// session handoff: playlist + segment fetches all need it).
@@ -7764,7 +7971,7 @@ mod hls_download_tests {
         let range_206 = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let routes = Arc::new(routes);
-        let HlsServerOptions { fail_from_index, ignore_range_paths, content_range_overrides, require_cookie, in_flight, barrier } = options;
+        let HlsServerOptions { fail_from_index, ignore_range_paths, content_range_overrides, content_types, require_cookie, in_flight, barrier } = options;
         let routes = Arc::new(routes);
         let thread_counts = counts.clone();
         let thread_range = range_206.clone();
@@ -7788,6 +7995,7 @@ mod hls_download_tests {
                 let fail_from_index = fail_from_index.clone();
                 let ignore_range_paths = ignore_range_paths.clone();
                 let content_range_overrides = content_range_overrides.clone();
+                let content_types = content_types.clone();
                 let require_cookie = require_cookie.clone();
                 let in_flight = in_flight.clone();
                 let barrier = barrier.clone();
@@ -7876,16 +8084,18 @@ mod hls_download_tests {
                     };
                     if is_range { range_206.fetch_add(1, Ordering::Relaxed); }
                     let content_range = content_range_overrides.lock().unwrap().get(&path_only).cloned();
-                    let headers = match content_range {
-                        Some(value) => format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Range: {value}\r\nConnection: keep-alive\r\n\r\n",
-                            payload.len()
-                        ),
-                        None => format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
-                            payload.len()
-                        ),
-                    };
+                    let content_type = content_types.lock().unwrap().get(&path_only).cloned();
+                    let mut headers = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
+                        payload.len()
+                    );
+                    if let Some(value) = content_range {
+                        headers.push_str(&format!("Content-Range: {value}\r\n"));
+                    }
+                    if let Some(value) = content_type {
+                        headers.push_str(&format!("Content-Type: {value}\r\n"));
+                    }
+                    headers.push_str("Connection: keep-alive\r\n\r\n");
                     if stream.write_all(headers.as_bytes()).is_err() { return; }
                     for chunk in payload.chunks(1024) {
                         if stream.write_all(chunk).is_err() { return; }
@@ -7965,11 +8175,31 @@ mod hls_download_tests {
         }
     }
 
+    /// A fake TS segment: filled with the segment index, with a sync
+    /// byte at every 188-byte packet boundary, so it passes the
+    /// segment content check like a real segment would.
+    fn ts_segment(index: usize, size: usize) -> Vec<u8> {
+        let mut body = vec![(index % 251) as u8; size];
+        for offset in (0..size).step_by(188) {
+            body[offset] = 0x47;
+        }
+        body
+    }
+
+    /// A fake fMP4 media segment: one moof box carrying the label.
+    fn mp4_segment(label: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&((8 + label.len()) as u32).to_be_bytes());
+        body.extend_from_slice(b"moof");
+        body.extend_from_slice(label.as_bytes());
+        body
+    }
+
     fn segment_routes(count: usize, size: usize) -> (HashMap<String, Vec<u8>>, Vec<Vec<u8>>) {
         let mut routes = HashMap::new();
         let mut bodies = Vec::new();
         for index in 0..count {
-            let body = vec![(index % 251) as u8; size];
+            let body = ts_segment(index, size);
             routes.insert(format!("/seg{index}.ts"), body.clone());
             bodies.push(body);
         }
@@ -8432,6 +8662,284 @@ mod hls_download_tests {
         assert!(validate_hls_content_range("bytes 0-99", 0, 99).is_err());
     }
 
+    #[test]
+    fn hls_segment_head_sniff_accepts_media_and_rejects_error_pages() {
+        // TS: one packet, and two packets with the second sync byte.
+        assert!(hls_segment_head_looks_like_media(&ts_segment(0, 188), 188));
+        assert!(hls_segment_head_looks_like_media(&ts_segment(0, 376), 376));
+        // A short body starting with the sync byte is not a packet.
+        assert!(!hls_segment_head_looks_like_media(b"Gateway Timeout", 15));
+        // fMP4 init and media boxes, including a small fragment.
+        let mut init = Vec::new();
+        init.extend_from_slice(&24_u32.to_be_bytes());
+        init.extend_from_slice(b"ftypisomiso2");
+        init.extend_from_slice(&[0_u8; 8]);
+        assert!(hls_segment_head_looks_like_media(&init, init.len() as u64));
+        let fragment = mp4_segment("x");
+        assert!(hls_segment_head_looks_like_media(&fragment, fragment.len() as u64));
+        // Small packed-audio and subtitle segments pass on magic alone.
+        assert!(hls_segment_head_looks_like_media(&[0xff, 0xf1, 0x50, 0x80], 4));
+        assert!(hls_segment_head_looks_like_media(b"WEBVTT\n\n", 8));
+        // Error-page shapes match no container.
+        for body in [
+            &b"<!DOCTYPE html><html><body>Sign in</body></html>"[..],
+            b"<html><head><title>403</title></head></html>",
+            b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>",
+            b"{\"error\":\"access denied\"}",
+            b"Access Denied",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n",
+        ] {
+            assert!(!hls_segment_head_looks_like_media(body, body.len() as u64),
+                "error page accepted as media: {:?}", String::from_utf8_lossy(body));
+        }
+        assert!(hls_segment_head_is_error_page(b"  \n<!DOCTYPE html>"));
+        assert!(hls_segment_head_is_error_page(b"{\"error\":1}"));
+        assert!(hls_segment_head_is_error_page(b"#EXTM3U\n"));
+        assert!(!hls_segment_head_is_error_page(b"WEBVTT\n"));
+        assert!(hls_content_type_is_html(Some("text/html; charset=utf-8")));
+        assert!(hls_content_type_is_html(Some("application/xhtml+xml")));
+        assert!(!hls_content_type_is_html(Some("video/mp2t")));
+        assert!(!hls_content_type_is_html(None));
+    }
+
+    #[tokio::test]
+    async fn hls_empty_segment_fails_instead_of_completing() {
+        let (mut routes, _bodies) = segment_routes(3, 4096);
+        routes.insert("/seg1.ts".into(), Vec::new());
+        routes.insert("/media.m3u8".into(), media_playlist(3).into_bytes());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-empty-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable_with_connections(&format!("{base}/media.m3u8"), &target, control_rx, 1).await;
+        let error = result.expect_err("an empty segment must fail the download");
+        assert!(error.to_string().contains("empty HLS segment"), "got: {error}");
+        // The checkpoint keeps the finished segment for resume, the
+        // empty segment is not on disk as finished, and the next
+        // segment was never fetched.
+        assert!(tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        assert!(!hls_work_dir(&target).join("video-000001").exists());
+        assert_eq!(counts.lock().unwrap().get("/seg2.ts"), None);
+        assert!(tokio::fs::read(&target).await.unwrap().is_empty());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_html_segment_fails_instead_of_completing() {
+        let (mut routes, _bodies) = segment_routes(3, 4096);
+        routes.insert("/seg1.ts".into(), b"<!DOCTYPE html><html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/media.m3u8".into(), media_playlist(3).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable_with_connections(&format!("{base}/media.m3u8"), &target, control_rx, 1).await;
+        let error = result.expect_err("an HTML segment must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        assert!(tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        assert!(!hls_work_dir(&target).join("video-000001").exists());
+        assert!(tokio::fs::read(&target).await.unwrap().is_empty());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_html_init_segment_fails_instead_of_completing() {
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), b"<html><body>Consent required</body></html>".to_vec());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/media.m3u8".into(), fmp4_media_playlist("init.mp4", &["seg0.m4s".to_string()]).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-init-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await;
+        let error = result.expect_err("an HTML init segment must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        assert!(!hls_work_dir(&target).join("video-init").exists());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_byterange_html_error_page_is_rejected_by_content_type() {
+        // The window starts mid-resource, so the slice itself carries
+        // no markup head; the HTML content type is what gives the
+        // error page away.
+        let mut resource = b"<html><body>Access denied. ".to_vec();
+        resource.resize(300, b'x');
+        let mut routes = HashMap::new();
+        routes.insert("/part.bin".into(), resource);
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-BYTERANGE:100@200\npart.bin\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let options = HlsServerOptions {
+            content_types: Arc::new(Mutex::new(HashMap::from([
+                ("/part.bin".to_string(), "text/html; charset=utf-8".to_string()),
+            ]))),
+            ..Default::default()
+        };
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, options);
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-range-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await;
+        let error = result.expect_err("an HTML byte-range window must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_media_mislabelled_as_html_still_downloads() {
+        // Some servers label real segments text/html; the body, not
+        // the label, decides.
+        let (mut routes, bodies) = segment_routes(2, 4096);
+        routes.insert("/media.m3u8".into(), media_playlist(2).into_bytes());
+        let options = HlsServerOptions {
+            content_types: Arc::new(Mutex::new(HashMap::from([
+                ("/seg0.ts".to_string(), "text/html".to_string()),
+                ("/seg1.ts".to_string(), "text/html".to_string()),
+            ]))),
+            ..Default::default()
+        };
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, options);
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-ct-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies.concat());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_resume_refetches_empty_and_html_done_segments() {
+        // Pause with several segments done, then damage two done
+        // files the way a run without segment validation could have
+        // saved them: one HTML error page, one empty. Resume must
+        // fetch those two again and trust the rest.
+        let (mut routes, bodies) = segment_routes(24, 8192);
+        routes.insert("/media.m3u8".into(), media_playlist(24).into_bytes());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::from_millis(20), HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-resume-bad-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let url = format!("{base}/media.m3u8");
+        let (control_tx, control_rx) = fresh_control();
+        let task_target = target.clone();
+        let task_url = url.clone();
+        let task = tokio::spawn(async move {
+            run_resumable_with_connections(&task_url, &task_target, control_rx, 2).await
+        });
+        wait_for_checkpoint_progress(&target, 3).await;
+        control_tx.send(DownloadControl::Paused).unwrap();
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        drop(control_tx);
+        // The done set as the paused checkpoint recorded it.
+        let meta = tokio::fs::read(partial_download_metadata_path(&target)).await.unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
+        let done: Vec<usize> = meta["video_done"].as_array().unwrap().iter()
+            .map(|value| value.as_u64().unwrap() as usize).collect();
+        assert!(done.len() >= 3, "need at least three done segments, got {done:?}");
+        let work_dir = hls_work_dir(&target);
+        tokio::fs::write(work_dir.join(format!("video-{:06}", done[0])),
+            b"<!DOCTYPE html><html><body>Sign in</body></html>").await.unwrap();
+        tokio::fs::write(work_dir.join(format!("video-{:06}", done[1])), b"").await.unwrap();
+        let counts_after_pause = counts.lock().unwrap().clone();
+
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&url, &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies.concat());
+        let counts_after_resume = counts.lock().unwrap().clone();
+        for index in &done[..2] {
+            let key = format!("/seg{index}.ts");
+            assert_eq!(
+                counts_after_resume.get(&key).copied().unwrap_or(0),
+                counts_after_pause.get(&key).copied().unwrap_or(0) + 1,
+                "damaged done segment {index} must be fetched exactly once more");
+        }
+        for index in &done[2..] {
+            let key = format!("/seg{index}.ts");
+            assert_eq!(counts_after_resume.get(&key), counts_after_pause.get(&key),
+                "undamaged done segment {index} must not be re-requested");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_live_html_segment_fails_and_is_not_appended() {
+        let (mut routes, bodies) = segment_routes(2, 4096);
+        routes.insert("/seg1.ts".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/live.m3u8".into(), media_playlist(2).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let result = download_hls_live(&format!("{base}/live.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await;
+        let error = result.expect_err("an HTML live segment must fail the recording");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        // The partial recording holds only the real first segment.
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies[0]);
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_live_first_segment_html_leaves_no_target() {
+        let mut routes = HashMap::new();
+        routes.insert("/seg0.ts".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/live.m3u8".into(), media_playlist(1).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-html-first-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let result = download_hls_live(&format!("{base}/live.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await;
+        assert!(result.is_err(), "an HTML first live segment must fail the recording");
+        assert!(!target.exists(), "nothing recorded, so no empty target file stays behind");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_subtitle_html_segment_fails() {
+        let mut routes = HashMap::new();
+        routes.insert("/subs.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nsub0.vtt\n#EXTINF:10.0,\nsub1.vtt\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
+        routes.insert("/sub0.vtt".into(), b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n".to_vec());
+        routes.insert("/sub1.vtt".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-subs-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("subs.vtt")).await.unwrap();
+        let result = download_hls_subtitles(&format!("{base}/subs.m3u8"), &target, None, Arc::new(GlobalRateLimiter::new())).await;
+        let error = result.expect_err("an HTML subtitle segment must fail");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
     #[tokio::test]
     async fn hls_fmp4_playlist_produces_init_first_mp4_file() {
         // Minimal fake ftyp box: 24-byte size, "ftyp", "isom", "iso2".
@@ -8443,7 +8951,7 @@ mod hls_download_tests {
         routes.insert("/init.mp4".into(), init.clone());
         let mut segments = Vec::new();
         for index in 0..3 {
-            let body = format!("moof-mdat-segment-{index}").into_bytes();
+            let body = mp4_segment(&format!("segment-{index}"));
             routes.insert(format!("/seg{index}.m4s"), body.clone());
             segments.push(body);
         }
@@ -8515,7 +9023,7 @@ mod hls_download_tests {
         resource.extend_from_slice(b"trailing-media-bytes-not-part-of-init");
         let mut routes = HashMap::new();
         routes.insert("/media.bin".into(), resource.clone());
-        routes.insert("/seg0.m4s".into(), b"moof-mdat-0".to_vec());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
         let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"media.bin\",BYTERANGE=\"24@0\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
         routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
         let (base, _counts, range_206, shutdown, server) =
@@ -8528,7 +9036,7 @@ mod hls_download_tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = resource[..24].to_vec();
-        expected.extend_from_slice(b"moof-mdat-0");
+        expected.extend_from_slice(&mp4_segment("segment-0"));
         assert_eq!(bytes, expected);
         assert!(range_206.load(Ordering::Relaxed) >= 1, "expected the init range request to be answered with 206");
         stop_server(shutdown, server);
@@ -8572,8 +9080,8 @@ mod hls_download_tests {
             routes.insert("/v-init.mp4".into(), init.clone());
             routes.insert("/a-init.mp4".into(), init);
             for index in 0..2 {
-                routes.insert(format!("/v{index}.m4s"), format!("video-fragment-{index}").into_bytes());
-                routes.insert(format!("/a{index}.m4s"), format!("audio-fragment-{index}").into_bytes());
+                routes.insert(format!("/v{index}.m4s"), mp4_segment(&format!("video-fragment-{index}")));
+                routes.insert(format!("/a{index}.m4s"), mp4_segment(&format!("audio-fragment-{index}")));
             }
             video_segments = vec!["v0.m4s".into(), "v1.m4s".into()];
             audio_segments = vec!["a0.m4s".into(), "a1.m4s".into()];
@@ -8663,7 +9171,10 @@ mod hls_download_tests {
         let mut expected = Vec::new();
         let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n");
         for index in 0..segment_count {
-            let plaintext: Vec<u8> = (0..512).map(|byte| ((index * 37 + byte) % 251) as u8).collect();
+            let mut plaintext: Vec<u8> = (0..512).map(|byte| ((index * 37 + byte) % 251) as u8).collect();
+            for offset in (0..plaintext.len()).step_by(188) {
+                plaintext[offset] = 0x47;
+            }
             expected.extend_from_slice(&plaintext);
             // Default IV for segment `index` is its media sequence
             // number (index) as a 16-byte big-endian integer.
@@ -8755,9 +9266,9 @@ mod hls_download_tests {
             low_segments = vec!["l0.m4s".into(), "l1.m4s".into()];
             audio_segments = vec!["a0.m4s".into(), "a1.m4s".into()];
             for index in 0..2 {
-                routes.insert(format!("/h{index}.m4s"), format!("high-fragment-{index}").into_bytes());
-                routes.insert(format!("/l{index}.m4s"), format!("low-fragment-{index}").into_bytes());
-                routes.insert(format!("/a{index}.m4s"), format!("audio-fragment-{index}").into_bytes());
+                routes.insert(format!("/h{index}.m4s"), mp4_segment(&format!("high-fragment-{index}")));
+                routes.insert(format!("/l{index}.m4s"), mp4_segment(&format!("low-fragment-{index}")));
+                routes.insert(format!("/a{index}.m4s"), mp4_segment(&format!("audio-fragment-{index}")));
             }
         }
         let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"audio-en\"\nlow.m3u8\n";
@@ -8919,7 +9430,7 @@ mod hls_download_tests {
                         let latest = epoch.load(Ordering::Relaxed).saturating_sub(1);
                         let valid = !never_valid && token == Some(latest) && latest >= 1;
                         if valid {
-                            let body = vec![(index % 251) as u8; 8192];
+                            let body = ts_segment(index, 8192);
                             let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len()).as_bytes());
                             for chunk in body.chunks(1024) {
                                 if stream.write_all(chunk).is_err() { return; }
@@ -8953,7 +9464,7 @@ mod hls_download_tests {
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = Vec::new();
         for index in 0..segment_count {
-            expected.extend_from_slice(&vec![(index % 251) as u8; 8192]);
+            expected.extend_from_slice(&ts_segment(index, 8192));
         }
         assert_eq!(bytes, expected);
         // Exactly one refresh: the first playlist's token-0 URLs were all
@@ -9037,7 +9548,7 @@ mod hls_download_tests {
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = Vec::new();
         for index in 0..segment_count {
-            expected.extend_from_slice(&vec![(index % 251) as u8; 8192]);
+            expected.extend_from_slice(&ts_segment(index, 8192));
         }
         assert_eq!(bytes, expected);
         assert_eq!(playlist_fetches.load(Ordering::Relaxed), 3,
@@ -9285,10 +9796,13 @@ mod hls_download_tests {
         routes.insert("/master.m3u8".into(), "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio\"\nvideo.m3u8\n".as_bytes().to_vec());
         routes.insert("/video.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nv0.ts\n#EXTINF:10.0,\nv1.ts\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
         routes.insert("/audio.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\na0.ts\n#EXTINF:10.0,\na1.ts\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
-        routes.insert("/v0.ts".into(), b"VIDEO0".to_vec());
-        routes.insert("/v1.ts".into(), b"VIDEO1".to_vec());
-        routes.insert("/a0.ts".into(), b"AUDIO0".to_vec());
-        routes.insert("/a1.ts".into(), b"AUDIO1".to_vec());
+        routes.insert("/v0.ts".into(), ts_segment(0, 188));
+        routes.insert("/v1.ts".into(), ts_segment(1, 188));
+        // Small packed-audio segments: an ADTS sync header and a label.
+        let audio0 = [vec![0xff, 0xf1], b"AUDIO0".to_vec()].concat();
+        let audio1 = [vec![0xff, 0xf1], b"AUDIO1".to_vec()].concat();
+        routes.insert("/a0.ts".into(), audio0.clone());
+        routes.insert("/a1.ts".into(), audio1.clone());
         let (base, counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::from_millis(8), HlsServerOptions { ..Default::default() });
         let directory = std::env::temp_dir().join(format!("thunderload-hls-audio-only-{}", uuid::Uuid::new_v4()));
@@ -9302,7 +9816,7 @@ mod hls_download_tests {
         let outcome = run_resumable_with_selection_and_session(&url, &target, control_rx, selection, None).await.unwrap();
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"AUDIO0AUDIO1");
+        assert_eq!(bytes, [audio0, audio1].concat());
         let counts = counts.lock().unwrap();
         assert_eq!(counts.get("/v0.ts"), None, "no video segment may be fetched for the audio-only row");
         assert_eq!(counts.get("/v1.ts"), None);
@@ -9368,7 +9882,7 @@ mod hls_download_tests {
                     };
                     playlist.as_bytes().to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".ts")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9447,7 +9961,7 @@ mod hls_download_tests {
         let outcome = download_hls_live(&url, &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert_eq!(outcome, DownloadOutcome::Completed, "the recording must stop when the playlist gains ENDLIST");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2SEG3SEG4", "each live segment exactly once, in order");
+        assert_eq!(bytes, (0..5).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "each live segment exactly once, in order");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -9498,7 +10012,7 @@ mod hls_download_tests {
                 } else if path_only == "/init.mp4" {
                     b"FAKEINIT".to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".m4s")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9575,7 +10089,7 @@ mod hls_download_tests {
                 let body: Vec<u8> = if path_only == "/live.m3u8" {
                     b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n".to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".ts")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9614,7 +10128,7 @@ mod hls_download_tests {
         // stall, so the message must say the partial was kept.
         assert!(error.to_string().contains("The partial recording was kept."), "a stall after segments arrived must say the partial was kept, got: {error}");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2", "the partial recording of the stalled stream is kept");
+        assert_eq!(bytes, (0..3).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "the partial recording of the stalled stream is kept");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -9654,7 +10168,7 @@ mod hls_download_tests {
         assert!(error.to_string().contains("control channel closed"),
             "expected the control-closed error, got: {error}");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2", "the partial recording of what arrived before the close is kept");
+        assert_eq!(bytes, (0..3).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "the partial recording of what arrived before the close is kept");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();
