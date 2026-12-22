@@ -368,10 +368,56 @@ async fn finish_hls_master(
             variant.downloadable = false;
             variant.note = Some(reason.clone());
         }
-    } else if let Some(audio_row) = hls_audio_only_variant(body, base) {
-        variants.push(audio_row);
+    } else {
+        if let Some(audio_row) = hls_audio_only_variant(body, base) {
+            variants.push(audio_row);
+        }
+        annotate_hls_separate_audio_init(&mut variants, body, base, session).await;
     }
     variants
+}
+
+/// The separate audio track gets the same changed-init check as the
+/// video track: a variant whose audio playlist changes init, and
+/// the audio-only row for that playlist, must not be offered only
+/// for the download plan to refuse them. Each referenced audio
+/// playlist is fetched once, however many variants share it. Live
+/// variants record the video track alone, so their audio rendition
+/// is not checked here.
+async fn annotate_hls_separate_audio_init(
+    variants: &mut [VideoVariant],
+    body: &str,
+    base: &Url,
+    session: Option<&SessionHeaders>,
+) {
+    let renditions = parse_hls_audio_renditions(body, base);
+    if renditions.is_empty() {
+        return;
+    }
+    let mut reasons: HashMap<String, Option<String>> = HashMap::new();
+    for variant in variants.iter_mut() {
+        if !variant.downloadable || variant.is_live == Some(true) {
+            continue;
+        }
+        let audio_url = if variant.audio_only == Some(true) {
+            Some(variant.url.clone())
+        } else {
+            select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref())
+        };
+        let Some(audio_url) = audio_url else { continue; };
+        if !reasons.contains_key(&audio_url) {
+            let reason = match fetch_text(&audio_url, session).await {
+                Ok(audio_body) => Url::parse(&audio_url).ok()
+                    .and_then(|audio_base| hls_init_change_reason(&audio_body, &audio_base)),
+                Err(_) => Some("Could not read the separate audio playlist".into()),
+            };
+            reasons.insert(audio_url.clone(), reason);
+        }
+        if let Some(Some(reason)) = reasons.get(&audio_url) {
+            variant.downloadable = false;
+            variant.note = Some(reason.clone());
+        }
+    }
 }
 
 /// The one row for a bare HLS media playlist (no master): the playlist
@@ -2211,6 +2257,10 @@ impl HlsJobState {
     /// Segment identity is URL-minus-query plus byte range (see
     /// `url_identity`): a signed-URL rotation must not look like a
     /// different job, or a resume after a refresh would restart.
+    /// Init identity alone does not prove the finished fragments
+    /// belong to the fresh init, so callers byte-compare the inits
+    /// (`hls_saved_track_init_matches_fresh`) before reusing or
+    /// swapping anything this match approves.
     fn matches_plan(&self, plan: &HlsJobState) -> bool {
         self.version == plan.version
             && url_identity(&self.playlist_url) == url_identity(&plan.playlist_url)
@@ -2294,7 +2344,16 @@ fn parse_hls_media_playlist_inner(body: &str, base: &Url, live: bool) -> Result<
     let mut pending_discontinuity = false;
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
-            let uri = attr(attributes, "URI").and_then(|u| base.join(&u).ok()).map(|u| u.to_string());
+            // RFC 8216 requires a URI on every MAP. A MAP without a
+            // usable one is a broken playlist, not a no-op: ignoring
+            // it would keep the previous init in force for segments
+            // that belong to a different setup.
+            let uri = attr(attributes, "URI")
+                .filter(|value| !value.trim().is_empty())
+                .context("EXT-X-MAP has no URI")?;
+            let url = base.join(uri.trim())
+                .context("EXT-X-MAP URI is not a valid URL")?
+                .to_string();
             let range = attr(attributes, "BYTERANGE")
                 .map(|value| parse_hls_byterange(&value).map(|(length, offset)| (offset.unwrap_or(0), length)))
                 .transpose()?;
@@ -2302,24 +2361,28 @@ fn parse_hls_media_playlist_inner(body: &str, base: &Url, live: bool) -> Result<
             // continuation for later segments on the same URI (RFC 8216
             // §4.3.2.2): a segment BYTERANGE without an offset continues
             // after the init range instead of restarting at byte 0.
-            if let (Some(url), Some((map_start, map_length))) = (uri.as_ref(), range) {
+            if let Some((map_start, map_length)) = range {
                 last_end_by_uri.insert(url.clone(), map_start.saturating_add(map_length));
             }
             // The init segment is container metadata, never encrypted:
             // the KEY in force applies to media segments only.
-            let map_ref = uri.map(|url| HlsSegmentRef { url, range, key: None, init: None, discontinuity: false });
-            if let Some(map_ref) = &map_ref {
-                // The most recent MAP is the init for every segment
-                // that follows it, until another MAP replaces it. The
-                // playlist-level init stays the first MAP; the live
-                // recorder only needs to know one is present, and the
-                // download plan derives its track init from the first
-                // segment (see `hls_track_init`).
-                current_init = Some(map_ref.clone());
-                if init.is_none() {
-                    init = Some(map_ref.clone());
-                }
+            let map_ref = HlsSegmentRef { url, range, key: None, init: None, discontinuity: false };
+            // The most recent MAP is the init for every segment
+            // that follows it, until another MAP replaces it. The
+            // playlist-level init stays the first MAP; the live
+            // recorder only needs to know one is present, and the
+            // download plan derives its track init from the first
+            // segment (see `hls_track_init`).
+            current_init = Some(map_ref.clone());
+            if init.is_none() {
+                init = Some(map_ref);
             }
+        } else if line == "#EXT-X-MAP"
+            || line.strip_prefix("#EXT-X-MAP").is_some_and(|rest| {
+                rest.starts_with(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            })
+        {
+            return Err(anyhow!("EXT-X-MAP has no URI"));
         } else if let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = attributes.trim().parse::<u64>()
                 .context("Invalid EXT-X-MEDIA-SEQUENCE")?;
@@ -2395,12 +2458,27 @@ fn hls_track_init(segments: &[HlsSegmentRef]) -> Option<HlsSegmentRef> {
     segments.first().and_then(|segment| segment.init.as_deref().cloned())
 }
 
+/// True when two init references name the exact same fetch: same
+/// full URL, query included, and same byte range. Segment equality
+/// strips the query (see `url_identity`), which is right for media
+/// segments but not proof for an init: `init.mp4?period=1` and
+/// `init.mp4?period=2` can serve different moov bytes from one path.
+fn same_hls_init_ref(left: &HlsSegmentRef, right: &HlsSegmentRef) -> bool {
+    left.url == right.url && left.range == right.range
+}
+
 /// A track assembles into one file only when every segment belongs
 /// to the same init segment. One MP4 holds one moov, so a second
 /// init written mid-file is ignored by players and the fragments
 /// after it decode against the wrong codec setup; with no remuxer
 /// in this path, a changed init is refused instead of completing
 /// as a corrupt file. Repeating the same MAP is fine.
+///
+/// This is the inspect-level check, so it compares init identity
+/// (URL minus query): a repeat MAP whose query rotated may still
+/// serve the same bytes, and only the download plan, which can
+/// fetch both inits and compare them, can tell. The plan stays the
+/// authority and refuses plainly when the bytes differ.
 fn ensure_hls_track_has_one_init(init: Option<&HlsSegmentRef>, segments: &[HlsSegmentRef]) -> Result<()> {
     let changes = segments.iter().any(|segment| match (init, segment.init.as_deref()) {
         (None, None) => false,
@@ -2414,12 +2492,240 @@ fn ensure_hls_track_has_one_init(init: Option<&HlsSegmentRef>, segments: &[HlsSe
     }
 }
 
+/// The assembly-time check: every segment init must be the exact
+/// reference the track assembles with. The plan normalizes segment
+/// inits to the track init after proving any differing repeat MAP
+/// serves identical bytes, so a state that still carries a
+/// differing init was never verified and must not assemble.
+fn ensure_hls_track_init_is_exact(init: Option<&HlsSegmentRef>, segments: &[HlsSegmentRef]) -> Result<()> {
+    let changes = segments.iter().any(|segment| match (init, segment.init.as_deref()) {
+        (None, None) => false,
+        (Some(expected), Some(actual)) => !same_hls_init_ref(expected, actual),
+        _ => true,
+    });
+    if changes {
+        Err(anyhow!(HLS_INIT_CHANGE_ERROR))
+    } else {
+        Ok(())
+    }
+}
+
+/// Fetches one init segment into a temp file for byte comparison,
+/// through the same fetch as a real segment so range handling, the
+/// session and the error-page check all apply. The caller removes
+/// the file.
+async fn fetch_hls_init_to_temp(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    init: &HlsSegmentRef,
+) -> Result<PathBuf> {
+    // Boxed: this sits inside the plan and resume futures, and the
+    // segment fetch future is large enough that inlining it here
+    // overflows the stack.
+    Box::pin(async move {
+        let path = std::env::temp_dir().join(format!(
+            "thunderload-hls-init-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        let key_cache = HlsKeyCache::default();
+        fetch_hls_segment(client, init, session, &path, &rate_limiter, &key_cache, false).await?;
+        Ok(path)
+    }).await
+}
+
+async fn hls_files_have_same_bytes(left: &Path, right: &Path) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let mut remaining = fs::metadata(left).await?.len();
+    if remaining != fs::metadata(right).await?.len() {
+        return Ok(false);
+    }
+    let mut left = fs::File::open(left).await?;
+    let mut right = fs::File::open(right).await?;
+    let mut left_buffer = [0_u8; 8192];
+    let mut right_buffer = [0_u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(left_buffer.len() as u64) as usize;
+        left.read_exact(&mut left_buffer[..chunk]).await?;
+        right.read_exact(&mut right_buffer[..chunk]).await?;
+        if left_buffer[..chunk] != right_buffer[..chunk] {
+            return Ok(false);
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(true)
+}
+
+/// Proves a track has one init, fetching and byte-comparing any
+/// repeat MAP that is not the exact track init reference. A
+/// re-signed repeat of the same init, or the same init bytes served
+/// from a second path, passes and the segment inits are normalized
+/// to the track init so the checkpoint and assembly carry the
+/// proof. Different bytes refuse plainly, before any media segment
+/// is fetched.
+async fn verify_hls_track_init(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    init: Option<&HlsSegmentRef>,
+    segments: &mut [HlsSegmentRef],
+) -> Result<()> {
+    let Some(init) = init else {
+        return ensure_hls_track_init_is_exact(None, segments);
+    };
+    let mut differing: Vec<HlsSegmentRef> = Vec::new();
+    for segment in segments.iter() {
+        match segment.init.as_deref() {
+            Some(actual) if same_hls_init_ref(init, actual) => {}
+            Some(actual) => {
+                if !differing.iter().any(|known| same_hls_init_ref(known, actual)) {
+                    differing.push(actual.clone());
+                }
+            }
+            None => return Err(anyhow!(HLS_INIT_CHANGE_ERROR)),
+        }
+    }
+    if differing.is_empty() {
+        return Ok(());
+    }
+    let expected_path = fetch_hls_init_to_temp(client, session, init).await
+        .context("Could not fetch the HLS initialization segment to verify the track")?;
+    let mut verified = Ok(());
+    for actual in &differing {
+        let actual_path = match fetch_hls_init_to_temp(client, session, actual).await {
+            Ok(path) => path,
+            Err(error) => {
+                verified = Err(error)
+                    .context("Could not fetch a repeated HLS initialization segment to verify the track");
+                break;
+            }
+        };
+        let same = hls_files_have_same_bytes(&expected_path, &actual_path).await;
+        let _ = fs::remove_file(&actual_path).await;
+        match same {
+            Ok(true) => {}
+            Ok(false) => {
+                verified = Err(anyhow!(HLS_INIT_CHANGE_ERROR));
+                break;
+            }
+            Err(error) => {
+                verified = Err(error)
+                    .context("Could not compare the HLS initialization segments");
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&expected_path).await;
+    verified?;
+    for segment in segments.iter_mut() {
+        segment.init = Some(Box::new(init.clone()));
+    }
+    Ok(())
+}
+
+/// True when the init bytes a checkpoint already holds still match
+/// the fresh plan's init, so finished segments can be reused. The
+/// relevant old inits are the ones the finished media segments
+/// belong to, plus the init file on disk when it is done; anything
+/// not fetched yet will come from the fresh plan and needs no
+/// proof. Identity matching alone is not proof here either: a
+/// query-only init change between runs would assemble finished
+/// fragments against the wrong moov. A fetch that fails, or bytes
+/// that differ, answer false and the caller restarts or refuses
+/// instead of completing corrupt.
+async fn hls_saved_track_init_matches_fresh(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    work_dir: &Path,
+    audio: bool,
+    saved_init: Option<&HlsSegmentRef>,
+    saved_segments: &[HlsSegmentRef],
+    saved_done: &[usize],
+    saved_init_done: bool,
+    fresh_init: Option<&HlsSegmentRef>,
+) -> bool {
+    let Some(fresh_init) = fresh_init else {
+        // No fresh init means the saved track had none either (the
+        // plan match compares init presence), so nothing to prove.
+        return saved_init.is_none();
+    };
+    let mut old_refs: Vec<HlsSegmentRef> = Vec::new();
+    for index in saved_done {
+        if let Some(segment) = saved_segments.get(*index) {
+            match segment.init.as_deref() {
+                Some(actual) if same_hls_init_ref(fresh_init, actual) => {}
+                Some(actual) => {
+                    if !old_refs.iter().any(|known| same_hls_init_ref(known, actual)) {
+                        old_refs.push(actual.clone());
+                    }
+                }
+                // A finished segment with no init in an fMP4 track
+                // belongs to a different setup than the fresh plan.
+                None => return false,
+            }
+        }
+    }
+    let init_name = if audio { "audio-init" } else { "video-init" };
+    let saved_init_path = work_dir.join(init_name);
+    let saved_init_on_disk = saved_init_done
+        && hls_segment_file_is_usable(
+            &saved_init_path,
+            saved_init.and_then(|segment| segment.range),
+        ).await;
+    let saved_init_differs = saved_init
+        .is_some_and(|saved| !same_hls_init_ref(saved, fresh_init));
+    if old_refs.is_empty() && !(saved_init_on_disk && saved_init_differs) {
+        return true;
+    }
+    let Ok(fresh_path) = fetch_hls_init_to_temp(client, session, fresh_init).await else {
+        return false;
+    };
+    let mut matches = true;
+    if saved_init_on_disk && saved_init_differs {
+        matches = hls_files_have_same_bytes(&saved_init_path, &fresh_path)
+            .await
+            .unwrap_or(false);
+    }
+    if matches {
+        for old_ref in &old_refs {
+            // The init file on disk already proved this reference;
+            // fetching it again could fail on an expired signed
+            // URL for no benefit.
+            if saved_init_on_disk
+                && saved_init.is_some_and(|saved| same_hls_init_ref(saved, old_ref))
+            {
+                continue;
+            }
+            let Ok(old_path) = fetch_hls_init_to_temp(client, session, old_ref).await else {
+                matches = false;
+                break;
+            };
+            let same = hls_files_have_same_bytes(&old_path, &fresh_path)
+                .await
+                .unwrap_or(false);
+            let _ = fs::remove_file(&old_path).await;
+            if !same {
+                matches = false;
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&fresh_path).await;
+    matches
+}
+
 /// The refusal above as an inspect note, for a VOD media playlist
 /// body. The download plan re-checks both tracks and stays the
 /// authority; this only stops the panel offering a download that
-/// would fail. A playlist that does not parse gets no note here.
+/// would fail. A malformed MAP is named as itself; other parse
+/// failures get no note here.
 fn hls_init_change_reason(body: &str, base: &Url) -> Option<String> {
-    let parsed = parse_hls_media_playlist(body, base).ok()?;
+    let parsed = match parse_hls_media_playlist(body, base) {
+        Ok(parsed) => parsed,
+        Err(error) if error.to_string().contains("EXT-X-MAP") => {
+            return Some(error.to_string());
+        }
+        Err(_) => return None,
+    };
     let init = hls_track_init(&parsed.segments);
     ensure_hls_track_has_one_init(init.as_ref(), &parsed.segments)
         .err()
@@ -2554,25 +2860,28 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     } else {
         fetch_text_with_url(&client, &media_url, session).await?
     };
-    let media = parse_hls_media_playlist(&media_body, &media_base)?;
+    let mut media = parse_hls_media_playlist(&media_body, &media_base)?;
     if media.segments.is_empty() {
         return Err(anyhow!("No media segments were found in this HLS playlist"));
     }
-    // Refuse a changed init before any segment is fetched, on
+    // Refuse a changed init before any media segment is fetched, on
     // either track: assembly cannot produce a playable file from
     // it, so downloading the segments first would only waste the
-    // transfer before the same failure.
+    // transfer before the same failure. A repeat MAP that is not
+    // the exact track init is fetched and byte-compared here, so a
+    // query-only change serving different bytes refuses while a
+    // re-signed repeat of the same init passes.
     let video_init = hls_track_init(&media.segments);
-    ensure_hls_track_has_one_init(video_init.as_ref(), &media.segments)?;
+    verify_hls_track_init(&client, session, video_init.as_ref(), &mut media.segments).await?;
     let (audio_init, audio_segments) = match &audio_playlist_url {
         Some(url) => {
             let (audio_body, audio_base) = fetch_text_with_url(&client, url, session).await?;
-            let parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
+            let mut parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
             if parsed.segments.is_empty() {
                 return Err(anyhow!("No media segments were found in this HLS audio playlist"));
             }
             let audio_init = hls_track_init(&parsed.segments);
-            ensure_hls_track_has_one_init(audio_init.as_ref(), &parsed.segments)?;
+            verify_hls_track_init(&client, session, audio_init.as_ref(), &mut parsed.segments).await?;
             (audio_init, parsed.segments)
         }
         None => (None, Vec::new()),
@@ -3131,15 +3440,17 @@ async fn fetch_hls_segment_inner(
 /// playable file: the EXT-X-MAP init segment carries ftyp+moov and each
 /// media segment is a moof/mdat fragment, so ordered concatenation is the
 /// container. No FFmpeg remux is needed for a single track. The plan
-/// already refuses a track whose init changes partway through; the
-/// check repeats here so no state can assemble into a corrupt file.
+/// already byte-compares any repeat MAP that differs from the track
+/// init and normalizes the segment inits to it; the exact check
+/// repeats here so a state that never went through that proof
+/// cannot assemble into a corrupt file.
 async fn assemble_hls_track(work_dir: &Path, state: &HlsJobState, audio: bool, output: &Path) -> Result<()> {
     let (init, init_name, segments) = if audio {
         (state.audio_init.as_ref(), "audio-init", &state.audio_segments)
     } else {
         (state.video_init.as_ref(), "video-init", &state.video_segments)
     };
-    ensure_hls_track_has_one_init(init, segments)?;
+    ensure_hls_track_init_is_exact(init, segments)?;
     let prefix = if audio { "audio" } else { "video" };
     let mut out = fs::File::create(output).await?;
     if init.is_some() {
@@ -3440,6 +3751,7 @@ pub async fn download_hls_resumable(
         .flatten();
     let session = session.or(owned_session.as_ref());
     let mut state = resolve_hls_plan(playlist_url, selection, session).await?;
+    let client = client()?;
     // Reuse a checkpoint only when it describes exactly this job; a
     // playlist whose segment list changed restarts from scratch.
     let mut reused_checkpoint = false;
@@ -3482,20 +3794,42 @@ pub async fn download_hls_resumable(
                 }
             }
             pruned.audio_done = kept_audio_done;
-            // Swap the fresh segment URLs into the reused checkpoint: the
-            // saved state's URLs may have expired (rotated signed URLs),
-            // and reusing them would 403 the first missing segment and
-            // burn one of the two refreshes. The done-sets stay as
-            // pruned; the plan match already proved the segments are the
-            // same files (identity is URL-minus-query), so the fresh refs
-            // can only differ in the signature query — and the AES-128
-            // key URIs ride along with them.
-            pruned.video_init = state.video_init;
-            pruned.video_segments = state.video_segments;
-            pruned.audio_init = state.audio_init;
-            pruned.audio_segments = state.audio_segments;
-            state = pruned;
-            reused_checkpoint = true;
+            // The plan match compares init identity (URL minus
+            // query), which is not proof the finished fragments
+            // belong to the fresh init: a query-only init change
+            // between runs can serve different moov bytes from the
+            // same path. Byte-compare before reusing anything; a
+            // mismatch discards the checkpoint and restarts from
+            // the fresh plan instead of assembling corrupt.
+            let init_matches = hls_saved_track_init_matches_fresh(
+                &client, session, &work_dir, false,
+                pruned.video_init.as_ref(), &pruned.video_segments,
+                &pruned.video_done, pruned.video_init_done,
+                state.video_init.as_ref(),
+            ).await && hls_saved_track_init_matches_fresh(
+                &client, session, &work_dir, true,
+                pruned.audio_init.as_ref(), &pruned.audio_segments,
+                &pruned.audio_done, pruned.audio_init_done,
+                state.audio_init.as_ref(),
+            ).await;
+            if init_matches {
+                // Swap the fresh segment URLs into the reused checkpoint: the
+                // saved state's URLs may have expired (rotated signed URLs),
+                // and reusing them would 403 the first missing segment and
+                // burn one of the two refreshes. The done-sets stay as
+                // pruned; the plan match already proved the segments are the
+                // same files (identity is URL-minus-query), so the fresh refs
+                // can only differ in the signature query, and the init
+                // byte-compare above proved the fresh init is the same
+                // setup the finished fragments belong to. The AES-128
+                // key URIs ride along with them.
+                pruned.video_init = state.video_init;
+                pruned.video_segments = state.video_segments;
+                pruned.audio_init = state.audio_init;
+                pruned.audio_segments = state.audio_segments;
+                state = pruned;
+                reused_checkpoint = true;
+            }
         }
     }
     if !reused_checkpoint {
@@ -3508,7 +3842,6 @@ pub async fn download_hls_resumable(
     fs::create_dir_all(&work_dir).await?;
     write_hls_checkpoint(&meta_path, &state).await?;
 
-    let client = client()?;
     let total = state.total_segments();
     let completed = Arc::new(AtomicUsize::new(state.done_segments()));
     // Progress restarts from the bytes already on disk, not from zero.
@@ -3560,6 +3893,24 @@ pub async fn download_hls_resumable(
                     .with_context(|| "Could not refresh the HLS playlist after the signed segment URLs expired")?;
                 if !state.matches_plan(&fresh) {
                     return Err(anyhow!("The HLS playlist changed while downloading (its segment list no longer matches the started download); restart the download"));
+                }
+                // Same init proof as resume: the refreshed init may
+                // differ only in its query while serving different
+                // bytes, and the finished fragments must not
+                // assemble against it.
+                let init_matches = hls_saved_track_init_matches_fresh(
+                    &client, session, &work_dir, false,
+                    state.video_init.as_ref(), &state.video_segments,
+                    &state.video_done, state.video_init_done,
+                    fresh.video_init.as_ref(),
+                ).await && hls_saved_track_init_matches_fresh(
+                    &client, session, &work_dir, true,
+                    state.audio_init.as_ref(), &state.audio_segments,
+                    &state.audio_done, state.audio_init_done,
+                    fresh.audio_init.as_ref(),
+                ).await;
+                if !init_matches {
+                    return Err(anyhow!("The HLS playlist changed while downloading (its initialization segment no longer matches the started download); restart the download"));
                 }
                 state.video_init = fresh.video_init;
                 state.video_segments = fresh.video_segments;
@@ -5357,7 +5708,7 @@ mod tests {
         unsupported_hls_master_reason, unsupported_hls_reason, attr, client,
         dash_mux_extension, fetch_dash_range_bytes, live_window_skip,
         parse_hls_audio_renditions, select_hls_audio_rendition, DashCheckpointTrack,
-        ensure_hls_track_has_one_init, hls_track_init,
+        ensure_hls_track_has_one_init, ensure_hls_track_init_is_exact, hls_track_init,
         DashJobState, DownloadControl, DownloadOutcome, partial_download_metadata_path,
         SessionHeaders, DEFAULT_RESUMABLE_CONNECTIONS, find_unique_by_identity, url_identity,
     };
@@ -6090,6 +6441,35 @@ mod tests {
         let parsed = parse_hls_media_playlist(trailing, &base).unwrap();
         assert!(hls_track_init(&parsed.segments).is_none());
         assert!(check(trailing).is_ok());
+        // A query-only repeat MAP is not decided here: identity
+        // matches, so inspect offers it and the plan byte-compares
+        // the two inits. Assembly, which only sees a state the plan
+        // already normalized, refuses the unverified form.
+        let rotated = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?period=1\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?period=2\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        assert!(check(rotated).is_ok());
+        let parsed = parse_hls_media_playlist(rotated, &base).unwrap();
+        let init = hls_track_init(&parsed.segments);
+        assert!(ensure_hls_track_init_is_exact(init.as_ref(), &parsed.segments).is_err());
+    }
+
+    #[test]
+    fn hls_map_without_a_usable_uri_is_a_parse_error() {
+        // RFC 8216 requires a URI on every MAP. A present but
+        // unusable MAP must fail plainly instead of silently
+        // keeping the previous init in force.
+        let base = Url::parse("https://cdn.example.test/hls/media.m3u8").unwrap();
+        for playlist in [
+            "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n",
+        ] {
+            let error = match parse_hls_media_playlist(playlist, &base) {
+                Ok(_) => panic!("a malformed MAP must not parse"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("EXT-X-MAP"), "{error}");
+        }
     }
 
     #[test]
@@ -8166,7 +8546,10 @@ mod hls_download_tests {
                             return;
                         }
                     }
-                    let Some(body) = routes.get(&path_only) else {
+                    // A route keyed with its query wins over the bare
+                    // path, so one path can serve different bytes per
+                    // query (an init whose period changes).
+                    let Some(body) = routes.get(&path).or_else(|| routes.get(&path_only)) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
@@ -9151,8 +9534,8 @@ mod hls_download_tests {
         // The init changes after a discontinuity: the later
         // fragments belong to a setup that cannot ride in the same
         // file, so the download refuses plainly instead of
-        // completing with an unplayable tail, and no segment or
-        // init bytes are fetched first.
+        // completing with an unplayable tail. Both inits are
+        // fetched for the byte comparison; no media segment is.
         let mut routes = HashMap::new();
         routes.insert("/init1.mp4".into(), mp4_segment("init-1"));
         routes.insert("/init2.mp4".into(), mp4_segment("init-2"));
@@ -9175,7 +9558,9 @@ mod hls_download_tests {
         assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
         let counts = counts.lock().unwrap().clone();
         assert_eq!(counts.get("/media.m3u8"), Some(&1));
-        for path in ["/init1.mp4", "/init2.mp4", "/seg0.m4s", "/seg1.m4s"] {
+        assert_eq!(counts.get("/init1.mp4"), Some(&1));
+        assert_eq!(counts.get("/init2.mp4"), Some(&1));
+        for path in ["/seg0.m4s", "/seg1.m4s"] {
             assert!(!counts.contains_key(path), "expected no request for {path}");
         }
         stop_server(shutdown, server);
@@ -9210,7 +9595,11 @@ mod hls_download_tests {
         assert!(error.to_string().contains("changes its initialization segment"), "{error}");
         assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
         let counts = counts.lock().unwrap().clone();
-        for path in ["/v-init.mp4", "/v0.m4s", "/a-init1.mp4", "/a-init2.mp4", "/a0.m4s", "/a1.m4s"] {
+        // Only the two audio inits are fetched, for the byte
+        // comparison; no media segment of either track is.
+        assert_eq!(counts.get("/a-init1.mp4"), Some(&1));
+        assert_eq!(counts.get("/a-init2.mp4"), Some(&1));
+        for path in ["/v-init.mp4", "/v0.m4s", "/a0.m4s", "/a1.m4s"] {
             assert!(!counts.contains_key(path), "expected no request for {path}");
         }
         stop_server(shutdown, server);
@@ -9244,6 +9633,219 @@ mod hls_download_tests {
         assert_eq!(counts.lock().unwrap().get("/init.mp4"), Some(&1));
         stop_server(shutdown, server);
         tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_query_only_init_change_with_different_bytes_is_refused() {
+        // The repeat MAP differs only in its query, so init
+        // identity matches, but the later init serves different
+        // bytes. The plan byte-compares and refuses plainly; the
+        // tail must not complete against the first moov.
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4?period=1".into(), mp4_segment("init-period-1"));
+        routes.insert("/init.mp4?period=2".into(), mp4_segment("init-period-2"));
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?period=1\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?period=2\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-query-change-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("changes its initialization segment"), "{error}");
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        assert!(!tokio::fs::try_exists(hls_work_dir(&target)).await.unwrap());
+        assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        let counts = counts.lock().unwrap().clone();
+        assert_eq!(counts.get("/init.mp4"), Some(&2), "both inits are fetched for the comparison");
+        for path in ["/seg0.m4s", "/seg1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_init_query_rotation_with_identical_bytes_completes() {
+        // A re-signed repeat MAP serving the same init bytes is one
+        // track, and so is the same init served from a second path.
+        // Both complete with the first init written once.
+        let init = mp4_segment("init");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), init.clone());
+        routes.insert("/init-copy.mp4".into(), init.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let rotated = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?sig=aaa\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?sig=bbb\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/rotated.m3u8".into(), rotated.as_bytes().to_vec());
+        let second_path = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-copy.mp4\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/second-path.m3u8".into(), second_path.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-rotation-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let mut expected = init;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        for (playlist, name) in [("rotated.m3u8", "rotated.mp4"), ("second-path.m3u8", "second.mp4")] {
+            let target = reserve_download_path(&directory.join(name)).await.unwrap();
+            let (_control_tx, control_rx) = fresh_control();
+            let outcome = run_resumable(&format!("{base}/{playlist}"), &target, control_rx).await.unwrap();
+            assert_eq!(outcome, DownloadOutcome::Completed);
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_malformed_map_fails_before_fetching_segments() {
+        // A MAP with no URI after a valid one must not silently
+        // keep the first init in force for the tail.
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), mp4_segment("init"));
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-malformed-map-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("EXT-X-MAP"), "{error}");
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        let counts = counts.lock().unwrap().clone();
+        for path in ["/init.mp4", "/seg0.m4s", "/seg1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_resume_with_query_changed_init_restarts_or_reuses_by_bytes() {
+        // A checkpoint finished the init and first segment under
+        // init.mp4?period=1. The fresh playlist names period=2,
+        // whose bytes differ: the checkpoint must be discarded and
+        // the download restarts under the fresh init. A period=3
+        // serving the period=1 bytes is a plain rotation and the
+        // finished segment is reused.
+        let init1 = mp4_segment("init-period-1");
+        let init2 = mp4_segment("init-period-2");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4?period=1".into(), init1.clone());
+        routes.insert("/init.mp4?period=2".into(), init2.clone());
+        routes.insert("/init.mp4?period=3".into(), init1.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        for (name, period) in [("period2.m3u8", 2), ("period3.m3u8", 3)] {
+            let playlist = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?period={period}\"\n#EXTINF:10.0,\nseg0.m4s\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n");
+            routes.insert(format!("/{name}"), playlist.into_bytes());
+        }
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-resume-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+
+        let seed_checkpoint = |target: std::path::PathBuf, playlist: String| {
+            let base = base.clone();
+            let init1 = init1.clone();
+            async move {
+                let work_dir = hls_work_dir(&target);
+                tokio::fs::create_dir_all(&work_dir).await.unwrap();
+                tokio::fs::write(work_dir.join("video-init"), &init1).await.unwrap();
+                tokio::fs::write(work_dir.join("video-000000"), mp4_segment("segment-0")).await.unwrap();
+                let segment = |name: &str| serde_json::json!({
+                    "url": format!("{base}/{name}"),
+                    "range": null,
+                    "key": null,
+                    "init": { "url": format!("{base}/init.mp4?period=1"), "range": null, "key": null, "init": null, "discontinuity": false },
+                    "discontinuity": false,
+                });
+                let checkpoint = serde_json::json!({
+                    "version": 1,
+                    "playlist_url": playlist,
+                    "media_url": playlist,
+                    "audio_playlist_url": null,
+                    "session": null,
+                    "extension": "mp4",
+                    "video_init": { "url": format!("{base}/init.mp4?period=1"), "range": null, "key": null, "init": null, "discontinuity": false },
+                    "video_segments": [segment("seg0.m4s"), segment("seg1.m4s")],
+                    "video_init_done": true,
+                    "video_done": [0],
+                    "audio_init": null,
+                    "audio_segments": [],
+                    "audio_init_done": false,
+                    "audio_done": [],
+                    "selected_media_url": null,
+                    "selected_audio_group": null,
+                });
+                tokio::fs::write(
+                    partial_download_metadata_path(&target),
+                    serde_json::to_vec(&checkpoint).unwrap(),
+                ).await.unwrap();
+            }
+        };
+
+        // Different bytes: restart under period=2, seg0 refetched.
+        let target = reserve_download_path(&directory.join("changed.mp4")).await.unwrap();
+        seed_checkpoint(target.clone(), format!("{base}/period2.m3u8")).await;
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/period2.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init2;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        assert_eq!(counts.lock().unwrap().get("/seg0.m4s"), Some(&1), "the finished segment belongs to the old init and is refetched");
+
+        // Identical bytes: reuse, seg0 not fetched again.
+        let target = reserve_download_path(&directory.join("rotated.mp4")).await.unwrap();
+        seed_checkpoint(target.clone(), format!("{base}/period3.m3u8")).await;
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/period3.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init1;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        assert_eq!(counts.lock().unwrap().get("/seg0.m4s"), Some(&1), "a byte-identical rotation reuses the finished segment");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_refuses_variant_and_audio_row_when_audio_init_changes() {
+        // The video track is whole; the separate audio track
+        // changes init. Neither the variant nor the audio-only row
+        // may be offered for a download the plan would refuse.
+        let mut routes = HashMap::new();
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        let audio = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"a-init1.mp4\"\n#EXTINF:10.0,\na0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a-init2.mp4\"\n#EXTINF:10.0,\na1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio.m3u8".into(), audio.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let variants = inspect_video(&format!("{base}/master.m3u8"), None).await.unwrap();
+        assert_eq!(variants.len(), 2);
+        let variant = &variants[0];
+        assert!(!variant.downloadable, "the variant's audio track cannot assemble");
+        let note = variant.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("changes its initialization segment") || note.contains("FFmpeg"),
+            "{note}"
+        );
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(!audio_row.downloadable, "the audio-only row cannot assemble either");
+        assert!(audio_row.note.as_deref().unwrap().contains("changes its initialization segment"));
+        stop_server(shutdown, server);
     }
 
     #[tokio::test]
