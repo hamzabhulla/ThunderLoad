@@ -2761,7 +2761,10 @@ async fn hls_saved_track_init_matches_fresh(
 /// here, and a second-path or range-only repeat serving identical
 /// bytes is offered. Comparing init identity instead disagreed
 /// with the plan in both directions. A playlist the plan cannot
-/// parse is refused with the parse error as the note.
+/// parse is refused with the parse error as the note, and an
+/// empty VOD playlist with the plan's no-segments error: with
+/// zero segments there is no init to verify, so the proof alone
+/// would offer a download the plan then refuses.
 async fn hls_init_change_reason(
     body: &str,
     base: &Url,
@@ -2772,6 +2775,9 @@ async fn hls_init_change_reason(
         Ok(parsed) => parsed,
         Err(error) => return Some(format!("{error:#}")),
     };
+    if parsed.segments.is_empty() {
+        return Some("No media segments were found in this HLS playlist".into());
+    }
     let init = hls_track_init(&parsed.segments);
     let client = match client() {
         Ok(client) => client,
@@ -10007,6 +10013,46 @@ mod hls_download_tests {
             let note = variants[0].note.as_deref().unwrap_or_default();
             assert!(note.contains("EXT-X-MAP") && note.contains("BYTERANGE"), "{note}");
         }
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_refuses_empty_vod_playlists() {
+        // An empty VOD playlist has no init to verify, so the
+        // init proof passes it, but the download plan refuses it
+        // for having no segments. Inspect must refuse it too, as
+        // a bare playlist, as a master variant, and as a separate
+        // audio track with its audio-only row.
+        let empty = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-ENDLIST\n";
+        let mut routes = HashMap::new();
+        routes.insert("/empty.m3u8".into(), empty.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nempty.m3u8\n";
+        routes.insert("/master-empty.m3u8".into(), master.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"empty.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master-empty-audio.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        let note = "No media segments were found in this HLS playlist";
+
+        let variants = inspect_video(&format!("{base}/empty.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "a bare empty VOD playlist has nothing to download");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+
+        let variants = inspect_video(&format!("{base}/master-empty.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "an empty variant has nothing to download");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+
+        let variants = inspect_video(&format!("{base}/master-empty-audio.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 2);
+        assert!(!variants[0].downloadable, "the variant's audio track is empty");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(!audio_row.downloadable, "the audio-only row is empty");
+        assert_eq!(audio_row.note.as_deref(), Some(note));
         stop_server(shutdown, server);
     }
 
