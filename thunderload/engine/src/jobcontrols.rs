@@ -35,7 +35,13 @@ struct StartingEntry {
 
 #[derive(Default)]
 pub struct JobControls {
-    senders: HashMap<String, watch::Sender<DownloadControl>>,
+    /// Live control channels with the incarnation that claimed
+    /// them. The incarnation is the generation of the start that
+    /// began this run of the job, carried through the claim and
+    /// the finishing entry, so a close warning can tell a job
+    /// that restarted under the same id from the run it warned
+    /// about.
+    senders: HashMap<String, (watch::Sender<DownloadControl>, u64)>,
     /// Pause requests waiting for a start to claim its channel.
     /// The value is the generation of the start the pause belongs
     /// to, or None while no start is in flight yet (a due queued
@@ -62,8 +68,19 @@ pub struct JobControls {
     /// stale sender only to have the first finish remove its
     /// channel. The generation identifies the task, so a guard
     /// dropped after the finish cannot clear a later task's entry.
-    finishing: HashMap<String, u64>,
+    /// Task generation beside the incarnation it belongs to:
+    /// the generation guards the entry against a stale guard
+    /// drop, the incarnation identifies the run for a close
+    /// warning.
+    finishing: HashMap<String, (u64, u64)>,
     next_generation: u64,
+    /// A close has been decided: the warning was confirmed, or
+    /// nothing was running when it was asked. New starts are
+    /// refused from here on, checked under the same lock that
+    /// snapshots the active jobs for the warning, so no start
+    /// can slip between the decision and the exit and be killed
+    /// unwarned. Cleared when the user declines the warning.
+    closing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,11 +135,19 @@ impl JobControls {
     /// the same entry instead of creating a second one. A pause
     /// queued while the job waited for its start is adopted by
     /// this generation; a pause left over from an older generation
-    /// is stale and dropped here rather than applied.
-    pub fn note_starting(&mut self, job_id: &str) -> u64 {
+    /// is stale and dropped here rather than applied. Once a
+    /// close has been decided a new start is refused with None
+    /// and records nothing, so the caller can refuse or queue it
+    /// honestly instead of the exit killing it unwarned; a
+    /// nested holder of a start already in flight is the same
+    /// run the warning counted and is never refused.
+    pub fn note_starting(&mut self, job_id: &str) -> Option<u64> {
         if let Some(entry) = self.starting.get_mut(job_id) {
             entry.refs += 1;
-            return entry.generation;
+            return Some(entry.generation);
+        }
+        if self.closing {
+            return None;
         }
         self.next_generation += 1;
         let generation = self.next_generation;
@@ -140,7 +165,26 @@ impl JobControls {
             }
             None => {}
         }
-        generation
+        Some(generation)
+    }
+
+    /// Records that a close has been decided. The caller holds
+    /// the registry lock and has just snapshot the active jobs
+    /// in the same critical section, so a start either registered
+    /// before the snapshot and was warned about, or arrives
+    /// after and is refused by note_starting.
+    pub fn begin_closing(&mut self) {
+        self.closing = true;
+    }
+
+    /// The user declined the close warning: starts are allowed
+    /// again exactly as before it was asked.
+    pub fn cancel_closing(&mut self) {
+        self.closing = false;
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
     }
 
     /// Ends one holder of a start. When the last holder ends, the
@@ -182,6 +226,45 @@ impl JobControls {
         self.is_finishing(job_id) || self.has_live(job_id)
     }
 
+    /// Every job a close would interrupt: starts in flight, live
+    /// control channels, and tasks still reporting their outcome.
+    /// A job in more than one of those counts once. Queued,
+    /// scheduled and settled paused jobs hold none of the three,
+    /// so they never appear here; neither does a stale sender
+    /// whose task already ended.
+    pub fn active_job_ids(&self) -> HashSet<String> {
+        self.senders
+            .iter()
+            .filter(|(_, (sender, _))| !sender.is_closed())
+            .map(|(id, _)| id.clone())
+            .chain(self.starting.keys().cloned())
+            .chain(self.finishing.keys().cloned())
+            .collect()
+    }
+
+    /// The active jobs with the incarnation of each run, for a
+    /// close warning snapshot. One run keeps one incarnation
+    /// from its start through its claim to its finish report,
+    /// and a restart of the same id gets a fresh one, so
+    /// comparing snapshots tells a restarted job apart from the
+    /// run that was warned about. A stale sender whose task
+    /// already ended is left out, as in active_job_ids.
+    pub fn active_incarnations(&self) -> HashMap<String, u64> {
+        let mut active: HashMap<String, u64> = self
+            .senders
+            .iter()
+            .filter(|(_, (sender, _))| !sender.is_closed())
+            .map(|(id, (_, incarnation))| (id.clone(), *incarnation))
+            .collect();
+        for (id, (_, incarnation)) in &self.finishing {
+            active.insert(id.clone(), *incarnation);
+        }
+        for (id, entry) in &self.starting {
+            active.insert(id.clone(), entry.generation);
+        }
+        active
+    }
+
     /// A remove or cancel cleanup is still in flight: the durable
     /// row may still read Queued while its files and row are being
     /// deleted, so a Queued echo must not resurrect the job in the
@@ -197,7 +280,23 @@ impl JobControls {
     pub fn note_finishing(&mut self, job_id: &str) -> u64 {
         self.next_generation += 1;
         let generation = self.next_generation;
-        self.finishing.insert(job_id.to_string(), generation);
+        // The incarnation is the start that began this run,
+        // read from its starting entry or the channel it
+        // claimed, so the snapshot token does not change when
+        // the start command returns and only this entry and the
+        // channel remain.
+        let incarnation = self
+            .starting
+            .get(job_id)
+            .map(|entry| entry.generation)
+            .or_else(|| {
+                self.senders
+                    .get(job_id)
+                    .map(|(_, incarnation)| *incarnation)
+            })
+            .unwrap_or(generation);
+        self.finishing
+            .insert(job_id.to_string(), (generation, incarnation));
         generation
     }
 
@@ -205,7 +304,7 @@ impl JobControls {
     /// that already cleared the entry, or a later task that
     /// replaced it, makes this a no-op.
     pub fn end_finishing(&mut self, job_id: &str, generation: u64) {
-        if self.finishing.get(job_id) == Some(&generation) {
+        if self.finishing.get(job_id).map(|(gen, _)| *gen) == Some(generation) {
             self.finishing.remove(job_id);
         }
     }
@@ -241,7 +340,8 @@ impl JobControls {
     /// the caller clears the pause only once the queued flip it
     /// falls back to has landed. Returns the start generation, or
     /// None when every slot is taken (or the limit is not known
-    /// yet) and the caller queues the job instead.
+    /// yet, or a close has been decided) and the caller queues
+    /// the job instead.
     pub fn claim_browser_slot(
         &mut self,
         job_id: &str,
@@ -250,22 +350,15 @@ impl JobControls {
         clear_pending_pause: bool,
     ) -> Option<u64> {
         let limit = limit?;
-        let active: HashSet<&String> = self
-            .senders
-            .iter()
-            .filter(|(_, sender)| !sender.is_closed())
-            .map(|(id, _)| id)
-            .chain(self.starting.keys())
-            .chain(self.finishing.keys())
-            .collect();
+        let active = self.active_job_ids();
         let waiting = due_queued
             .iter()
-            .filter(|id| id.as_str() != job_id && !active.contains(id))
+            .filter(|id| id.as_str() != job_id && !active.contains(id.as_str()))
             .count();
         if active.len() + waiting >= limit {
             return None;
         }
-        let generation = self.note_starting(job_id);
+        let generation = self.note_starting(job_id)?;
         if clear_pending_pause {
             self.pending_pauses.remove(job_id);
         }
@@ -296,12 +389,33 @@ impl JobControls {
             // first finish removes the channel.
             return Err("This download is already running.".into());
         }
-        if let Some(existing) = self.senders.get(job_id) {
+        if let Some((existing, _)) = self.senders.get(job_id) {
             if !existing.is_closed() {
                 return Err("This download is already running.".into());
             }
         }
         let generation = self.starting.get(job_id).map(|entry| entry.generation);
+        if self.closing && generation.is_none() {
+            // A claim with no start in flight would begin a run
+            // the close warning never counted. A start already
+            // in flight was counted and claims as before. The
+            // text matches the start commands' closing refusal,
+            // so the frontend leaves the row queued either way.
+            return Err(
+                "ThunderLoad is closing, so this download was not started.".into(),
+            );
+        }
+        // The channel carries the incarnation of the start that
+        // claimed it, so a close snapshot still names this run
+        // after the starting entry ends. A claim with no start
+        // in flight begins a run of its own.
+        let incarnation = match generation {
+            Some(generation) => generation,
+            None => {
+                self.next_generation += 1;
+                self.next_generation
+            }
+        };
         let applied = if self.removed.contains(job_id)
             || self.pending_cancels.remove(job_id)
         {
@@ -319,7 +433,8 @@ impl JobControls {
         if applied != DownloadControl::Running {
             let _ = control_tx.send(applied);
         }
-        self.senders.insert(job_id.to_string(), control_tx);
+        self.senders
+            .insert(job_id.to_string(), (control_tx, incarnation));
         Ok(applied)
     }
 
@@ -342,7 +457,7 @@ impl JobControls {
             // event that follows is the answer, so record nothing
             // that could pause a later start. The sender stays
             // registered for the finish path to read.
-            if let Some(sender) = self.senders.get(job_id) {
+            if let Some((sender, _)) = self.senders.get(job_id) {
                 if *sender.borrow() == DownloadControl::Cancelled {
                     return PauseOutcome::AlreadyCancelling;
                 }
@@ -352,7 +467,7 @@ impl JobControls {
             }
             return PauseOutcome::Sent;
         }
-        if let Some(sender) = self.senders.get(job_id) {
+        if let Some((sender, _)) = self.senders.get(job_id) {
             if !sender.is_closed() {
                 if *sender.borrow() == DownloadControl::Cancelled {
                     return PauseOutcome::AlreadyCancelling;
@@ -390,7 +505,7 @@ impl JobControls {
             // to call completed. The pending cancel carries the
             // intent to the finish path even if every receiver
             // has dropped; the finish clears it as it flips.
-            if let Some(sender) = self.senders.get(job_id) {
+            if let Some((sender, _)) = self.senders.get(job_id) {
                 if !sender.is_closed() {
                     let _ = sender.send(DownloadControl::Cancelled);
                 }
@@ -398,7 +513,7 @@ impl JobControls {
             self.pending_cancels.insert(job_id.to_string());
             return true;
         }
-        if let Some(sender) = self.senders.get(job_id) {
+        if let Some((sender, _)) = self.senders.get(job_id) {
             if !sender.is_closed() && sender.send(DownloadControl::Cancelled).is_ok() {
                 self.pending_cancels.remove(job_id);
                 return true;
@@ -419,7 +534,7 @@ impl JobControls {
     pub fn cancel_queued(&mut self, job_id: &str) {
         self.pending_pauses.remove(job_id);
         if self.is_finishing(job_id) {
-            if let Some(sender) = self.senders.get(job_id) {
+            if let Some((sender, _)) = self.senders.get(job_id) {
                 if !sender.is_closed() {
                     let _ = sender.send(DownloadControl::Cancelled);
                 }
@@ -427,7 +542,7 @@ impl JobControls {
             self.pending_cancels.insert(job_id.to_string());
             return;
         }
-        if let Some(sender) = self.senders.get(job_id) {
+        if let Some((sender, _)) = self.senders.get(job_id) {
             if !sender.is_closed() && sender.send(DownloadControl::Cancelled).is_ok() {
                 return;
             }
@@ -476,7 +591,7 @@ impl JobControls {
             // pending cancel beside it, so the finish sees the
             // cancel even if the channel has closed. The finish
             // clears it under the lock it flips with.
-            if let Some(sender) = self.senders.get(job_id) {
+            if let Some((sender, _)) = self.senders.get(job_id) {
                 if !sender.is_closed() {
                     let _ = sender.send(DownloadControl::Cancelled);
                 }
@@ -484,7 +599,7 @@ impl JobControls {
             self.pending_cancels.insert(job_id.to_string());
             return;
         }
-        if let Some(sender) = self.senders.get(job_id) {
+        if let Some((sender, _)) = self.senders.get(job_id) {
             if !sender.is_closed() && sender.send(DownloadControl::Cancelled).is_ok() {
                 return;
             }
@@ -494,7 +609,9 @@ impl JobControls {
     }
 
     pub fn control_value(&self, job_id: &str) -> Option<DownloadControl> {
-        self.senders.get(job_id).map(|sender| *sender.borrow())
+        self.senders
+            .get(job_id)
+            .map(|(sender, _)| *sender.borrow())
     }
 
     pub fn clear_pending_cancel(&mut self, job_id: &str) {
@@ -516,7 +633,7 @@ impl JobControls {
     pub fn has_live(&self, job_id: &str) -> bool {
         self.senders
             .get(job_id)
-            .map(|sender| !sender.is_closed())
+            .map(|(sender, _)| !sender.is_closed())
             .unwrap_or(false)
     }
 }
@@ -542,14 +659,14 @@ mod tests {
     fn pause_before_claim_applies_at_claim() {
         let mut controls = JobControls::default();
         assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Paused);
         // The queued pause was consumed: the next start runs.
         controls.remove("job");
         drop(control_rx);
         controls.end_starting("job", generation);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Running);
         controls.end_starting("job", generation);
@@ -569,10 +686,10 @@ mod tests {
         // (a validation error, say). The intent expires with that
         // generation instead of pausing the next start.
         let mut controls = JobControls::default();
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
         controls.end_starting("job", generation);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Running);
         controls.end_starting("job", generation);
@@ -582,9 +699,9 @@ mod tests {
     fn due_queued_pause_expires_if_that_start_never_claims() {
         let mut controls = JobControls::default();
         assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         controls.end_starting("job", generation);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Running);
         controls.end_starting("job", generation);
@@ -595,12 +712,12 @@ mod tests {
         // A pause tied to a generation that is no longer starting
         // must not apply to a later start, however it survived.
         let mut controls = JobControls::default();
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
         // Simulate the entry vanishing without the expiry running.
         controls.starting.remove("job");
         let _ = generation;
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Running);
         controls.end_starting("job", generation);
@@ -640,7 +757,7 @@ mod tests {
         // held, channel not yet claimed) when the queued cancel
         // lands: the claim sees the pending cancel.
         let mut controls = JobControls::default();
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         controls.cancel_queued("job");
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Cancelled);
@@ -684,7 +801,7 @@ mod tests {
     #[test]
     fn remove_refused_while_starting_or_live() {
         let mut controls = JobControls::default();
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         assert!(controls.begin_remove("job").is_err());
         assert!(!controls.is_removed("job"));
         controls.end_starting("job", generation);
@@ -703,13 +820,13 @@ mod tests {
         let mut controls = JobControls::default();
         assert!(controls.begin_remove("job").is_ok());
         controls.clear_pending_cancel("job");
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Cancelled);
         controls.remove("job");
         drop(control_rx);
         controls.end_starting("job", generation);
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         let control_rx = claim(&mut controls, "job");
         assert_eq!(*control_rx.borrow(), DownloadControl::Cancelled);
         controls.end_starting("job", generation);
@@ -733,8 +850,8 @@ mod tests {
         // holder ending must not expire the entry or a pause
         // queued for the start.
         let mut controls = JobControls::default();
-        let outer = controls.note_starting("job");
-        let inner = controls.note_starting("job");
+        let outer = controls.note_starting("job").unwrap();
+        let inner = controls.note_starting("job").unwrap();
         assert_eq!(outer, inner);
         assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
         controls.end_starting("job", inner);
@@ -757,13 +874,125 @@ mod tests {
     fn live_and_starting_jobs_both_count() {
         let mut controls = JobControls::default();
         let _live_rx = claim(&mut controls, "live");
-        controls.note_starting("starting");
+        controls.note_starting("starting").unwrap();
         assert!(controls.claim_browser_slot("c", Some(2), &ids(&[]), false).is_none());
         // The same job live and starting is one transfer, not two.
         let mut controls = JobControls::default();
         let _live_rx = claim(&mut controls, "starting");
-        controls.note_starting("starting");
+        controls.note_starting("starting").unwrap();
         assert!(controls.claim_browser_slot("c", Some(2), &ids(&[]), false).is_some());
+    }
+
+    #[test]
+    fn active_jobs_cover_starting_live_and_finishing_once() {
+        let mut controls = JobControls::default();
+        assert!(controls.active_job_ids().is_empty());
+        controls.note_starting("starting").unwrap();
+        let _live_rx = claim(&mut controls, "live");
+        controls.note_finishing("finishing");
+        // One job holding all three entries is still one job.
+        controls.note_starting("live").unwrap();
+        controls.note_finishing("live");
+        assert_eq!(
+            controls.active_job_ids(),
+            ids(&["starting", "live", "finishing"])
+        );
+    }
+
+    #[test]
+    fn active_jobs_leave_out_queued_paused_and_stale() {
+        let mut controls = JobControls::default();
+        // A pause queued for a job waiting to start is not a
+        // transfer a close would interrupt.
+        assert_eq!(controls.pause("queued", true), PauseOutcome::Queued);
+        // A settled pause removed its channel at the finish.
+        let _paused_rx = claim(&mut controls, "paused");
+        controls.finish_task("paused");
+        // A sender whose receiver dropped is stale, not live.
+        let stale_rx = claim(&mut controls, "stale");
+        drop(stale_rx);
+        assert!(controls.active_job_ids().is_empty());
+    }
+
+    #[test]
+    fn closing_refuses_new_starts_but_not_nested_holders() {
+        let mut controls = JobControls::default();
+        // A pause queued for a job waiting to start survives a
+        // refused start: the refusal records nothing.
+        assert_eq!(controls.pause("job", true), PauseOutcome::Queued);
+        controls.begin_closing();
+        assert!(controls.is_closing());
+        assert_eq!(controls.note_starting("job"), None);
+        assert!(!controls.is_starting("job"));
+        // A browser start queues instead of starting, and the
+        // refused claim clears no pause.
+        assert!(controls
+            .claim_browser_slot("job", Some(2), &ids(&[]), true)
+            .is_none());
+        assert!(!controls.is_starting("job"));
+        // Declining the warning allows starts again, and the
+        // queued pause still belongs to that start.
+        controls.cancel_closing();
+        assert!(!controls.is_closing());
+        let generation = controls.note_starting("job").unwrap();
+        let control_rx = claim(&mut controls, "job");
+        assert_eq!(*control_rx.borrow(), DownloadControl::Paused);
+        // Once the close is decided again, a nested holder of
+        // the run already counted is not refused: the browser
+        // claim wrapping its start command and the command
+        // itself hold the same entry.
+        controls.begin_closing();
+        assert_eq!(controls.note_starting("job"), Some(generation));
+        assert_eq!(
+            controls.claim_browser_slot("job", Some(2), &ids(&[]), false),
+            Some(generation)
+        );
+        // A different job is still a new start, by note or by
+        // a bare channel claim.
+        assert_eq!(controls.note_starting("other"), None);
+        let (other_tx, _other_rx) = watch::channel(DownloadControl::Running);
+        assert!(controls.claim("other", other_tx).is_err());
+        assert!(!controls.has_live("other"));
+        controls.end_starting("job", generation);
+    }
+
+    #[test]
+    fn incarnation_is_stable_for_one_run_and_fresh_on_restart() {
+        let mut controls = JobControls::default();
+        let generation = controls.note_starting("job").unwrap();
+        let warned = controls.active_incarnations();
+        assert_eq!(warned.get("job"), Some(&generation));
+        // Claiming the channel and spawning the task keep the
+        // same incarnation, and it survives the start command
+        // returning.
+        let control_rx = claim(&mut controls, "job");
+        assert_eq!(controls.active_incarnations(), warned);
+        let finishing = controls.note_finishing("job");
+        assert_eq!(controls.active_incarnations(), warned);
+        controls.end_starting("job", generation);
+        assert_eq!(controls.active_incarnations(), warned);
+        // The run ends and the same id starts again while a
+        // warning is up: the snapshot must not read as the run
+        // that was warned about.
+        controls.finish_task("job");
+        controls.end_finishing("job", finishing);
+        drop(control_rx);
+        assert!(controls.active_incarnations().is_empty());
+        let restarted = controls.note_starting("job").unwrap();
+        assert_ne!(restarted, generation);
+        let fresh = controls.active_incarnations();
+        assert_eq!(fresh.get("job"), Some(&restarted));
+        assert_ne!(fresh, warned);
+        controls.end_starting("job", restarted);
+    }
+
+    #[test]
+    fn incarnations_leave_out_a_stale_sender() {
+        let mut controls = JobControls::default();
+        let control_rx = claim(&mut controls, "job");
+        assert!(controls.active_incarnations().contains_key("job"));
+        drop(control_rx);
+        assert!(controls.active_incarnations().is_empty());
     }
 
     #[test]
@@ -816,7 +1045,7 @@ mod tests {
         // Failed: its own starting entry must not read as another
         // task owning the job, or the row stays Downloading.
         let mut controls = JobControls::default();
-        let generation = controls.note_starting("job");
+        let generation = controls.note_starting("job").unwrap();
         assert!(controls.starting_or_live("job"));
         assert!(!controls.live_or_finishing("job"));
         let control_rx = claim(&mut controls, "job");

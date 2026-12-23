@@ -137,14 +137,26 @@ impl Drop for StartingSlot {
     }
 }
 
+/// The refusal a start command returns once a close has been
+/// decided. The frontend dispatcher matches this exact text and
+/// leaves the durable row Queued for the next launch instead of
+/// flipping it to Failed: the start was refused before anything
+/// was recorded, so the queue entry is still the truth.
+const CLOSING_START_ERROR: &str =
+    "ThunderLoad is closing, so this download was not started.";
+
 /// Marks a start command in flight. Every start command calls this
 /// first, desktop and browser alike; only browser starts are gated
 /// on the limit, desktop starts just become visible to the gate. A
 /// browser start that already claimed its slot nests inside that
-/// claim and holds the same registry entry.
-fn note_starting(job_id: &str) -> StartingSlot {
-    let generation = lock_job_controls().note_starting(job_id);
-    StartingSlot { job_id: job_id.to_string(), generation }
+/// claim and holds the same registry entry. None once a close has
+/// been decided: the registry refuses a new start under the same
+/// lock the close decision snapshot under, and the caller returns
+/// CLOSING_START_ERROR instead of starting a transfer the exit
+/// would kill unwarned.
+fn note_starting(job_id: &str) -> Option<StartingSlot> {
+    let generation = lock_job_controls().note_starting(job_id)?;
+    Some(StartingSlot { job_id: job_id.to_string(), generation })
 }
 
 /// Ends one task's ownership of a job when the task drops it,
@@ -194,9 +206,12 @@ fn due_queued_job_ids() -> HashSet<String> {
 }
 
 /// Claims a parallel slot for a browser start or resume, or None
-/// when every slot is taken (or the limit is not known yet): the
-/// caller queues the job instead of starting it. The due queued
-/// snapshot is read under the registry lock, not before it: a
+/// when every slot is taken (or the limit is not known yet, or a
+/// close has been decided): the caller queues the job instead of
+/// starting it, so a browser job arriving while the app closes
+/// waits for the next launch rather than being killed
+/// unwarned. The due queued snapshot is read under the
+/// registry lock, not before it: a
 /// queue_resume flips its row due under that lock, so a snapshot
 /// taken first could miss a job that queued while this claim
 /// waited for the lock and hand its slot to the browser start,
@@ -1436,7 +1451,9 @@ async fn start_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let _starting = note_starting(&job_id);
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS download URLs are supported".into());
     }
@@ -1540,7 +1557,9 @@ async fn start_hls_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let _starting = note_starting(&job_id);
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1669,7 +1688,9 @@ async fn start_hls_live_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let _starting = note_starting(&job_id);
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1835,7 +1856,9 @@ async fn start_dash_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let _starting = note_starting(&job_id);
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS DASH manifests are supported".into());
     }
@@ -2022,7 +2045,9 @@ async fn start_ytdlp_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let _starting = note_starting(&job_id);
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS page URLs are supported".into());
     }
@@ -2997,7 +3022,15 @@ impl LinkHost for DesktopLinkHost {
                 record.representation_id = row_representation_id.clone();
                 record.audio_representation_id = row_audio_representation_id.clone();
                 record.session = session;
-                record.detail = "Waiting for a free slot".to_string();
+                // The claim also refuses once a close has been
+                // decided; the row then waits for the next
+                // launch, and the detail says so instead of
+                // promising a slot in a closing app.
+                record.detail = if lock_job_controls().is_closing() {
+                    "Waiting for next launch".to_string()
+                } else {
+                    "Waiting for a free slot".to_string()
+                };
                 // A queued job the store refused is not queued at
                 // all: no durable row means the gate cannot count
                 // it and a restart loses it, so say so instead of
@@ -3461,7 +3494,14 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
                 .map_err(|_| "Job history is unavailable".to_string())?;
             note_job_store(
                 "queue_resume",
-                store.queue_resume(job_id, "Waiting for a free slot"),
+                store.queue_resume(
+                    job_id,
+                    if controls.is_closing() {
+                        "Waiting for next launch"
+                    } else {
+                        "Waiting for a free slot"
+                    },
+                ),
             )
             .map_err(|error| format!("The resume could not be queued: {error}"))?
         };
@@ -3733,8 +3773,332 @@ fn bring_main_window_forward(app: &tauri::AppHandle) {
     }
 }
 
+/// Closing the window used to kill running downloads and live
+/// recordings with no warning. Now closing the window (X,
+/// Alt+F4, taskbar close, Cmd+W) and quitting from the macOS
+/// app menu (Cmd+Q) ask first, but only while a transfer is
+/// actually active: starting, running, pausing or cancelling,
+/// or reporting its outcome. Browser-started jobs count too,
+/// since every start holds a registry entry. Queued, scheduled
+/// and paused jobs hold none and never block a close; a
+/// scheduled job fires on the next launch or OS wake, as
+/// before. There is no tray and no minimise-to-background:
+/// confirming closes exactly as before, declining leaves
+/// everything running untouched.
+///
+/// The macOS menu Quit item is a custom item routed here, not
+/// the predefined one from the default menu: the predefined
+/// item sends terminate: to NSApp, which exits without any
+/// Tauri event a warning could hold back. RunEvent::ExitRequested
+/// cannot warn either, since in the pinned runtime it only
+/// fires after the last window is already destroyed, or with
+/// the code app.exit was given. What still bypasses the
+/// warning on macOS is every other terminate: path: Quit from
+/// the Dock, logout and shutdown. Covering those needs an
+/// applicationShouldTerminate: delegate hook, which the pinned
+/// tao delegate does not implement and Tauri does not expose;
+/// it would take new platform dependencies and delegate
+/// surgery, so it is a known gap, not a covered path.
+///
+/// A start that lands while the warning dialog is up is not
+/// refused: the re-check after a confirm compares incarnations
+/// and asks again about any run that was not warned about,
+/// including the same job restarted under its old id. The
+/// decision itself is atomic with the registry: confirming, or
+/// finding nothing running, sets the closing flag under the
+/// registry lock in the same critical section as the snapshot,
+/// and note_starting and the browser slot claim check it under
+/// that lock, so a start after the decision is refused or
+/// queued instead of being killed unwarned. Declining clears
+/// the flag and starts work exactly as before.
+static CLOSE_CONFIRMED: AtomicBool = AtomicBool::new(false);
+static CLOSE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The custom macOS Quit menu item. The default menu keeps
+/// every other item exactly as Tauri builds it; only the
+/// predefined Quit item is swapped for this one, in place,
+/// with the same label and the same Cmd+Q accelerator.
+const QUIT_MENU_ID: &str = "thunderload-quit";
+
+/// Builds the app menu from Tauri's default and swaps the
+/// predefined Quit item for the custom one. Only installed on
+/// macOS, the one platform where Tauri installs a default menu
+/// at all; the function itself is compiled everywhere so a
+/// broken identifier fails the Windows and Linux builds too,
+/// not only the macOS one. If no Quit item is found the
+/// default menu is returned unchanged and the bypass stays,
+/// loudly in the log rather than silently.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(handle)?;
+    for item in menu.items()? {
+        let MenuItemKind::Submenu(submenu) = item else {
+            continue;
+        };
+        for (position, sub_item) in submenu.items()?.into_iter().enumerate() {
+            let MenuItemKind::Predefined(predefined) = sub_item else {
+                continue;
+            };
+            let text = predefined.text().unwrap_or_default();
+            if text == "Quit" || text == "&Quit" || text.starts_with("Quit ") {
+                submenu.remove_at(position)?;
+                let quit = MenuItem::with_id(
+                    handle,
+                    QUIT_MENU_ID,
+                    text,
+                    true,
+                    Some("CmdOrCtrl+Q"),
+                )?;
+                submenu.insert(&quit, position)?;
+                return Ok(menu);
+            }
+        }
+    }
+    eprintln!(
+        "ThunderLoad menu: no Quit item found in the default menu, \
+         Cmd+Q will close without the running-download warning"
+    );
+    Ok(menu)
+}
+
+/// Active runs split for the warning text, keyed by job id with
+/// the incarnation of each run. The caller holds the registry
+/// lock and the store is read inside it, the usual lock order.
+/// A job with no durable row yet (a start still claiming its
+/// channel) counts as a download, and so does every job when
+/// the store cannot be read: the warning still shows, only the
+/// wording is generic.
+fn active_jobs_for_close(
+    controls: &JobControls,
+) -> (HashMap<String, u64>, usize, usize) {
+    let runs = controls.active_incarnations();
+    let recordings = JOB_STORE
+        .get()
+        .and_then(|store| store.lock().ok())
+        .map(|store| {
+            runs.keys()
+                .filter(|id| store.get(id).map(|record| record.live).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0);
+    let downloads = runs.len() - recordings;
+    (runs, downloads, recordings)
+}
+
+fn close_warning_message(downloads: usize, recordings: usize) -> String {
+    fn counted(count: usize, singular: &str, plural: &str) -> String {
+        if count == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{count} {plural}")
+        }
+    }
+    let running = match (downloads, recordings) {
+        (0, _) => counted(recordings, "live recording is", "live recordings are"),
+        (_, 0) => counted(downloads, "download is", "downloads are"),
+        _ => format!(
+            "{} and {} are",
+            counted(downloads, "download", "downloads"),
+            counted(recordings, "live recording", "live recordings")
+        ),
+    };
+    let kept = match (downloads, recordings) {
+        (0, _) => "The part recorded so far is kept.",
+        (_, 0) => {
+            "Saved progress is kept, and downloads can be resumed when you reopen the app."
+        }
+        _ => {
+            "Saved download progress is kept for resume, and the part of each recording captured so far is kept."
+        }
+    };
+    let stopped = if downloads + recordings == 1 { "it" } else { "them" };
+    format!("{running} still running. Closing ThunderLoad will stop {stopped}. {kept}")
+}
+
+const CLOSE_ANYWAY_LABEL: &str = "Close anyway";
+const KEEP_RUNNING_LABEL: &str = "Keep running";
+
+fn show_close_dialog(app: &tauri::AppHandle, downloads: usize, recordings: usize) -> bool {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+    let mut builder = app
+        .dialog()
+        .message(close_warning_message(downloads, recordings))
+        .title("Close ThunderLoad?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            CLOSE_ANYWAY_LABEL.to_string(),
+            KEEP_RUNNING_LABEL.to_string(),
+        ));
+    if let Some(window) = app.get_webview_window("main") {
+        builder = builder.parent(&window);
+    }
+    // Only the explicit Close anyway button confirms. Keep
+    // running, Esc and closing the dialog itself all report as
+    // the cancel side and decline, which is the safe reading:
+    // nothing closes on an ambiguous answer.
+    matches!(
+        builder.blocking_show_with_result(),
+        MessageDialogResult::Custom(label) if label == CLOSE_ANYWAY_LABEL
+    )
+}
+
+fn confirm_close(app: &tauri::AppHandle) {
+    CLOSE_CONFIRMED.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+    app.exit(0);
+}
+
+/// Resets the dialog-open flag however the dialog thread ends,
+/// including a panic outside the dialog call itself: a stuck
+/// flag would hold back every later close behind a dialog that
+/// no longer exists.
+struct CloseDialogGuard;
+
+impl Drop for CloseDialogGuard {
+    fn drop(&mut self) {
+        CLOSE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The dialog loop, on its own thread because the blocking
+/// dialog must not run on the main thread. A panic in the
+/// dialog machinery fails open and closes: the user asked to
+/// close, and a warning that can never be shown must not trap
+/// them in the app. The closing flag is set before that close
+/// too, so starts racing it are refused, not killed unwarned.
+fn run_close_dialog(
+    app: tauri::AppHandle,
+    mut warned: HashMap<String, u64>,
+    mut downloads: usize,
+    mut recordings: usize,
+) {
+    let _guard = CloseDialogGuard;
+    loop {
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            show_close_dialog(&app, downloads, recordings)
+        }));
+        match answer {
+            Err(_) => {
+                lock_job_controls().begin_closing();
+                confirm_close(&app);
+                return;
+            }
+            Ok(false) => {
+                // Declined: starts are allowed again exactly as
+                // before the warning was asked.
+                lock_job_controls().cancel_closing();
+                return;
+            }
+            Ok(true) => {}
+        }
+        // Runs may have finished, started or restarted while
+        // the dialog was up. A finished run needs no new
+        // warning, but a run that was never warned about must
+        // not be killed silently, so ask again with the fresh
+        // count. Incarnations decide, not ids alone: the same
+        // job restarted under its old id is a new run. When
+        // every fresh run was warned about, the decision and
+        // the closing flag land in the same critical section
+        // as this snapshot, and the lock is released before
+        // closing because the flag, checked under the lock by
+        // every start, is the barrier from here on.
+        let fresh = {
+            let mut controls = lock_job_controls();
+            let (runs, fresh_downloads, fresh_recordings) =
+                active_jobs_for_close(&controls);
+            let all_warned = runs
+                .iter()
+                .all(|(id, incarnation)| warned.get(id) == Some(incarnation));
+            if all_warned {
+                controls.begin_closing();
+                None
+            } else {
+                Some((runs, fresh_downloads, fresh_recordings))
+            }
+        };
+        match fresh {
+            None => {
+                confirm_close(&app);
+                return;
+            }
+            Some((runs, fresh_downloads, fresh_recordings)) => {
+                warned = runs;
+                downloads = fresh_downloads;
+                recordings = fresh_recordings;
+            }
+        }
+    }
+}
+
+/// True when this close or quit must be held back for the
+/// warning. The window close handler and the macOS Quit menu
+/// item both ask through here, so they ask the same question.
+/// False means the close may proceed: nothing was running, a
+/// close was already decided, or the warning was already
+/// confirmed. The nothing-running decision sets the closing
+/// flag under the registry lock in the same critical section
+/// as the snapshot, so a start racing the exit is refused or
+/// queued instead of slipping in unwarned after the check.
+fn warn_before_close(app: &tauri::AppHandle) -> bool {
+    if CLOSE_CONFIRMED.load(Ordering::SeqCst) {
+        return false;
+    }
+    if CLOSE_DIALOG_OPEN.load(Ordering::SeqCst) {
+        // A second close attempt while the dialog is up neither
+        // stacks another dialog nor forces the close: an
+        // accidental double click on the X must not defeat the
+        // warning. Bring the window forward so the dialog that
+        // is already asking is the one the user sees.
+        bring_main_window_forward(app);
+        return true;
+    }
+    let (warned, downloads, recordings) = {
+        let mut controls = lock_job_controls();
+        if controls.is_closing() {
+            // A close is already decided and under way; there
+            // is nothing left to warn about.
+            return false;
+        }
+        let snapshot = active_jobs_for_close(&controls);
+        if snapshot.0.is_empty() {
+            controls.begin_closing();
+        }
+        snapshot
+    };
+    if warned.is_empty() {
+        return false;
+    }
+    if CLOSE_DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    // The quit may come from a hidden or minimised app (Cmd+Q
+    // after Hide); the warning must be seen, not parented to a
+    // window nobody can see.
+    bring_main_window_forward(app);
+    let dialog_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("thunderload-close-dialog".to_string())
+        .spawn(move || run_close_dialog(dialog_app, warned, downloads, recordings));
+    if spawned.is_err() {
+        // Same fail-open as a dialog panic: never trap the user,
+        // and refuse starts racing the close.
+        CLOSE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+        lock_job_controls().begin_closing();
+        confirm_close(app);
+    }
+    true
+}
+
 fn main() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         // One running instance. A second launch (scheduled wake,
@@ -3750,7 +4114,27 @@ fn main() {
             if protocol_launch_focuses(&argv) {
                 bring_main_window_forward(app);
             }
-        }))
+        }));
+    // macOS gets Tauri's default menu with the Quit item
+    // swapped for the custom one that asks before closing;
+    // other platforms keep having no menu bar, as before.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(|handle| app_menu(handle));
+    let app = builder
+        .on_menu_event(|app, event| {
+            if event.id() == QUIT_MENU_ID && !warn_before_close(app) {
+                confirm_close(app);
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api } = event {
+                    if warn_before_close(window.app_handle()) {
+                        api.prevent_close();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             if let Ok(config_dir) = app.path().app_config_dir() {
                 if let Ok(value) = std::fs::read_to_string(config_dir.join("ffmpeg.path")) {
@@ -3856,23 +4240,33 @@ fn main() {
         .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision])
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
-    app.run(|_app_handle, _event| {
-        // macOS: protocol URLs arrive as an Opened
-        // event, not as a launch argument. Only the bare and
-        // open URLs bring the window forward; anything else is
-        // ignored, exactly as on Windows and Linux.
+    // No ExitRequested handler: in the pinned runtime that
+    // event only fires after the last window is destroyed, or
+    // carrying the code app.exit was given, so it can never
+    // hold a close back for the warning. The window close
+    // handler and the macOS Quit menu item are the warning
+    // paths; the Dock Quit and logout gap is noted with them.
+    app.run(|app_handle, event| {
+        // macOS: protocol URLs arrive as an Opened event, not
+        // as a launch argument. Only the bare and open URLs
+        // bring the window forward; anything else is ignored,
+        // exactly as on Windows and Linux.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Opened { urls } = _event {
+        if let tauri::RunEvent::Opened { urls } = event {
             if urls.iter().any(|url| is_open_protocol_url(url.as_str())) {
-                bring_main_window_forward(_app_handle);
+                bring_main_window_forward(app_handle);
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
     });
 }
 
 #[cfg(test)]
 mod protocol_tests {
-    use super::{is_open_protocol_url, is_protocol_url, protocol_launch_focuses};
+    use super::{
+        close_warning_message, is_open_protocol_url, is_protocol_url, protocol_launch_focuses,
+    };
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
@@ -3935,6 +4329,22 @@ mod protocol_tests {
             "thunderload://download?url=x",
             "thunderload://open"
         ])));
+    }
+
+    #[test]
+    fn close_warning_names_what_is_running() {
+        assert_eq!(
+            close_warning_message(1, 0),
+            "1 download is still running. Closing ThunderLoad will stop it. Saved progress is kept, and downloads can be resumed when you reopen the app."
+        );
+        assert_eq!(
+            close_warning_message(0, 2),
+            "2 live recordings are still running. Closing ThunderLoad will stop them. The part recorded so far is kept."
+        );
+        assert_eq!(
+            close_warning_message(2, 1),
+            "2 downloads and 1 live recording are still running. Closing ThunderLoad will stop them. Saved download progress is kept for resume, and the part of each recording captured so far is kept."
+        );
     }
 }
 

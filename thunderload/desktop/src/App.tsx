@@ -1288,6 +1288,20 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // transfer's events land on it, instead of flipping Failed
         // under a running download.
         if (String(error) === "This download is already running.") return;
+        // The app is closing and the backend refused the start
+        // before recording anything: the durable row is still
+        // Queued and the next launch dispatches it, so flipping
+        // it to Failed here would lose the queue entry. A
+        // recurring occurrence that fired into the close has
+        // already armed its next run, which would hide this
+        // occurrence until then, so it is marked due now for
+        // the next launch instead of being skipped.
+        if (String(error) === "ThunderLoad is closing, so this download was not started.") {
+          if (firedSchedule && item.recurrence && !seriesEnded) {
+            void invoke("queue_resume", { jobId: item.id }).catch(() => {});
+          }
+          return;
+        }
         // A cancel or finish that landed while the start was
         // failing owns the row now; the failure flips below must
         // not overwrite it back to Queued or Failed.
