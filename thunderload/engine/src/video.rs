@@ -165,7 +165,7 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Result<Vec<VideoVariant>> {
+pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>, rate_limiter: &Arc<GlobalRateLimiter>) -> Result<Vec<VideoVariant>> {
     // The full public-URL validator, not a scheme-only check,
     // a localhost/private target is refused here, and every redirect
     // hop is re-validated by the client's redirect policy.
@@ -176,9 +176,9 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
         let (body, final_url) = fetch_text_with_url(&client()?, url, session).await?;
         let variants = parse_hls_master(&body, &final_url)?;
         if !variants.is_empty() {
-            return Ok(finish_hls_master(variants, &body, &final_url, session).await);
+            return Ok(finish_hls_master(variants, &body, &final_url, session, rate_limiter).await);
         }
-        return Ok(vec![hls_single_variant(final_url.as_str(), &body)]);
+        return Ok(vec![hls_single_variant(final_url.as_str(), &body, session, rate_limiter).await]);
     }
     if lower.ends_with(".mpd") {
         let (body, final_url) = fetch_text_with_url(&client()?, url, session).await?;
@@ -242,9 +242,9 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
         let (body, final_url) = fetch_text_with_url(&client, url, session).await?;
         let variants = parse_hls_master(&body, &final_url)?;
         if !variants.is_empty() {
-            return Ok(finish_hls_master(variants, &body, &final_url, session).await);
+            return Ok(finish_hls_master(variants, &body, &final_url, session, rate_limiter).await);
         }
-        return Ok(vec![hls_single_variant(final_url.as_str(), &body)]);
+        return Ok(vec![hls_single_variant(final_url.as_str(), &body, session, rate_limiter).await]);
     }
     if content_type.contains("dash+xml") {
         let (body, final_url) = fetch_text_with_url(&client, url, session).await?;
@@ -283,16 +283,24 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>) -> Resul
     Err(anyhow!(WEBPAGE_NOT_MEDIA_MESSAGE))
 }
 
-async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<String> {
-    fetch_text_with(&client()?, url, session).await
+async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
+    fetch_text_with_url(&client()?, url, session).await
 }
 
 /// A variant with a separate audio rendition is downloadable only when
 /// FFmpeg is available to mux the tracks, mirroring the DASH annotation.
+/// Runs last and only gates variants still on offer: a variant already
+/// refused for its own playlist (empty, encrypted, live audio, changing
+/// init) keeps that reason, and a live variant records the video track
+/// alone, so neither needs FFmpeg.
 async fn annotate_hls_audio(variants: &mut [VideoVariant]) {
     if variants.iter().all(|variant| variant.audio_representation_id.is_none()) { return; }
     if ffmpeg_available().await { return; }
-    for variant in variants.iter_mut().filter(|variant| variant.audio_representation_id.is_some()) {
+    for variant in variants.iter_mut().filter(|variant| {
+        variant.audio_representation_id.is_some()
+            && variant.downloadable
+            && variant.is_live != Some(true)
+    }) {
         variant.downloadable = false;
         variant.note = Some("This HLS playlist has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
     }
@@ -300,6 +308,23 @@ async fn annotate_hls_audio(variants: &mut [VideoVariant]) {
 
 fn is_complete_vod_playlist(body: &str) -> bool {
     body.lines().any(|line| line.trim() == "#EXT-X-ENDLIST")
+}
+
+/// True for an EXT-X-MAP tag line, bare or with attributes. The
+/// parser rejects a bare MAP (no URI), so live detection must
+/// recognise the bare form too: testing for "#EXT-X-MAP:" offered
+/// a bare-MAP live playlist as a TS recording the recorder then
+/// failed to parse. A longer tag name sharing the prefix
+/// ("#EXT-X-MAPFOO") is a different tag, not a MAP.
+fn is_hls_map_tag(line: &str) -> bool {
+    line == "#EXT-X-MAP"
+        || line.strip_prefix("#EXT-X-MAP").is_some_and(|rest| {
+            rest.starts_with(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+        })
+}
+
+fn hls_playlist_has_map(body: &str) -> bool {
+    body.lines().map(str::trim).any(is_hls_map_tag)
 }
 
 fn unsupported_hls_master_reason(body: &str) -> Option<String> {
@@ -346,39 +371,125 @@ fn unsupported_hls_reason(body: &str) -> Option<String> {
 
 /// Shared tail of both HLS master inspect paths (by extension and by
 /// Content-Type): per-variant annotation (live + encryption), the
-/// separate-audio FFmpeg gate, then the audio-only row. Subtitles ride
-/// on the variants already (parse_hls_master attaches them).
+/// audio-only row and separate-audio checks, then the FFmpeg gate.
+/// Subtitles ride on the variants already (parse_hls_master attaches
+/// them).
 async fn finish_hls_master(
     variants: Vec<VideoVariant>,
     body: &str,
     base: &Url,
     session: Option<&SessionHeaders>,
+    rate_limiter: &Arc<GlobalRateLimiter>,
 ) -> Vec<VideoVariant> {
     let mut variants = variants;
-    // The FFmpeg gate runs first so a VOD variant with separate audio
-    // stays gated; annotate_hls_variants then overrides it for LIVE
-    // variants — live recording appends the video track's raw TS
-    // segments and never muxes, so no FFmpeg is needed there, and the
-    // audio-only row below is still offered separately.
-    annotate_hls_audio(&mut variants).await;
-    annotate_hls_variants(&mut variants, session).await;
+    annotate_hls_variants(&mut variants, session, rate_limiter).await;
     let unsupported_reason = unsupported_hls_master_reason(body);
     if let Some(reason) = &unsupported_reason {
         for variant in &mut variants {
             variant.downloadable = false;
             variant.note = Some(reason.clone());
         }
-    } else if let Some(audio_row) = hls_audio_only_variant(body, base) {
-        variants.push(audio_row);
+    } else {
+        if let Some(audio_row) = hls_audio_only_variant(body, base) {
+            variants.push(audio_row);
+        }
+        annotate_hls_separate_audio_init(&mut variants, body, base, session, rate_limiter).await;
     }
+    // The FFmpeg gate runs last: it only refuses variants still on
+    // offer, so a playlist refused for its own sake keeps that reason
+    // on machines without FFmpeg too.
+    annotate_hls_audio(&mut variants).await;
     variants
+}
+
+/// What inspect found in one separate-audio playlist. A live audio
+/// playlist is not a refusal by itself: the audio-only row records
+/// it like any live stream, while a VOD variant cannot mux a live
+/// track into its file. Keeping the two apart stops the row being
+/// offered as a VOD download the plan then refuses as live.
+#[derive(Clone)]
+enum HlsAudioInspect {
+    Live { has_map: bool },
+    Refused(String),
+    Ok,
+}
+
+/// The separate audio track gets the same checks as the video
+/// track: a variant whose audio playlist is live or changes init,
+/// and the audio-only row for that playlist, must not be offered
+/// only for the download plan to refuse them. Each referenced audio
+/// playlist is fetched once, however many variants share it. Live
+/// variants record the video track alone, so their audio rendition
+/// is not checked here; the audio-only row always is.
+async fn annotate_hls_separate_audio_init(
+    variants: &mut [VideoVariant],
+    body: &str,
+    base: &Url,
+    session: Option<&SessionHeaders>,
+    rate_limiter: &Arc<GlobalRateLimiter>,
+) {
+    let renditions = parse_hls_audio_renditions(body, base);
+    if renditions.is_empty() {
+        return;
+    }
+    let mut found: HashMap<String, HlsAudioInspect> = HashMap::new();
+    for variant in variants.iter_mut() {
+        if !variant.downloadable || variant.is_live == Some(true) {
+            continue;
+        }
+        let audio_only = variant.audio_only == Some(true);
+        let audio_url = if audio_only {
+            Some(variant.url.clone())
+        } else {
+            select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref())
+        };
+        let Some(audio_url) = audio_url else { continue; };
+        if !found.contains_key(&audio_url) {
+            let inspect = match fetch_text(&audio_url, session).await {
+                Ok((audio_body, audio_base)) => {
+                    if let Some(reason) = hls_encryption_reason(&audio_body) {
+                        HlsAudioInspect::Refused(reason)
+                    } else if !is_complete_vod_playlist(&audio_body) {
+                        HlsAudioInspect::Live { has_map: hls_playlist_has_map(&audio_body) }
+                    } else {
+                        match hls_init_change_reason(&audio_body, &audio_base, session, rate_limiter).await {
+                            Some(reason) => HlsAudioInspect::Refused(reason),
+                            None => HlsAudioInspect::Ok,
+                        }
+                    }
+                }
+                Err(_) => HlsAudioInspect::Refused("Could not read the separate audio playlist".into()),
+            };
+            found.insert(audio_url.clone(), inspect);
+        }
+        match found.get(&audio_url) {
+            Some(HlsAudioInspect::Live { has_map }) if audio_only => {
+                variant.is_live = Some(true);
+                if *has_map {
+                    variant.downloadable = false;
+                    variant.note = Some("Live stream in this format can't be recorded yet.".into());
+                } else {
+                    variant.note = Some("Live: records the stream as it arrives (.ts file). Stop the download to keep what was recorded.".into());
+                }
+            }
+            Some(HlsAudioInspect::Live { .. }) => {
+                variant.downloadable = false;
+                variant.note = Some("This variant's separate audio track is a live stream, so it can't be downloaded with the video yet.".into());
+            }
+            Some(HlsAudioInspect::Refused(reason)) => {
+                variant.downloadable = false;
+                variant.note = Some(reason.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The one row for a bare HLS media playlist (no master): the playlist
 /// itself. Live playlists are labelled Live — MPEG-TS records as it
 /// streams, fMP4 (EXT-X-MAP present) refuses honestly — and anything
 /// else keeps the old unsupported reason.
-fn hls_single_variant(url: &str, body: &str) -> VideoVariant {
+async fn hls_single_variant(url: &str, body: &str, session: Option<&SessionHeaders>, rate_limiter: &Arc<GlobalRateLimiter>) -> VideoVariant {
     let mut variant = VideoVariant {
         kind: "hls".into(), quality: "Adaptive playlist".into(), width: None, height: None,
         bandwidth: None, url: url.to_string(), downloadable: true,
@@ -394,20 +505,25 @@ fn hls_single_variant(url: &str, body: &str) -> VideoVariant {
     if !is_complete_vod_playlist(body) {
         variant.is_live = Some(true);
         variant.quality = "Live".into();
-        if body.contains("#EXT-X-MAP:") {
+        if hls_playlist_has_map(body) {
             variant.downloadable = false;
             variant.note = Some("Live stream in this format can't be recorded yet.".into());
         } else {
             variant.note = Some("Live — records the stream as it arrives (.ts file). Stop the download to keep what was recorded.".into());
         }
+    } else if let Some(base) = Url::parse(url).ok() {
+        if let Some(reason) = hls_init_change_reason(body, &base, session, rate_limiter).await {
+            variant.downloadable = false;
+            variant.note = Some(reason);
+        }
     }
     variant
 }
 
-async fn annotate_hls_variants(variants: &mut [VideoVariant], session: Option<&SessionHeaders>) {
+async fn annotate_hls_variants(variants: &mut [VideoVariant], session: Option<&SessionHeaders>, rate_limiter: &Arc<GlobalRateLimiter>) {
     for variant in variants.iter_mut().filter(|item| item.kind == "hls") {
         match fetch_text(&variant.url, session).await {
-            Ok(body) => {
+            Ok((body, base)) => {
                 // Encryption first: an encrypted live playlist is still
                 // protected content, never a recording candidate.
                 if let Some(reason) = hls_encryption_reason(&body) {
@@ -421,7 +537,7 @@ async fn annotate_hls_variants(variants: &mut [VideoVariant], session: Option<&S
                 // honestly instead of faking a download.
                 if !is_complete_vod_playlist(&body) {
                     variant.is_live = Some(true);
-                    if body.contains("#EXT-X-MAP:") {
+                    if hls_playlist_has_map(&body) {
                         variant.downloadable = false;
                         variant.note = Some("Live stream in this format can't be recorded yet.".into());
                     } else {
@@ -431,6 +547,9 @@ async fn annotate_hls_variants(variants: &mut [VideoVariant], session: Option<&S
                     continue;
                 }
                 if let Some(reason) = unsupported_hls_reason(&body) {
+                    variant.downloadable = false;
+                    variant.note = Some(reason);
+                } else if let Some(reason) = hls_init_change_reason(&body, &base, session, rate_limiter).await {
                     variant.downloadable = false;
                     variant.note = Some(reason);
                 }
@@ -2038,7 +2157,9 @@ pub(crate) async fn ffmpeg_available() -> bool {
 async fn annotate_dash_variants(variants: &mut [VideoVariant]) {
     let available = ffmpeg_available().await;
     if available { return; }
-    for variant in variants.iter_mut().filter(|variant| variant.kind == "dash") {
+    // Only gate rows still on offer: a row already refused for its
+    // own manifest keeps that reason without FFmpeg too.
+    for variant in variants.iter_mut().filter(|variant| variant.kind == "dash" && variant.downloadable) {
         if variant.audio_representation_id.is_some() {
             variant.downloadable = false;
             variant.note = Some("This DASH MPD has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
@@ -2201,6 +2322,10 @@ impl HlsJobState {
     /// Segment identity is URL-minus-query plus byte range (see
     /// `url_identity`): a signed-URL rotation must not look like a
     /// different job, or a resume after a refresh would restart.
+    /// Init identity alone does not prove the finished fragments
+    /// belong to the fresh init, so callers byte-compare the inits
+    /// (`hls_saved_track_init_matches_fresh`) before reusing or
+    /// swapping anything this match approves.
     fn matches_plan(&self, plan: &HlsJobState) -> bool {
         self.version == plan.version
             && url_identity(&self.playlist_url) == url_identity(&plan.playlist_url)
@@ -2284,30 +2409,45 @@ fn parse_hls_media_playlist_inner(body: &str, base: &Url, live: bool) -> Result<
     let mut pending_discontinuity = false;
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
-            let uri = attr(attributes, "URI").and_then(|u| base.join(&u).ok()).map(|u| u.to_string());
+            // RFC 8216 requires a URI on every MAP. A MAP without a
+            // usable one is a broken playlist, not a no-op: ignoring
+            // it would keep the previous init in force for segments
+            // that belong to a different setup.
+            let uri = attr(attributes, "URI")
+                .filter(|value| !value.trim().is_empty())
+                .context("EXT-X-MAP has no URI")?;
+            let url = base.join(uri.trim())
+                .context("EXT-X-MAP URI is not a valid URL")?
+                .to_string();
             let range = attr(attributes, "BYTERANGE")
-                .map(|value| parse_hls_byterange(&value).map(|(length, offset)| (offset.unwrap_or(0), length)))
+                .map(|value| {
+                    parse_hls_byterange(&value)
+                        .map(|(length, offset)| (offset.unwrap_or(0), length))
+                        .context("Invalid EXT-X-MAP BYTERANGE")
+                })
                 .transpose()?;
             // The MAP range is a sub-range of its URI, so it seeds offset
             // continuation for later segments on the same URI (RFC 8216
             // §4.3.2.2): a segment BYTERANGE without an offset continues
             // after the init range instead of restarting at byte 0.
-            if let (Some(url), Some((map_start, map_length))) = (uri.as_ref(), range) {
+            if let Some((map_start, map_length)) = range {
                 last_end_by_uri.insert(url.clone(), map_start.saturating_add(map_length));
             }
             // The init segment is container metadata, never encrypted:
             // the KEY in force applies to media segments only.
-            let map_ref = uri.map(|url| HlsSegmentRef { url, range, key: None, init: None, discontinuity: false });
-            if let Some(map_ref) = &map_ref {
-                // The most recent MAP is the init for every segment
-                // that follows it, until another MAP replaces it. The
-                // playlist-level init stays the FIRST one — that is
-                // what precedes segment 0 at assembly time.
-                current_init = Some(map_ref.clone());
-                if init.is_none() {
-                    init = Some(map_ref.clone());
-                }
+            let map_ref = HlsSegmentRef { url, range, key: None, init: None, discontinuity: false };
+            // The most recent MAP is the init for every segment
+            // that follows it, until another MAP replaces it. The
+            // playlist-level init stays the first MAP; the live
+            // recorder only needs to know one is present, and the
+            // download plan derives its track init from the first
+            // segment (see `hls_track_init`).
+            current_init = Some(map_ref.clone());
+            if init.is_none() {
+                init = Some(map_ref);
             }
+        } else if is_hls_map_tag(line) {
+            return Err(anyhow!("EXT-X-MAP has no URI"));
         } else if let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = attributes.trim().parse::<u64>()
                 .context("Invalid EXT-X-MEDIA-SEQUENCE")?;
@@ -2373,6 +2513,291 @@ fn parse_hls_media_playlist_inner(body: &str, base: &Url, live: bool) -> Result<
     Ok(HlsMediaPlaylist { init, segments, media_sequence })
 }
 
+const HLS_INIT_CHANGE_ERROR: &str = "This HLS stream changes its initialization segment partway through, so it can't be saved as one playable file yet.";
+
+/// The init segment a track is assembled with: the one in force for
+/// its first segment. A MAP replaced before any segment follows it,
+/// or trailing after the last segment, never applies to the media
+/// and must not be written into the file.
+fn hls_track_init(segments: &[HlsSegmentRef]) -> Option<HlsSegmentRef> {
+    segments.first().and_then(|segment| segment.init.as_deref().cloned())
+}
+
+/// True when two init references name the exact same fetch: same
+/// full URL, query included, and same byte range. Segment equality
+/// strips the query (see `url_identity`), which is right for media
+/// segments but not proof for an init: `init.mp4?period=1` and
+/// `init.mp4?period=2` can serve different moov bytes from one path.
+fn same_hls_init_ref(left: &HlsSegmentRef, right: &HlsSegmentRef) -> bool {
+    left.url == right.url && left.range == right.range
+}
+
+/// A track assembles into one file only when every segment belongs
+/// to the same init segment. One MP4 holds one moov, so a second
+/// init written mid-file is ignored by players and the fragments
+/// after it decode against the wrong codec setup; with no remuxer
+/// in this path, a changed init is refused instead of completing
+/// as a corrupt file. Repeating the same MAP is fine.
+///
+/// This exact check is the assembly-time form: every segment init
+/// must be the exact reference the track assembles with. The plan
+/// normalizes segment inits to the track init after proving any
+/// differing repeat MAP serves identical bytes, so a state that
+/// still carries a differing init was never verified and must not
+/// assemble.
+fn ensure_hls_track_init_is_exact(init: Option<&HlsSegmentRef>, segments: &[HlsSegmentRef]) -> Result<()> {
+    let changes = segments.iter().any(|segment| match (init, segment.init.as_deref()) {
+        (None, None) => false,
+        (Some(expected), Some(actual)) => !same_hls_init_ref(expected, actual),
+        _ => true,
+    });
+    if changes {
+        Err(anyhow!(HLS_INIT_CHANGE_ERROR))
+    } else {
+        Ok(())
+    }
+}
+
+/// Fetches one init segment into a temp file for byte comparison,
+/// through the same fetch as a real segment so range handling, the
+/// session, the rate limiter and the error-page check all apply.
+/// The caller removes the file.
+async fn fetch_hls_init_to_temp(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    init: &HlsSegmentRef,
+    rate_limiter: &Arc<GlobalRateLimiter>,
+) -> Result<PathBuf> {
+    // Boxed: this sits inside the plan and resume futures, and the
+    // segment fetch future is large enough that inlining it here
+    // overflows the stack.
+    Box::pin(async move {
+        let path = std::env::temp_dir().join(format!(
+            "thunderload-hls-init-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let key_cache = HlsKeyCache::default();
+        fetch_hls_segment(client, init, session, &path, rate_limiter, &key_cache, false).await?;
+        Ok(path)
+    }).await
+}
+
+async fn hls_files_have_same_bytes(left: &Path, right: &Path) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let mut remaining = fs::metadata(left).await?.len();
+    if remaining != fs::metadata(right).await?.len() {
+        return Ok(false);
+    }
+    let mut left = fs::File::open(left).await?;
+    let mut right = fs::File::open(right).await?;
+    let mut left_buffer = [0_u8; 8192];
+    let mut right_buffer = [0_u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(left_buffer.len() as u64) as usize;
+        left.read_exact(&mut left_buffer[..chunk]).await?;
+        right.read_exact(&mut right_buffer[..chunk]).await?;
+        if left_buffer[..chunk] != right_buffer[..chunk] {
+            return Ok(false);
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(true)
+}
+
+/// Proves a track has one init, fetching and byte-comparing any
+/// repeat MAP that is not the exact track init reference. A
+/// re-signed repeat of the same init, or the same init bytes served
+/// from a second path, passes and the segment inits are normalized
+/// to the track init so the checkpoint and assembly carry the
+/// proof. Different bytes refuse plainly, before any media segment
+/// is fetched.
+async fn verify_hls_track_init(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    init: Option<&HlsSegmentRef>,
+    segments: &mut [HlsSegmentRef],
+    rate_limiter: &Arc<GlobalRateLimiter>,
+) -> Result<()> {
+    let Some(init) = init else {
+        return ensure_hls_track_init_is_exact(None, segments);
+    };
+    let mut differing: Vec<HlsSegmentRef> = Vec::new();
+    for segment in segments.iter() {
+        match segment.init.as_deref() {
+            Some(actual) if same_hls_init_ref(init, actual) => {}
+            Some(actual) => {
+                if !differing.iter().any(|known| same_hls_init_ref(known, actual)) {
+                    differing.push(actual.clone());
+                }
+            }
+            None => return Err(anyhow!(HLS_INIT_CHANGE_ERROR)),
+        }
+    }
+    if differing.is_empty() {
+        return Ok(());
+    }
+    let expected_path = fetch_hls_init_to_temp(client, session, init, rate_limiter).await
+        .context("Could not fetch the HLS initialization segment to verify the track")?;
+    let mut verified = Ok(());
+    for actual in &differing {
+        let actual_path = match fetch_hls_init_to_temp(client, session, actual, rate_limiter).await {
+            Ok(path) => path,
+            Err(error) => {
+                verified = Err(error)
+                    .context("Could not fetch a repeated HLS initialization segment to verify the track");
+                break;
+            }
+        };
+        let same = hls_files_have_same_bytes(&expected_path, &actual_path).await;
+        let _ = fs::remove_file(&actual_path).await;
+        match same {
+            Ok(true) => {}
+            Ok(false) => {
+                verified = Err(anyhow!(HLS_INIT_CHANGE_ERROR));
+                break;
+            }
+            Err(error) => {
+                verified = Err(error)
+                    .context("Could not compare the HLS initialization segments");
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&expected_path).await;
+    verified?;
+    for segment in segments.iter_mut() {
+        segment.init = Some(Box::new(init.clone()));
+    }
+    Ok(())
+}
+
+/// True when the init bytes a checkpoint already holds still match
+/// the fresh plan's init, so finished segments can be reused. The
+/// relevant old inits are the ones the finished media segments
+/// belong to, plus the init file on disk when it is done; anything
+/// not fetched yet will come from the fresh plan and needs no
+/// proof. Identity matching alone is not proof here either: a
+/// query-only init change between runs would assemble finished
+/// fragments against the wrong moov. A fetch that fails, or bytes
+/// that differ, answer false and the caller restarts or refuses
+/// instead of completing corrupt.
+async fn hls_saved_track_init_matches_fresh(
+    client: &Client,
+    session: Option<&SessionHeaders>,
+    work_dir: &Path,
+    audio: bool,
+    saved_init: Option<&HlsSegmentRef>,
+    saved_segments: &[HlsSegmentRef],
+    saved_done: &[usize],
+    saved_init_done: bool,
+    fresh_init: Option<&HlsSegmentRef>,
+    rate_limiter: &Arc<GlobalRateLimiter>,
+) -> bool {
+    let Some(fresh_init) = fresh_init else {
+        // No fresh init means the saved track had none either (the
+        // plan match compares init presence), so nothing to prove.
+        return saved_init.is_none();
+    };
+    let mut old_refs: Vec<HlsSegmentRef> = Vec::new();
+    for index in saved_done {
+        if let Some(segment) = saved_segments.get(*index) {
+            match segment.init.as_deref() {
+                Some(actual) if same_hls_init_ref(fresh_init, actual) => {}
+                Some(actual) => {
+                    if !old_refs.iter().any(|known| same_hls_init_ref(known, actual)) {
+                        old_refs.push(actual.clone());
+                    }
+                }
+                // A finished segment with no init in an fMP4 track
+                // belongs to a different setup than the fresh plan.
+                None => return false,
+            }
+        }
+    }
+    let init_name = if audio { "audio-init" } else { "video-init" };
+    let saved_init_path = work_dir.join(init_name);
+    let saved_init_on_disk = saved_init_done
+        && hls_segment_file_is_usable(
+            &saved_init_path,
+            saved_init.and_then(|segment| segment.range),
+        ).await;
+    let saved_init_differs = saved_init
+        .is_some_and(|saved| !same_hls_init_ref(saved, fresh_init));
+    if old_refs.is_empty() && !(saved_init_on_disk && saved_init_differs) {
+        return true;
+    }
+    let Ok(fresh_path) = fetch_hls_init_to_temp(client, session, fresh_init, rate_limiter).await else {
+        return false;
+    };
+    let mut matches = true;
+    if saved_init_on_disk && saved_init_differs {
+        matches = hls_files_have_same_bytes(&saved_init_path, &fresh_path)
+            .await
+            .unwrap_or(false);
+    }
+    if matches {
+        for old_ref in &old_refs {
+            // The init file on disk already proved this reference;
+            // fetching it again could fail on an expired signed
+            // URL for no benefit.
+            if saved_init_on_disk
+                && saved_init.is_some_and(|saved| same_hls_init_ref(saved, old_ref))
+            {
+                continue;
+            }
+            let Ok(old_path) = fetch_hls_init_to_temp(client, session, old_ref, rate_limiter).await else {
+                matches = false;
+                break;
+            };
+            let same = hls_files_have_same_bytes(&old_path, &fresh_path)
+                .await
+                .unwrap_or(false);
+            let _ = fs::remove_file(&old_path).await;
+            if !same {
+                matches = false;
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&fresh_path).await;
+    matches
+}
+
+/// The refusal above as an inspect note, for a VOD media playlist
+/// body. Inspect runs the same proof as the download plan, byte
+/// comparison included, so the panel and the plan agree both ways:
+/// a query-only repeat MAP serving different bytes is refused
+/// here, and a second-path or range-only repeat serving identical
+/// bytes is offered. Comparing init identity instead disagreed
+/// with the plan in both directions. A playlist the plan cannot
+/// parse is refused with the parse error as the note, and an
+/// empty VOD playlist with the plan's no-segments error: with
+/// zero segments there is no init to verify, so the proof alone
+/// would offer a download the plan then refuses.
+async fn hls_init_change_reason(
+    body: &str,
+    base: &Url,
+    session: Option<&SessionHeaders>,
+    rate_limiter: &Arc<GlobalRateLimiter>,
+) -> Option<String> {
+    let mut parsed = match parse_hls_media_playlist(body, base) {
+        Ok(parsed) => parsed,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    if parsed.segments.is_empty() {
+        return Some("No media segments were found in this HLS playlist".into());
+    }
+    let init = hls_track_init(&parsed.segments);
+    let client = match client() {
+        Ok(client) => client,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    verify_hls_track_init(&client, session, init.as_ref(), &mut parsed.segments, rate_limiter)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+}
+
 /// Parses the IV attribute of an `#EXT-X-KEY` line: `0x` followed by 32
 /// hex digits (16 bytes), per RFC 8216 §4.3.2.4.
 fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
@@ -2392,10 +2817,8 @@ fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
 /// finally came from: a manifest URL that redirects (short link,
 /// signed-URL hop) must resolve its relative entries against the
 /// redirect target, not the requested URL. The session is applied as
-/// a manifest fetch (see `SessionHeaders::apply_manifest`). Same
-/// 10 MiB cap as the old `fetch_text_with` body; `fetch_text_with`
-/// now delegates here, so the inspect paths it serves go through
-/// this same manifest fetch.
+/// a manifest fetch (see `SessionHeaders::apply_manifest`), with
+/// a 10 MiB cap on the body.
 async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
     // Deliberately no SSRF validation here: this fetches manifests,
     // including the entry manifest — the user's own URL. DASH
@@ -2424,10 +2847,6 @@ async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&Sessio
     Ok((String::from_utf8_lossy(&body).into_owned(), final_url))
 }
 
-async fn fetch_text_with(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<String> {
-    Ok(fetch_text_with_url(client, url, session).await?.0)
-}
-
 /// Fetches the playlist (master first, then the chosen media playlist and
 /// its audio rendition, if any) and turns it into a download plan.
 ///
@@ -2443,7 +2862,7 @@ async fn fetch_text_with(client: &Client, url: &str, session: Option<&SessionHea
 /// nothing to select from and the selection is ignored. Live playlists,
 /// SESSION-KEY encryption and non-AES-128 media encryption are rejected
 /// here, before any segment is fetched.
-async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<HlsJobState> {
+async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>, rate_limiter: &Arc<GlobalRateLimiter>) -> Result<HlsJobState> {
     let client = client()?;
     let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     let variants = parse_hls_master(&body, &base)?;
@@ -2501,22 +2920,33 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     } else {
         fetch_text_with_url(&client, &media_url, session).await?
     };
-    let media = parse_hls_media_playlist(&media_body, &media_base)?;
+    let mut media = parse_hls_media_playlist(&media_body, &media_base)?;
     if media.segments.is_empty() {
         return Err(anyhow!("No media segments were found in this HLS playlist"));
     }
+    // Refuse a changed init before any media segment is fetched, on
+    // either track: assembly cannot produce a playable file from
+    // it, so downloading the segments first would only waste the
+    // transfer before the same failure. A repeat MAP that is not
+    // the exact track init is fetched and byte-compared here, so a
+    // query-only change serving different bytes refuses while a
+    // re-signed repeat of the same init passes.
+    let video_init = hls_track_init(&media.segments);
+    verify_hls_track_init(&client, session, video_init.as_ref(), &mut media.segments, rate_limiter).await?;
     let (audio_init, audio_segments) = match &audio_playlist_url {
         Some(url) => {
             let (audio_body, audio_base) = fetch_text_with_url(&client, url, session).await?;
-            let parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
+            let mut parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
             if parsed.segments.is_empty() {
                 return Err(anyhow!("No media segments were found in this HLS audio playlist"));
             }
-            (parsed.init, parsed.segments)
+            let audio_init = hls_track_init(&parsed.segments);
+            verify_hls_track_init(&client, session, audio_init.as_ref(), &mut parsed.segments, rate_limiter).await?;
+            (audio_init, parsed.segments)
         }
         None => (None, Vec::new()),
     };
-    let extension = if media.init.is_some() || audio_playlist_url.is_some() {
+    let extension = if video_init.is_some() || audio_playlist_url.is_some() {
         "mp4".to_string()
     } else {
         "ts".to_string()
@@ -2528,7 +2958,7 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
         audio_playlist_url,
         session: session.cloned(),
         extension,
-        video_init: media.init,
+        video_init,
         video_segments: media.segments,
         video_init_done: false,
         video_done: Vec::new(),
@@ -2751,6 +3181,175 @@ async fn decrypt_aes128_segment(raw: &Path, out: &Path, key: &[u8; 16], iv: &[u8
     Ok(plaintext_bytes)
 }
 
+/// True when a segment head starts like a media container this
+/// downloader assembles: MPEG-TS, an ISO BMFF box (fMP4 init and
+/// media segments), packed audio (ADTS, MP3, AC-3, FLAC, Ogg), a
+/// WebVTT fragment, or another common segment magic. Error pages
+/// served with a 200 status start with none of these, so a whole
+/// segment that matches none of them is not media data. The check is
+/// only a head sniff: a small packed-audio or WebVTT segment passes
+/// on its magic alone, with no minimum size beyond the magic itself.
+fn hls_segment_head_looks_like_media(head: &[u8], total: u64) -> bool {
+    let text = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+    if text.starts_with(b"WEBVTT") {
+        return true;
+    }
+    // MPEG-TS: sync byte at the start of the first packet and of the
+    // next one (188 bytes, or 192/204 for the M2TS and Reed-Solomon
+    // packet sizes). A lone sync byte in a shorter body is not a
+    // packet, so it does not count.
+    if head.first() == Some(&0x47) && total >= 188 {
+        if total == 188
+            || head.get(188) == Some(&0x47)
+            || head.get(192) == Some(&0x47)
+            || head.get(204) == Some(&0x47)
+        {
+            return true;
+        }
+    }
+    // ISO BMFF: a box header whose size fits inside the segment and
+    // whose type is printable ASCII. Text bodies fail the size check
+    // because their first bytes read as a huge box.
+    if head.len() >= 8 && head[4..8].iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+        let size = u32::from_be_bytes(head[0..4].try_into().unwrap()) as u64;
+        if size == 0 {
+            // The box runs to the end of the segment (a trailing mdat).
+            return true;
+        }
+        if size == 1 {
+            if head.len() >= 16 {
+                let large = u64::from_be_bytes(head[8..16].try_into().unwrap());
+                if (16..=total).contains(&large) {
+                    return true;
+                }
+            }
+        } else if (8..=total).contains(&size) {
+            return true;
+        }
+    }
+    // Packed audio and other segment magics.
+    if head.len() >= 2 {
+        let second = head[1];
+        // ADTS (layer bits always zero) and MPEG audio frames.
+        if head[0] == 0xff
+            && (matches!(second, 0xf0 | 0xf1 | 0xf8 | 0xf9)
+                || (second & 0xe0) == 0xe0 && (second & 0x06) != 0)
+        {
+            return true;
+        }
+        // AC-3 / E-AC-3 sync, and LOAS/LATM sync.
+        if head.starts_with(&[0x0b, 0x77]) || head[0] == 0x56 && second & 0xe0 == 0xe0 {
+            return true;
+        }
+    }
+    head.starts_with(b"ID3")
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"OggS")
+        || head.starts_with(b"FLV")
+        || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        || head.starts_with(&[0x7f, 0xfe, 0x80, 0x01])
+        || head.starts_with(&[0xfe, 0x7f, 0x01, 0x80])
+        || head.starts_with(&[0x00, 0x00, 0x01])
+        || head.starts_with(&[0x00, 0x00, 0x00, 0x01])
+        || head.starts_with(&[0xff, 0xd8, 0xff])
+        || head.starts_with(&[0x89, b'P', b'N', b'G'])
+        || head.starts_with(&[0x30, 0x26, 0xb2, 0x75])
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE".as_slice()))
+}
+
+/// True when a segment head is markup, JSON, or a playlist instead of
+/// media: the shapes an error or consent page takes when a server
+/// answers a segment request with a 200 status.
+fn hls_segment_head_is_error_page(head: &[u8]) -> bool {
+    let head = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+    let head = match head.iter().position(|byte| !byte.is_ascii_whitespace()) {
+        Some(start) => &head[start..],
+        None => return false,
+    };
+    matches!(head.first(), Some(b'<') | Some(b'{') | Some(b'['))
+        || head.starts_with(b"#EXTM3U")
+}
+
+fn hls_content_type_is_html(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else { return false; };
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Rejects a fetched segment that is empty or is an error page
+/// instead of media, so it is never marked done and assembled into a
+/// corrupt file. A whole media or init segment must start like a
+/// known container. A byte-range window can start mid-resource, so
+/// it is only rejected on an HTML content type or, at offset zero,
+/// an error-page head; its length is already checked exactly. A
+/// subtitle fragment is text, so it is rejected when it is markup
+/// or binary instead of WebVTT cues. The content type never rejects
+/// a body that does look like media: some servers label real
+/// segments as text/html.
+async fn validate_hls_segment_file(
+    path: &Path,
+    total: u64,
+    range: Option<(u64, u64)>,
+    content_type: Option<&str>,
+    subtitle: bool,
+) -> Result<()> {
+    if total == 0 {
+        return Err(anyhow!("The server returned an empty HLS segment instead of media data"));
+    }
+    use tokio::io::AsyncReadExt;
+    let mut file = fs::File::open(path).await
+        .with_context(|| format!("Could not open the fetched HLS segment at {}", path.display()))?;
+    let mut head = [0_u8; 1024];
+    let mut filled = 0;
+    while filled < head.len() {
+        let read = file.read(&mut head[filled..]).await
+            .with_context(|| format!("Could not read the fetched HLS segment at {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    let head = &head[..filled];
+    let media = hls_segment_head_looks_like_media(head, total);
+    let error_page = || {
+        anyhow!("The server returned an error page instead of an HLS segment; the segment was not saved")
+    };
+    if subtitle {
+        if hls_segment_head_is_error_page(head)
+            || head.contains(&0)
+            || hls_content_type_is_html(content_type) && !media
+        {
+            return Err(error_page());
+        }
+        return Ok(());
+    }
+    if let Some((start, _length)) = range {
+        if !media
+            && (hls_content_type_is_html(content_type)
+                || start == 0 && hls_segment_head_is_error_page(head))
+        {
+            return Err(error_page());
+        }
+        return Ok(());
+    }
+    if media {
+        Ok(())
+    } else {
+        Err(error_page())
+    }
+}
+
+/// True when a segment file left by an earlier run can still be
+/// trusted as finished: present, non-empty, and not an error page.
+/// A checkpoint written before segment validation existed can mark
+/// an empty or HTML segment done, and resume must fetch it again
+/// instead of assembling it.
+async fn hls_segment_file_is_usable(path: &Path, range: Option<(u64, u64)>) -> bool {
+    let Ok(metadata) = fs::metadata(path).await else { return false; };
+    validate_hls_segment_file(path, metadata.len(), range, None, false).await.is_ok()
+}
+
 /// Fetches one segment (whole file, or one EXT-X-BYTERANGE window of a
 /// larger resource) into `path`. A server that ignores Range and answers
 /// 200 is handled by slicing the requested window out of the full body;
@@ -2766,8 +3365,9 @@ async fn fetch_hls_segment(
     path: &Path,
     rate_limiter: &Arc<GlobalRateLimiter>,
     key_cache: &HlsKeyCache,
+    subtitle: bool,
 ) -> Result<u64> {
-    let result = fetch_hls_segment_inner(client, segment, session, path, rate_limiter, key_cache).await;
+    let result = fetch_hls_segment_inner(client, segment, session, path, rate_limiter, key_cache, subtitle).await;
     if result.is_err() {
         let _ = fs::remove_file(path).await;
         let _ = fs::remove_file(path.with_extension("tmp")).await;
@@ -2782,6 +3382,7 @@ async fn fetch_hls_segment_inner(
     path: &Path,
     rate_limiter: &Arc<GlobalRateLimiter>,
     key_cache: &HlsKeyCache,
+    subtitle: bool,
 ) -> Result<u64> {
     // SSRF: the segment URL comes from the playlist, not the user.
     // HLS masters already pass the entry-point check in
@@ -2812,6 +3413,13 @@ async fn fetch_hls_segment_inner(
         );
     }
     let response = request.send().await?.error_for_status()?;
+    // Kept for the content check after the body lands: an HTML
+    // content type on a body that is not media is an error page
+    // served with a 200 status.
+    let content_type = response.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let mut file = fs::File::create(&raw_path).await?;
     let mut bytes = 0_u64;
     if let Some((start, length)) = segment.range {
@@ -2870,16 +3478,20 @@ async fn fetch_hls_segment_inner(
         }
     }
     file.flush().await?;
+    drop(file);
     if let Some((key, iv)) = key {
-        // The raw file is closed before decrypting it (Windows keeps an
-        // open handle from blocking the read), and the ciphertext temp
-        // file is removed either way: a failed decrypt must not leave a
-        // stale partial behind for the next attempt to mistake for one.
-        drop(file);
+        // The ciphertext temp file is removed either way: a failed
+        // decrypt must not leave a stale partial behind for the next
+        // attempt to mistake for one. The plaintext is checked, not
+        // the ciphertext: an error page served instead of ciphertext
+        // only shows up as garbage after decryption.
         let plaintext = decrypt_aes128_segment(&raw_path, path, &key, &iv).await;
         let _ = fs::remove_file(&raw_path).await;
-        return plaintext;
+        let plaintext = plaintext?;
+        validate_hls_segment_file(path, plaintext, segment.range, content_type.as_deref(), subtitle).await?;
+        return Ok(plaintext);
     }
+    validate_hls_segment_file(path, bytes, segment.range, content_type.as_deref(), subtitle).await?;
     Ok(bytes)
 }
 
@@ -2887,16 +3499,21 @@ async fn fetch_hls_segment_inner(
 /// segments in playlist order) into `output`. For fMP4 this is exactly the
 /// playable file: the EXT-X-MAP init segment carries ftyp+moov and each
 /// media segment is a moof/mdat fragment, so ordered concatenation is the
-/// container. No FFmpeg remux is needed for a single track.
+/// container. No FFmpeg remux is needed for a single track. The plan
+/// already byte-compares any repeat MAP that differs from the track
+/// init and normalizes the segment inits to it; the exact check
+/// repeats here so a state that never went through that proof
+/// cannot assemble into a corrupt file.
 async fn assemble_hls_track(work_dir: &Path, state: &HlsJobState, audio: bool, output: &Path) -> Result<()> {
-    let (has_init, init_name, segments) = if audio {
-        (state.audio_init.is_some(), "audio-init", &state.audio_segments)
+    let (init, init_name, segments) = if audio {
+        (state.audio_init.as_ref(), "audio-init", &state.audio_segments)
     } else {
-        (state.video_init.is_some(), "video-init", &state.video_segments)
+        (state.video_init.as_ref(), "video-init", &state.video_segments)
     };
+    ensure_hls_track_init_is_exact(init, segments)?;
     let prefix = if audio { "audio" } else { "video" };
     let mut out = fs::File::create(output).await?;
-    if has_init {
+    if init.is_some() {
         let mut input = fs::File::open(work_dir.join(init_name)).await
             .with_context(|| format!("HLS init segment is missing: {init_name}"))?;
         tokio::io::copy(&mut input, &mut out).await?;
@@ -3038,7 +3655,7 @@ async fn run_hls_segments(
             let rate_limiter = rate_limiter.clone();
             let key_cache = key_cache.clone();
             tasks.spawn(async move {
-                let bytes = fetch_hls_segment(&client, &segment, session.as_ref(), &path, &rate_limiter, &key_cache).await?;
+                let bytes = fetch_hls_segment(&client, &segment, session.as_ref(), &path, &rate_limiter, &key_cache, false).await?;
                 Ok::<(HlsSegmentMark, u64), anyhow::Error>((mark, bytes))
             });
         }
@@ -3193,49 +3810,86 @@ pub async fn download_hls_resumable(
         .then(|| saved.as_ref().and_then(|saved| saved.session.clone()))
         .flatten();
     let session = session.or(owned_session.as_ref());
-    let mut state = resolve_hls_plan(playlist_url, selection, session).await?;
+    let mut state = resolve_hls_plan(playlist_url, selection, session, &rate_limiter).await?;
+    let client = client()?;
     // Reuse a checkpoint only when it describes exactly this job; a
     // playlist whose segment list changed restarts from scratch.
     let mut reused_checkpoint = false;
     if let Some(saved) = saved {
         if saved.matches_plan(&state) {
-            // A segment counts as done only when its file is actually on
-            // disk; a checkpoint entry without a file is re-downloaded.
+            // A segment counts as done only when its file is actually
+            // on disk and still looks like media; a checkpoint entry
+            // without a file, or with an empty or error-page file an
+            // older run saved as finished, is re-downloaded.
             let mut pruned = saved;
-            if pruned.video_init_done && !fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::VideoInit)).await.unwrap_or(false) {
+            if pruned.video_init_done
+                && !hls_segment_file_is_usable(
+                    &hls_segment_path(&work_dir, HlsSegmentMark::VideoInit),
+                    pruned.video_init.as_ref().and_then(|segment| segment.range),
+                ).await
+            {
                 pruned.video_init_done = false;
             }
             let mut kept_video_done = Vec::new();
             for index in pruned.video_done {
-                if fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::Video(index))).await.unwrap_or(false) {
+                let Some(segment) = pruned.video_segments.get(index) else { continue; };
+                if hls_segment_file_is_usable(&hls_segment_path(&work_dir, HlsSegmentMark::Video(index)), segment.range).await {
                     kept_video_done.push(index);
                 }
             }
             pruned.video_done = kept_video_done;
-            if pruned.audio_init_done && !fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::AudioInit)).await.unwrap_or(false) {
+            if pruned.audio_init_done
+                && !hls_segment_file_is_usable(
+                    &hls_segment_path(&work_dir, HlsSegmentMark::AudioInit),
+                    pruned.audio_init.as_ref().and_then(|segment| segment.range),
+                ).await
+            {
                 pruned.audio_init_done = false;
             }
             let mut kept_audio_done = Vec::new();
             for index in pruned.audio_done {
-                if fs::try_exists(hls_segment_path(&work_dir, HlsSegmentMark::Audio(index))).await.unwrap_or(false) {
+                let Some(segment) = pruned.audio_segments.get(index) else { continue; };
+                if hls_segment_file_is_usable(&hls_segment_path(&work_dir, HlsSegmentMark::Audio(index)), segment.range).await {
                     kept_audio_done.push(index);
                 }
             }
             pruned.audio_done = kept_audio_done;
-            // Swap the fresh segment URLs into the reused checkpoint: the
-            // saved state's URLs may have expired (rotated signed URLs),
-            // and reusing them would 403 the first missing segment and
-            // burn one of the two refreshes. The done-sets stay as
-            // pruned; the plan match already proved the segments are the
-            // same files (identity is URL-minus-query), so the fresh refs
-            // can only differ in the signature query — and the AES-128
-            // key URIs ride along with them.
-            pruned.video_init = state.video_init;
-            pruned.video_segments = state.video_segments;
-            pruned.audio_init = state.audio_init;
-            pruned.audio_segments = state.audio_segments;
-            state = pruned;
-            reused_checkpoint = true;
+            // The plan match compares init identity (URL minus
+            // query), which is not proof the finished fragments
+            // belong to the fresh init: a query-only init change
+            // between runs can serve different moov bytes from the
+            // same path. Byte-compare before reusing anything; a
+            // mismatch discards the checkpoint and restarts from
+            // the fresh plan instead of assembling corrupt.
+            let init_matches = hls_saved_track_init_matches_fresh(
+                &client, session, &work_dir, false,
+                pruned.video_init.as_ref(), &pruned.video_segments,
+                &pruned.video_done, pruned.video_init_done,
+                state.video_init.as_ref(), &rate_limiter,
+            ).await && hls_saved_track_init_matches_fresh(
+                &client, session, &work_dir, true,
+                pruned.audio_init.as_ref(), &pruned.audio_segments,
+                &pruned.audio_done, pruned.audio_init_done,
+                state.audio_init.as_ref(), &rate_limiter,
+            ).await;
+            if init_matches {
+                // Swap the fresh segment URLs into the reused checkpoint: the
+                // saved state's URLs may have expired (rotated signed URLs),
+                // and reusing them would 403 the first missing segment and
+                // burn one of the two refreshes. The done-sets stay as
+                // pruned; the plan match already proved the segments are the
+                // same files (identity is URL-minus-query), so the fresh refs
+                // can only differ in the signature query, and the init
+                // byte-compare above proved the fresh init is the same
+                // setup the finished fragments belong to. The AES-128
+                // key URIs ride along with them.
+                pruned.video_init = state.video_init;
+                pruned.video_segments = state.video_segments;
+                pruned.audio_init = state.audio_init;
+                pruned.audio_segments = state.audio_segments;
+                state = pruned;
+                reused_checkpoint = true;
+            }
         }
     }
     if !reused_checkpoint {
@@ -3248,7 +3902,6 @@ pub async fn download_hls_resumable(
     fs::create_dir_all(&work_dir).await?;
     write_hls_checkpoint(&meta_path, &state).await?;
 
-    let client = client()?;
     let total = state.total_segments();
     let completed = Arc::new(AtomicUsize::new(state.done_segments()));
     // Progress restarts from the bytes already on disk, not from zero.
@@ -3296,10 +3949,28 @@ pub async fn download_hls_resumable(
             Ok(outcome) => break outcome,
             Err(error) if is_auth_error(&error) && refreshes < MAX_SEGMENT_URL_REFRESHES => {
                 refreshes += 1;
-                let fresh = resolve_hls_plan(playlist_url, selection, session).await
+                let fresh = resolve_hls_plan(playlist_url, selection, session, &rate_limiter).await
                     .with_context(|| "Could not refresh the HLS playlist after the signed segment URLs expired")?;
                 if !state.matches_plan(&fresh) {
                     return Err(anyhow!("The HLS playlist changed while downloading (its segment list no longer matches the started download); restart the download"));
+                }
+                // Same init proof as resume: the refreshed init may
+                // differ only in its query while serving different
+                // bytes, and the finished fragments must not
+                // assemble against it.
+                let init_matches = hls_saved_track_init_matches_fresh(
+                    &client, session, &work_dir, false,
+                    state.video_init.as_ref(), &state.video_segments,
+                    &state.video_done, state.video_init_done,
+                    fresh.video_init.as_ref(), &rate_limiter,
+                ).await && hls_saved_track_init_matches_fresh(
+                    &client, session, &work_dir, true,
+                    state.audio_init.as_ref(), &state.audio_segments,
+                    &state.audio_done, state.audio_init_done,
+                    fresh.audio_init.as_ref(), &rate_limiter,
+                ).await;
+                if !init_matches {
+                    return Err(anyhow!("The HLS playlist changed while downloading (its initialization segment no longer matches the started download); restart the download"));
                 }
                 state.video_init = fresh.video_init;
                 state.video_segments = fresh.video_segments;
@@ -3371,8 +4042,9 @@ pub async fn hls_output_extension(
     playlist_url: &str,
     selection: &HlsSelection,
     session: Option<&SessionHeaders>,
+    rate_limiter: &Arc<GlobalRateLimiter>,
 ) -> Result<String> {
-    let plan = resolve_hls_plan(playlist_url, selection, session).await?;
+    let plan = resolve_hls_plan(playlist_url, selection, session, rate_limiter).await?;
     Ok(plan.extension)
 }
 
@@ -3387,7 +4059,7 @@ pub async fn download_hls(
     // Resolve the plan first so the reserved target gets the right
     // extension (mp4 when an EXT-X-MAP init segment is present, ts
     // otherwise); the resumable call re-resolves the same small playlist.
-    let plan = resolve_hls_plan(playlist_url, selection, session).await?;
+    let plan = resolve_hls_plan(playlist_url, selection, session, &rate_limiter).await?;
     let out_dir = default_download_dir();
     fs::create_dir_all(&out_dir).await?;
     let safe = safe_filename(filename, "video");
@@ -3508,7 +4180,15 @@ pub async fn download_hls_live(
 ) -> Result<DownloadOutcome> {
     let client = client()?;
     let key_cache = HlsKeyCache::default();
-    let media_url = resolve_hls_live_media_url(playlist_url, selection, session).await?;
+    let media_url = match resolve_hls_live_media_url(playlist_url, selection, session).await {
+        Ok(media_url) => media_url,
+        Err(error) => {
+            // Nothing was recorded; the reserved target goes with
+            // the failure instead of staying as an empty file.
+            let _ = fs::remove_file(target).await;
+            return Err(error);
+        }
+    };
     // The target is the recording itself: create it once, append every
     // segment in order. The desktop reserves a unique path beforehand.
     let mut output = fs::OpenOptions::new().create(true).write(true).truncate(true).open(target).await?;
@@ -3536,8 +4216,25 @@ pub async fn download_hls_live(
         // The media playlist itself may redirect on a later poll (a
         // re-issued signed URL), so resolve each poll's segments
         // against that poll's final URL, not the first one.
-        let (body, poll_base) = fetch_text_with_url(&client, &media_url, session).await?;
-        let parsed = parse_hls_live_media_playlist(&body, &poll_base)?;
+        let (body, parsed) = match async {
+            let (body, poll_base) = fetch_text_with_url(&client, &media_url, session).await?;
+            let parsed = parse_hls_live_media_playlist(&body, &poll_base)?;
+            Ok::<_, anyhow::Error>((body, parsed))
+        }.await {
+            Ok(poll) => poll,
+            Err(error) => {
+                // A playlist that cannot be fetched or parsed (a
+                // bare EXT-X-MAP, say) before anything was recorded
+                // leaves no empty target behind; a partial
+                // recording is kept as it stands.
+                let _ = fs::remove_file(&segment_temp).await;
+                if recorded == 0 {
+                    drop(output);
+                    let _ = fs::remove_file(target).await;
+                }
+                return Err(error);
+            }
+        };
         // fMP4 live cannot be appended into a playable file: refuse
         // honestly instead of writing fragments that never play. The
         // refusal happens before any segment is appended (on the first
@@ -3580,7 +4277,7 @@ pub async fn download_hls_live(
             }
             attempted_this_poll += 1;
             let sequence = parsed.media_sequence + index as u64;
-            match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await {
+            match fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache, false).await {
                 Ok(bytes) => {
                     {
                         let mut input = fs::File::open(&segment_temp).await?;
@@ -3618,6 +4315,14 @@ pub async fn download_hls_live(
                         continue;
                     }
                     let _ = fs::remove_file(&segment_temp).await;
+                    // Nothing recorded yet: the target is still the
+                    // empty reservation, so it goes with the failure
+                    // instead of staying behind as a 0-byte recording.
+                    // A partial recording is kept as it stands.
+                    if recorded == 0 {
+                        drop(output);
+                        let _ = fs::remove_file(target).await;
+                    }
                     return Err(error);
                 }
             }
@@ -3719,7 +4424,7 @@ pub async fn download_hls_subtitles(
     let mut first = true;
     let result = async {
         for segment in &parsed.segments {
-            let _bytes = fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache).await?;
+            let _bytes = fetch_hls_segment(&client, segment, session, &segment_temp, &rate_limiter, &key_cache, true).await?;
             let bytes = fs::read(&segment_temp).await?;
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
             // A UTF-8 byte-order mark at the start of a fragment is
@@ -5089,6 +5794,7 @@ mod tests {
         unsupported_hls_master_reason, unsupported_hls_reason, attr, client,
         dash_mux_extension, fetch_dash_range_bytes, live_window_skip,
         parse_hls_audio_renditions, select_hls_audio_rendition, DashCheckpointTrack,
+        ensure_hls_track_init_is_exact, hls_track_init,
         DashJobState, DownloadControl, DownloadOutcome, partial_download_metadata_path,
         SessionHeaders, DEFAULT_RESUMABLE_CONNECTIONS, find_unique_by_identity, url_identity,
     };
@@ -5782,13 +6488,70 @@ mod tests {
         let base = Url::parse("https://cdn.example.test/hls/").unwrap();
         let parsed = parse_hls_media_playlist(playlist, &base).unwrap();
         assert_eq!(parsed.segments.len(), 2);
-        // The playlist-level init stays the first MAP (what precedes
-        // segment 0); each segment remembers the MAP in force for it.
+        // The playlist-level init stays the first MAP; each segment
+        // remembers the MAP in force for it.
         assert_eq!(parsed.init.as_ref().unwrap().url, "https://cdn.example.test/hls/init1.mp4");
         assert_eq!(parsed.segments[0].init.as_ref().unwrap().url, "https://cdn.example.test/hls/init1.mp4");
         assert!(!parsed.segments[0].discontinuity);
         assert_eq!(parsed.segments[1].init.as_ref().unwrap().url, "https://cdn.example.test/hls/init2.mp4");
         assert!(parsed.segments[1].discontinuity);
+    }
+
+    #[test]
+    fn hls_track_with_changed_init_is_refused() {
+        let base = Url::parse("https://cdn.example.test/hls/media.m3u8").unwrap();
+        let check = |playlist: &str| {
+            let parsed = parse_hls_media_playlist(playlist, &base).unwrap();
+            let init = hls_track_init(&parsed.segments);
+            ensure_hls_track_init_is_exact(init.as_ref(), &parsed.segments)
+        };
+        // A different init after a discontinuity cannot assemble
+        // into one playable file.
+        let changed = "#EXTM3U\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        let error = check(changed).unwrap_err();
+        assert!(error.to_string().contains("changes its initialization segment"), "{error}");
+        // The same init repeated after a discontinuity is one track.
+        let repeated = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        assert!(check(repeated).is_ok());
+        // Plain segments followed by fMP4 segments are two setups.
+        let mixed = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        assert!(check(mixed).is_err());
+        // A MAP replaced before the first segment never applies:
+        // the track init is the second one and the track is whole.
+        let replaced = "#EXTM3U\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+        let parsed = parse_hls_media_playlist(replaced, &base).unwrap();
+        assert_eq!(hls_track_init(&parsed.segments).unwrap().url, "https://cdn.example.test/hls/init2.mp4");
+        assert!(check(replaced).is_ok());
+        // A trailing MAP after plain segments applies to nothing.
+        let trailing = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-ENDLIST\n";
+        let parsed = parse_hls_media_playlist(trailing, &base).unwrap();
+        assert!(hls_track_init(&parsed.segments).is_none());
+        assert!(check(trailing).is_ok());
+        // A query-only repeat MAP is not the exact track init:
+        // inspect and the plan byte-compare the two inits to decide
+        // it, and assembly refuses the unverified form.
+        let rotated = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?period=1\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?period=2\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        assert!(check(rotated).is_err());
+    }
+
+    #[test]
+    fn hls_map_without_a_usable_uri_is_a_parse_error() {
+        // RFC 8216 requires a URI on every MAP. A present but
+        // unusable MAP must fail plainly instead of silently
+        // keeping the previous init in force.
+        let base = Url::parse("https://cdn.example.test/hls/media.m3u8").unwrap();
+        for playlist in [
+            "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP\n#EXTINF:4,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n",
+        ] {
+            let error = match parse_hls_media_playlist(playlist, &base) {
+                Ok(_) => panic!("a malformed MAP must not parse"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("EXT-X-MAP"), "{error}");
+        }
     }
 
     #[test]
@@ -7497,18 +8260,27 @@ mod tests {
         assert!(parse_hls_media_playlist(&vod, &base).is_ok(), "the same playlist with ENDLIST is VOD");
     }
 
-    #[test]
-    fn hls_single_variant_labels_live_ts_and_refuses_live_fmp4() {
+    #[tokio::test]
+    async fn hls_single_variant_labels_live_ts_and_refuses_live_fmp4() {
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
         let live_ts = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\nseg0.ts\n";
-        let variant = hls_single_variant("https://cdn.example.test/live.m3u8", live_ts);
+        let variant = hls_single_variant("https://cdn.example.test/live.m3u8", live_ts, None, &rate_limiter).await;
         assert_eq!(variant.is_live, Some(true));
         assert_eq!(variant.quality, "Live");
         assert!(variant.downloadable, "live TS records as it streams");
         assert!(variant.note.as_deref().unwrap().contains("records the stream"));
         let live_fmp4 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg0.m4s\n";
-        let variant = hls_single_variant("https://cdn.example.test/live.m3u8", live_fmp4);
+        let variant = hls_single_variant("https://cdn.example.test/live.m3u8", live_fmp4, None, &rate_limiter).await;
         assert_eq!(variant.is_live, Some(true));
         assert!(!variant.downloadable, "live fMP4 cannot be appended into a playable file");
+        assert!(variant.note.as_deref().unwrap().contains("can't be recorded yet"));
+        // A bare MAP tag is still a MAP: the parser rejects it for
+        // having no URI, so inspect must not offer it as a TS
+        // recording either.
+        let live_bare_map = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP\n#EXTINF:6.0,\nseg0.m4s\n";
+        let variant = hls_single_variant("https://cdn.example.test/live.m3u8", live_bare_map, None, &rate_limiter).await;
+        assert_eq!(variant.is_live, Some(true));
+        assert!(!variant.downloadable, "a bare live MAP is not a TS recording");
         assert!(variant.note.as_deref().unwrap().contains("can't be recorded yet"));
     }
 
@@ -7547,6 +8319,7 @@ mod tests {
 mod hls_download_tests {
     use super::{
         download_hls_live, download_hls_resumable, download_hls_subtitles, ffmpeg_available, hidden_command, hls_output_extension, hls_work_dir,
+        hls_content_type_is_html, hls_segment_head_is_error_page, hls_segment_head_looks_like_media,
         inspect_video, partial_download_metadata_path, validate_hls_content_range,
         DownloadControl, DownloadOutcome, GlobalRateLimiter, HlsSelection, SessionHeaders,
         DEFAULT_RESUMABLE_CONNECTIONS,
@@ -7578,6 +8351,8 @@ mod hls_download_tests {
         /// Paths for which the server answers with this Content-Range
         /// header value instead of the correct one.
         content_range_overrides: Arc<Mutex<HashMap<String, String>>>,
+        /// Paths served with this Content-Type header instead of none.
+        content_types: Arc<Mutex<HashMap<String, String>>>,
         /// When set, every request must carry exactly this Cookie
         /// header value or the server answers 403 (exercises the
         /// session handoff: playlist + segment fetches all need it).
@@ -7764,7 +8539,7 @@ mod hls_download_tests {
         let range_206 = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let routes = Arc::new(routes);
-        let HlsServerOptions { fail_from_index, ignore_range_paths, content_range_overrides, require_cookie, in_flight, barrier } = options;
+        let HlsServerOptions { fail_from_index, ignore_range_paths, content_range_overrides, content_types, require_cookie, in_flight, barrier } = options;
         let routes = Arc::new(routes);
         let thread_counts = counts.clone();
         let thread_range = range_206.clone();
@@ -7788,6 +8563,7 @@ mod hls_download_tests {
                 let fail_from_index = fail_from_index.clone();
                 let ignore_range_paths = ignore_range_paths.clone();
                 let content_range_overrides = content_range_overrides.clone();
+                let content_types = content_types.clone();
                 let require_cookie = require_cookie.clone();
                 let in_flight = in_flight.clone();
                 let barrier = barrier.clone();
@@ -7855,7 +8631,10 @@ mod hls_download_tests {
                             return;
                         }
                     }
-                    let Some(body) = routes.get(&path_only) else {
+                    // A route keyed with its query wins over the bare
+                    // path, so one path can serve different bytes per
+                    // query (an init whose period changes).
+                    let Some(body) = routes.get(&path).or_else(|| routes.get(&path_only)) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
@@ -7876,16 +8655,18 @@ mod hls_download_tests {
                     };
                     if is_range { range_206.fetch_add(1, Ordering::Relaxed); }
                     let content_range = content_range_overrides.lock().unwrap().get(&path_only).cloned();
-                    let headers = match content_range {
-                        Some(value) => format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Range: {value}\r\nConnection: keep-alive\r\n\r\n",
-                            payload.len()
-                        ),
-                        None => format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
-                            payload.len()
-                        ),
-                    };
+                    let content_type = content_types.lock().unwrap().get(&path_only).cloned();
+                    let mut headers = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
+                        payload.len()
+                    );
+                    if let Some(value) = content_range {
+                        headers.push_str(&format!("Content-Range: {value}\r\n"));
+                    }
+                    if let Some(value) = content_type {
+                        headers.push_str(&format!("Content-Type: {value}\r\n"));
+                    }
+                    headers.push_str("Connection: keep-alive\r\n\r\n");
                     if stream.write_all(headers.as_bytes()).is_err() { return; }
                     for chunk in payload.chunks(1024) {
                         if stream.write_all(chunk).is_err() { return; }
@@ -7965,11 +8746,31 @@ mod hls_download_tests {
         }
     }
 
+    /// A fake TS segment: filled with the segment index, with a sync
+    /// byte at every 188-byte packet boundary, so it passes the
+    /// segment content check like a real segment would.
+    fn ts_segment(index: usize, size: usize) -> Vec<u8> {
+        let mut body = vec![(index % 251) as u8; size];
+        for offset in (0..size).step_by(188) {
+            body[offset] = 0x47;
+        }
+        body
+    }
+
+    /// A fake fMP4 media segment: one moof box carrying the label.
+    fn mp4_segment(label: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&((8 + label.len()) as u32).to_be_bytes());
+        body.extend_from_slice(b"moof");
+        body.extend_from_slice(label.as_bytes());
+        body
+    }
+
     fn segment_routes(count: usize, size: usize) -> (HashMap<String, Vec<u8>>, Vec<Vec<u8>>) {
         let mut routes = HashMap::new();
         let mut bodies = Vec::new();
         for index in 0..count {
-            let body = vec![(index % 251) as u8; size];
+            let body = ts_segment(index, size);
             routes.insert(format!("/seg{index}.ts"), body.clone());
             bodies.push(body);
         }
@@ -8088,8 +8889,8 @@ mod hls_download_tests {
         routes.insert("/fmp4.m3u8".into(), fmp4_media_playlist("init.mp4", &["seg0.m4s".to_string(), "seg1.m4s".to_string()]).into_bytes());
         let (base, _counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
-        assert_eq!(hls_output_extension(&format!("{base}/ts.m3u8"), &HlsSelection::none(), None).await.unwrap(), "ts");
-        assert_eq!(hls_output_extension(&format!("{base}/fmp4.m3u8"), &HlsSelection::none(), None).await.unwrap(), "mp4");
+        assert_eq!(hls_output_extension(&format!("{base}/ts.m3u8"), &HlsSelection::none(), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap(), "ts");
+        assert_eq!(hls_output_extension(&format!("{base}/fmp4.m3u8"), &HlsSelection::none(), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap(), "mp4");
         stop_server(shutdown, server);
     }
 
@@ -8107,10 +8908,10 @@ mod hls_download_tests {
         routes.insert("/fmp4.m3u8".into(), fmp4_media_playlist("init.mp4", &["seg0.m4s".to_string(), "seg1.m4s".to_string()]).into_bytes());
         let (base, _counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
-        let ts = hls_output_extension(&format!("{base}/ts.m3u8"), &HlsSelection::none(), None).await.unwrap();
+        let ts = hls_output_extension(&format!("{base}/ts.m3u8"), &HlsSelection::none(), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert_eq!(with_extension("Big Buck Bunny", &ts), "Big Buck Bunny.ts");
         assert_eq!(with_extension("clip.mp4", &ts), "clip.ts");
-        let mp4 = hls_output_extension(&format!("{base}/fmp4.m3u8"), &HlsSelection::none(), None).await.unwrap();
+        let mp4 = hls_output_extension(&format!("{base}/fmp4.m3u8"), &HlsSelection::none(), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert_eq!(with_extension("Big Buck Bunny", &mp4), "Big Buck Bunny.mp4");
         assert_eq!(with_extension("my.video", &mp4), "my.video.mp4");
         stop_server(shutdown, server);
@@ -8236,17 +9037,17 @@ mod hls_download_tests {
             origin: SessionHeaders::origin_of(&format!("{base}/media.m3u8")),
         };
         // Manifest fetch without the session: the login label, not "HTTP 403".
-        let error = inspect_video(&format!("{base}/media.m3u8"), None).await.unwrap_err();
+        let error = inspect_video(&format!("{base}/media.m3u8"), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert_eq!(error.to_string(), AUTH_REQUIRED_MESSAGE);
         // Extensionless probe without the session: the same label.
-        let error = inspect_video(&format!("{base}/clip"), None).await.unwrap_err();
+        let error = inspect_video(&format!("{base}/clip"), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert_eq!(error.to_string(), AUTH_REQUIRED_MESSAGE);
         // With the session the manifest path works; the extensionless
         // probe gets past auth too (it then fails only because the
         // fixture sends no media Content-Type).
-        let variants = inspect_video(&format!("{base}/media.m3u8"), Some(&session)).await.unwrap();
+        let variants = inspect_video(&format!("{base}/media.m3u8"), Some(&session), &Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert!(!variants.is_empty());
-        let error = inspect_video(&format!("{base}/clip"), Some(&session)).await.unwrap_err();
+        let error = inspect_video(&format!("{base}/clip"), Some(&session), &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert!(error.to_string().contains("webpage"), "probe passed auth, failed on content type: {error}");
         stop_server(shutdown, server);
     }
@@ -8432,6 +9233,284 @@ mod hls_download_tests {
         assert!(validate_hls_content_range("bytes 0-99", 0, 99).is_err());
     }
 
+    #[test]
+    fn hls_segment_head_sniff_accepts_media_and_rejects_error_pages() {
+        // TS: one packet, and two packets with the second sync byte.
+        assert!(hls_segment_head_looks_like_media(&ts_segment(0, 188), 188));
+        assert!(hls_segment_head_looks_like_media(&ts_segment(0, 376), 376));
+        // A short body starting with the sync byte is not a packet.
+        assert!(!hls_segment_head_looks_like_media(b"Gateway Timeout", 15));
+        // fMP4 init and media boxes, including a small fragment.
+        let mut init = Vec::new();
+        init.extend_from_slice(&24_u32.to_be_bytes());
+        init.extend_from_slice(b"ftypisomiso2");
+        init.extend_from_slice(&[0_u8; 8]);
+        assert!(hls_segment_head_looks_like_media(&init, init.len() as u64));
+        let fragment = mp4_segment("x");
+        assert!(hls_segment_head_looks_like_media(&fragment, fragment.len() as u64));
+        // Small packed-audio and subtitle segments pass on magic alone.
+        assert!(hls_segment_head_looks_like_media(&[0xff, 0xf1, 0x50, 0x80], 4));
+        assert!(hls_segment_head_looks_like_media(b"WEBVTT\n\n", 8));
+        // Error-page shapes match no container.
+        for body in [
+            &b"<!DOCTYPE html><html><body>Sign in</body></html>"[..],
+            b"<html><head><title>403</title></head></html>",
+            b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>",
+            b"{\"error\":\"access denied\"}",
+            b"Access Denied",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n",
+        ] {
+            assert!(!hls_segment_head_looks_like_media(body, body.len() as u64),
+                "error page accepted as media: {:?}", String::from_utf8_lossy(body));
+        }
+        assert!(hls_segment_head_is_error_page(b"  \n<!DOCTYPE html>"));
+        assert!(hls_segment_head_is_error_page(b"{\"error\":1}"));
+        assert!(hls_segment_head_is_error_page(b"#EXTM3U\n"));
+        assert!(!hls_segment_head_is_error_page(b"WEBVTT\n"));
+        assert!(hls_content_type_is_html(Some("text/html; charset=utf-8")));
+        assert!(hls_content_type_is_html(Some("application/xhtml+xml")));
+        assert!(!hls_content_type_is_html(Some("video/mp2t")));
+        assert!(!hls_content_type_is_html(None));
+    }
+
+    #[tokio::test]
+    async fn hls_empty_segment_fails_instead_of_completing() {
+        let (mut routes, _bodies) = segment_routes(3, 4096);
+        routes.insert("/seg1.ts".into(), Vec::new());
+        routes.insert("/media.m3u8".into(), media_playlist(3).into_bytes());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-empty-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable_with_connections(&format!("{base}/media.m3u8"), &target, control_rx, 1).await;
+        let error = result.expect_err("an empty segment must fail the download");
+        assert!(error.to_string().contains("empty HLS segment"), "got: {error}");
+        // The checkpoint keeps the finished segment for resume, the
+        // empty segment is not on disk as finished, and the next
+        // segment was never fetched.
+        assert!(tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        assert!(!hls_work_dir(&target).join("video-000001").exists());
+        assert_eq!(counts.lock().unwrap().get("/seg2.ts"), None);
+        assert!(tokio::fs::read(&target).await.unwrap().is_empty());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_html_segment_fails_instead_of_completing() {
+        let (mut routes, _bodies) = segment_routes(3, 4096);
+        routes.insert("/seg1.ts".into(), b"<!DOCTYPE html><html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/media.m3u8".into(), media_playlist(3).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-seg-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable_with_connections(&format!("{base}/media.m3u8"), &target, control_rx, 1).await;
+        let error = result.expect_err("an HTML segment must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        assert!(tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        assert!(!hls_work_dir(&target).join("video-000001").exists());
+        assert!(tokio::fs::read(&target).await.unwrap().is_empty());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_html_init_segment_fails_instead_of_completing() {
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), b"<html><body>Consent required</body></html>".to_vec());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/media.m3u8".into(), fmp4_media_playlist("init.mp4", &["seg0.m4s".to_string()]).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-init-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await;
+        let error = result.expect_err("an HTML init segment must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        assert!(!hls_work_dir(&target).join("video-init").exists());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_byterange_html_error_page_is_rejected_by_content_type() {
+        // The window starts mid-resource, so the slice itself carries
+        // no markup head; the HTML content type is what gives the
+        // error page away.
+        let mut resource = b"<html><body>Access denied. ".to_vec();
+        resource.resize(300, b'x');
+        let mut routes = HashMap::new();
+        routes.insert("/part.bin".into(), resource);
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-BYTERANGE:100@200\npart.bin\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let options = HlsServerOptions {
+            content_types: Arc::new(Mutex::new(HashMap::from([
+                ("/part.bin".to_string(), "text/html; charset=utf-8".to_string()),
+            ]))),
+            ..Default::default()
+        };
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, options);
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-range-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let result = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await;
+        let error = result.expect_err("an HTML byte-range window must fail the download");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_media_mislabelled_as_html_still_downloads() {
+        // Some servers label real segments text/html; the body, not
+        // the label, decides.
+        let (mut routes, bodies) = segment_routes(2, 4096);
+        routes.insert("/media.m3u8".into(), media_playlist(2).into_bytes());
+        let options = HlsServerOptions {
+            content_types: Arc::new(Mutex::new(HashMap::from([
+                ("/seg0.ts".to_string(), "text/html".to_string()),
+                ("/seg1.ts".to_string(), "text/html".to_string()),
+            ]))),
+            ..Default::default()
+        };
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, options);
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-html-ct-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies.concat());
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_resume_refetches_empty_and_html_done_segments() {
+        // Pause with several segments done, then damage two done
+        // files the way a run without segment validation could have
+        // saved them: one HTML error page, one empty. Resume must
+        // fetch those two again and trust the rest.
+        let (mut routes, bodies) = segment_routes(24, 8192);
+        routes.insert("/media.m3u8".into(), media_playlist(24).into_bytes());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::from_millis(20), HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-resume-bad-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let url = format!("{base}/media.m3u8");
+        let (control_tx, control_rx) = fresh_control();
+        let task_target = target.clone();
+        let task_url = url.clone();
+        let task = tokio::spawn(async move {
+            run_resumable_with_connections(&task_url, &task_target, control_rx, 2).await
+        });
+        wait_for_checkpoint_progress(&target, 3).await;
+        control_tx.send(DownloadControl::Paused).unwrap();
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        drop(control_tx);
+        // The done set as the paused checkpoint recorded it.
+        let meta = tokio::fs::read(partial_download_metadata_path(&target)).await.unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
+        let done: Vec<usize> = meta["video_done"].as_array().unwrap().iter()
+            .map(|value| value.as_u64().unwrap() as usize).collect();
+        assert!(done.len() >= 3, "need at least three done segments, got {done:?}");
+        let work_dir = hls_work_dir(&target);
+        tokio::fs::write(work_dir.join(format!("video-{:06}", done[0])),
+            b"<!DOCTYPE html><html><body>Sign in</body></html>").await.unwrap();
+        tokio::fs::write(work_dir.join(format!("video-{:06}", done[1])), b"").await.unwrap();
+        let counts_after_pause = counts.lock().unwrap().clone();
+
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&url, &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies.concat());
+        let counts_after_resume = counts.lock().unwrap().clone();
+        for index in &done[..2] {
+            let key = format!("/seg{index}.ts");
+            assert_eq!(
+                counts_after_resume.get(&key).copied().unwrap_or(0),
+                counts_after_pause.get(&key).copied().unwrap_or(0) + 1,
+                "damaged done segment {index} must be fetched exactly once more");
+        }
+        for index in &done[2..] {
+            let key = format!("/seg{index}.ts");
+            assert_eq!(counts_after_resume.get(&key), counts_after_pause.get(&key),
+                "undamaged done segment {index} must not be re-requested");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_live_html_segment_fails_and_is_not_appended() {
+        let (mut routes, bodies) = segment_routes(2, 4096);
+        routes.insert("/seg1.ts".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/live.m3u8".into(), media_playlist(2).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let result = download_hls_live(&format!("{base}/live.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await;
+        let error = result.expect_err("an HTML live segment must fail the recording");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        // The partial recording holds only the real first segment.
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), bodies[0]);
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_live_first_segment_html_leaves_no_target() {
+        let mut routes = HashMap::new();
+        routes.insert("/seg0.ts".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        routes.insert("/live.m3u8".into(), media_playlist(1).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-html-first-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let result = download_hls_live(&format!("{base}/live.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await;
+        assert!(result.is_err(), "an HTML first live segment must fail the recording");
+        assert!(!target.exists(), "nothing recorded, so no empty target file stays behind");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_subtitle_html_segment_fails() {
+        let mut routes = HashMap::new();
+        routes.insert("/subs.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nsub0.vtt\n#EXTINF:10.0,\nsub1.vtt\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
+        routes.insert("/sub0.vtt".into(), b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n".to_vec());
+        routes.insert("/sub1.vtt".into(), b"<html><body>Please sign in</body></html>".to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-subs-html-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("subs.vtt")).await.unwrap();
+        let result = download_hls_subtitles(&format!("{base}/subs.m3u8"), &target, None, Arc::new(GlobalRateLimiter::new())).await;
+        let error = result.expect_err("an HTML subtitle segment must fail");
+        assert!(error.to_string().contains("error page instead of an HLS segment"), "got: {error}");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
     #[tokio::test]
     async fn hls_fmp4_playlist_produces_init_first_mp4_file() {
         // Minimal fake ftyp box: 24-byte size, "ftyp", "isom", "iso2".
@@ -8443,7 +9522,7 @@ mod hls_download_tests {
         routes.insert("/init.mp4".into(), init.clone());
         let mut segments = Vec::new();
         for index in 0..3 {
-            let body = format!("moof-mdat-segment-{index}").into_bytes();
+            let body = mp4_segment(&format!("segment-{index}"));
             routes.insert(format!("/seg{index}.m4s"), body.clone());
             segments.push(body);
         }
@@ -8515,7 +9594,7 @@ mod hls_download_tests {
         resource.extend_from_slice(b"trailing-media-bytes-not-part-of-init");
         let mut routes = HashMap::new();
         routes.insert("/media.bin".into(), resource.clone());
-        routes.insert("/seg0.m4s".into(), b"moof-mdat-0".to_vec());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
         let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"media.bin\",BYTERANGE=\"24@0\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
         routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
         let (base, _counts, range_206, shutdown, server) =
@@ -8528,9 +9607,586 @@ mod hls_download_tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = resource[..24].to_vec();
-        expected.extend_from_slice(b"moof-mdat-0");
+        expected.extend_from_slice(&mp4_segment("segment-0"));
         assert_eq!(bytes, expected);
         assert!(range_206.load(Ordering::Relaxed) >= 1, "expected the init range request to be answered with 206");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_changed_init_fails_before_fetching_segments() {
+        // The init changes after a discontinuity: the later
+        // fragments belong to a setup that cannot ride in the same
+        // file, so the download refuses plainly instead of
+        // completing with an unplayable tail. Both inits are
+        // fetched for the byte comparison; no media segment is.
+        let mut routes = HashMap::new();
+        routes.insert("/init1.mp4".into(), mp4_segment("init-1"));
+        routes.insert("/init2.mp4".into(), mp4_segment("init-2"));
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-change-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("changes its initialization segment"), "{error}");
+        // The reservation is untouched and no resume state exists:
+        // nothing was assembled or marked complete.
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        assert!(!tokio::fs::try_exists(hls_work_dir(&target)).await.unwrap());
+        assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        let counts = counts.lock().unwrap().clone();
+        assert_eq!(counts.get("/media.m3u8"), Some(&1));
+        assert_eq!(counts.get("/init1.mp4"), Some(&1));
+        assert_eq!(counts.get("/init2.mp4"), Some(&1));
+        for path in ["/seg0.m4s", "/seg1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_separate_audio_changed_init_fails_before_fetching_segments() {
+        // The video track is a plain single-init track; the audio
+        // track changes init partway through. The plan refuses
+        // before either track downloads, so the mux step never
+        // receives a corrupt audio file.
+        let mut routes = HashMap::new();
+        routes.insert("/v-init.mp4".into(), mp4_segment("video-init"));
+        routes.insert("/v0.m4s".into(), mp4_segment("video-0"));
+        routes.insert("/a-init1.mp4".into(), mp4_segment("audio-init-1"));
+        routes.insert("/a-init2.mp4".into(), mp4_segment("audio-init-2"));
+        routes.insert("/a0.m4s".into(), mp4_segment("audio-0"));
+        routes.insert("/a1.m4s".into(), mp4_segment("audio-1"));
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        let audio = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"a-init1.mp4\"\n#EXTINF:10.0,\na0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a-init2.mp4\"\n#EXTINF:10.0,\na1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio.m3u8".into(), audio.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-audio-init-change-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/master.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("changes its initialization segment"), "{error}");
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        let counts = counts.lock().unwrap().clone();
+        // Only the two audio inits are fetched, for the byte
+        // comparison; no media segment of either track is.
+        assert_eq!(counts.get("/a-init1.mp4"), Some(&1));
+        assert_eq!(counts.get("/a-init2.mp4"), Some(&1));
+        for path in ["/v-init.mp4", "/v0.m4s", "/a0.m4s", "/a1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_repeated_same_init_after_discontinuity_completes() {
+        // Repeating the same MAP is the common discontinuity shape
+        // and stays one track: one init fetch, init first, then
+        // both fragments in order.
+        let init = mp4_segment("init");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), init.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-repeat-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        assert_eq!(counts.lock().unwrap().get("/init.mp4"), Some(&1));
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_query_only_init_change_with_different_bytes_is_refused() {
+        // The repeat MAP differs only in its query, so init
+        // identity matches, but the later init serves different
+        // bytes. The plan byte-compares and refuses plainly; the
+        // tail must not complete against the first moov.
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4?period=1".into(), mp4_segment("init-period-1"));
+        routes.insert("/init.mp4?period=2".into(), mp4_segment("init-period-2"));
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?period=1\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?period=2\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-query-change-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("changes its initialization segment"), "{error}");
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        assert!(!tokio::fs::try_exists(hls_work_dir(&target)).await.unwrap());
+        assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        let counts = counts.lock().unwrap().clone();
+        assert_eq!(counts.get("/init.mp4"), Some(&2), "both inits are fetched for the comparison");
+        for path in ["/seg0.m4s", "/seg1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_init_query_rotation_with_identical_bytes_completes() {
+        // A re-signed repeat MAP serving the same init bytes is one
+        // track, and so is the same init served from a second path.
+        // Both complete with the first init written once.
+        let init = mp4_segment("init");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), init.clone());
+        routes.insert("/init-copy.mp4".into(), init.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let rotated = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?sig=aaa\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?sig=bbb\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/rotated.m3u8".into(), rotated.as_bytes().to_vec());
+        let second_path = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-copy.mp4\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/second-path.m3u8".into(), second_path.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-rotation-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let mut expected = init;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        for (playlist, name) in [("rotated.m3u8", "rotated.mp4"), ("second-path.m3u8", "second.mp4")] {
+            let target = reserve_download_path(&directory.join(name)).await.unwrap();
+            let (_control_tx, control_rx) = fresh_control();
+            let outcome = run_resumable(&format!("{base}/{playlist}"), &target, control_rx).await.unwrap();
+            assert_eq!(outcome, DownloadOutcome::Completed);
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_malformed_map_fails_before_fetching_segments() {
+        // A MAP with no URI after a valid one must not silently
+        // keep the first init in force for the tail.
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4".into(), mp4_segment("init"));
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:BYTERANGE=\"100@0\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/media.m3u8".into(), playlist.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-malformed-map-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let error = run_resumable(&format!("{base}/media.m3u8"), &target, control_rx).await.unwrap_err();
+        assert!(error.to_string().contains("EXT-X-MAP"), "{error}");
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), 0);
+        let counts = counts.lock().unwrap().clone();
+        for path in ["/init.mp4", "/seg0.m4s", "/seg1.m4s"] {
+            assert!(!counts.contains_key(path), "expected no request for {path}");
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_resume_with_query_changed_init_restarts_or_reuses_by_bytes() {
+        // A checkpoint finished the init and first segment under
+        // init.mp4?period=1. The fresh playlist names period=2,
+        // whose bytes differ: the checkpoint must be discarded and
+        // the download restarts under the fresh init. A period=3
+        // serving the period=1 bytes is a plain rotation and the
+        // finished segment is reused.
+        let init1 = mp4_segment("init-period-1");
+        let init2 = mp4_segment("init-period-2");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4?period=1".into(), init1.clone());
+        routes.insert("/init.mp4?period=2".into(), init2.clone());
+        routes.insert("/init.mp4?period=3".into(), init1.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        routes.insert("/seg1.m4s".into(), mp4_segment("segment-1"));
+        for (name, period) in [("period2.m3u8", 2), ("period3.m3u8", 3)] {
+            let playlist = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?period={period}\"\n#EXTINF:10.0,\nseg0.m4s\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n");
+            routes.insert(format!("/{name}"), playlist.into_bytes());
+        }
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-init-resume-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+
+        let seed_checkpoint = |target: std::path::PathBuf, playlist: String| {
+            let base = base.clone();
+            let init1 = init1.clone();
+            async move {
+                let work_dir = hls_work_dir(&target);
+                tokio::fs::create_dir_all(&work_dir).await.unwrap();
+                tokio::fs::write(work_dir.join("video-init"), &init1).await.unwrap();
+                tokio::fs::write(work_dir.join("video-000000"), mp4_segment("segment-0")).await.unwrap();
+                let segment = |name: &str| serde_json::json!({
+                    "url": format!("{base}/{name}"),
+                    "range": null,
+                    "key": null,
+                    "init": { "url": format!("{base}/init.mp4?period=1"), "range": null, "key": null, "init": null, "discontinuity": false },
+                    "discontinuity": false,
+                });
+                let checkpoint = serde_json::json!({
+                    "version": 1,
+                    "playlist_url": playlist,
+                    "media_url": playlist,
+                    "audio_playlist_url": null,
+                    "session": null,
+                    "extension": "mp4",
+                    "video_init": { "url": format!("{base}/init.mp4?period=1"), "range": null, "key": null, "init": null, "discontinuity": false },
+                    "video_segments": [segment("seg0.m4s"), segment("seg1.m4s")],
+                    "video_init_done": true,
+                    "video_done": [0],
+                    "audio_init": null,
+                    "audio_segments": [],
+                    "audio_init_done": false,
+                    "audio_done": [],
+                    "selected_media_url": null,
+                    "selected_audio_group": null,
+                });
+                tokio::fs::write(
+                    partial_download_metadata_path(&target),
+                    serde_json::to_vec(&checkpoint).unwrap(),
+                ).await.unwrap();
+            }
+        };
+
+        // Different bytes: restart under period=2, seg0 refetched.
+        let target = reserve_download_path(&directory.join("changed.mp4")).await.unwrap();
+        seed_checkpoint(target.clone(), format!("{base}/period2.m3u8")).await;
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/period2.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init2;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        assert_eq!(counts.lock().unwrap().get("/seg0.m4s"), Some(&1), "the finished segment belongs to the old init and is refetched");
+
+        // Identical bytes: reuse, seg0 not fetched again.
+        let target = reserve_download_path(&directory.join("rotated.mp4")).await.unwrap();
+        seed_checkpoint(target.clone(), format!("{base}/period3.m3u8")).await;
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/period3.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init1;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        expected.extend_from_slice(&mp4_segment("segment-1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        assert_eq!(counts.lock().unwrap().get("/seg0.m4s"), Some(&1), "a byte-identical rotation reuses the finished segment");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_refuses_variant_and_audio_row_when_audio_init_changes() {
+        // The video track is whole; the separate audio track
+        // changes init. Neither the variant nor the audio-only row
+        // may be offered for a download the plan would refuse.
+        let mut routes = HashMap::new();
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        routes.insert("/a-init1.mp4".into(), mp4_segment("audio-init-1"));
+        routes.insert("/a-init2.mp4".into(), mp4_segment("audio-init-2"));
+        let audio = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"a-init1.mp4\"\n#EXTINF:10.0,\na0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a-init2.mp4\"\n#EXTINF:10.0,\na1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio.m3u8".into(), audio.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let variants = inspect_video(&format!("{base}/master.m3u8"), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap();
+        assert_eq!(variants.len(), 2);
+        let variant = &variants[0];
+        assert!(!variant.downloadable, "the variant's audio track cannot assemble");
+        let note = variant.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("changes its initialization segment") || note.contains("FFmpeg"),
+            "{note}"
+        );
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(!audio_row.downloadable, "the audio-only row cannot assemble either");
+        assert!(audio_row.note.as_deref().unwrap().contains("changes its initialization segment"));
+        stop_server(shutdown, server);
+    }
+
+
+    #[tokio::test]
+    async fn hls_inspect_byte_compares_repeat_inits_like_the_plan() {
+        // Inspect and the plan must agree both ways. A query-only
+        // repeat MAP serving different bytes is refused here, not
+        // offered and then failed by the plan; a second-path or
+        // range-only repeat serving identical bytes is offered,
+        // not blocked before the plan can prove it. The separate
+        // audio track and its audio-only row follow the same rule.
+        let init = mp4_segment("init");
+        let mut routes = HashMap::new();
+        routes.insert("/init.mp4?period=1".into(), mp4_segment("init-period-1"));
+        routes.insert("/init.mp4?period=2".into(), mp4_segment("init-period-2"));
+        let query = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4?period=1\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4?period=2\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/query.m3u8".into(), query.as_bytes().to_vec());
+        routes.insert("/init.mp4".into(), init.clone());
+        routes.insert("/init-copy.mp4".into(), init.clone());
+        let second_path = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-copy.mp4\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/second-path.m3u8".into(), second_path.as_bytes().to_vec());
+        // The same init bytes at two offsets of one resource: the
+        // repeat MAP differs only in its byte range.
+        let mut resource = init.clone();
+        resource.extend_from_slice(&[0_u8; 12]);
+        resource.extend_from_slice(&init);
+        routes.insert("/media.bin".into(), resource);
+        let range_only = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"media.bin\",BYTERANGE=\"{}@0\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"media.bin\",BYTERANGE=\"{}@24\"\n#EXTINF:10.0,\nseg1.m4s\n#EXT-X-ENDLIST\n", init.len(), init.len());
+        routes.insert("/range-only.m3u8".into(), range_only.into_bytes());
+        // Separate audio whose init changes by query only.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio-query.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master-query.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        routes.insert("/a-init.mp4?period=1".into(), mp4_segment("audio-init-1"));
+        routes.insert("/a-init.mp4?period=2".into(), mp4_segment("audio-init-2"));
+        let audio_query = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"a-init.mp4?period=1\"\n#EXTINF:10.0,\na0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a-init.mp4?period=2\"\n#EXTINF:10.0,\na1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio-query.m3u8".into(), audio_query.as_bytes().to_vec());
+        // Separate audio whose repeat init is a second path with
+        // identical bytes.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio-copy.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master-copy.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/a-init.mp4".into(), init.clone());
+        routes.insert("/a-init-copy.mp4".into(), init);
+        let audio_copy = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"a-init.mp4\"\n#EXTINF:10.0,\na0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"a-init-copy.mp4\"\n#EXTINF:10.0,\na1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio-copy.m3u8".into(), audio_copy.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+
+        let variants = inspect_video(&format!("{base}/query.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "a query-only init change cannot assemble");
+        assert!(variants[0].note.as_deref().unwrap().contains("changes its initialization segment"));
+        for playlist in ["second-path.m3u8", "range-only.m3u8"] {
+            let variants = inspect_video(&format!("{base}/{playlist}"), None, &rate_limiter).await.unwrap();
+            assert_eq!(variants.len(), 1);
+            assert!(variants[0].downloadable, "{playlist} repeats the same init bytes and must be offered");
+        }
+        let variants = inspect_video(&format!("{base}/master-query.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(!variants[0].downloadable, "the variant's audio init changes by query");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(!audio_row.downloadable, "the audio-only row's init changes by query");
+        assert!(audio_row.note.as_deref().unwrap().contains("changes its initialization segment"));
+        let variants = inspect_video(&format!("{base}/master-copy.m3u8"), None, &rate_limiter).await.unwrap();
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(audio_row.downloadable, "identical audio init bytes from a second path must be offered");
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_refuses_malformed_map_byterange() {
+        // A MAP BYTERANGE the parser cannot read fails the plan;
+        // inspect must refuse it too, with the MAP named, instead
+        // of offering a download that cannot start.
+        let mut routes = HashMap::new();
+        for (index, value) in ["abc", "0@0", "10@x", ""].iter().enumerate() {
+            let playlist = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"{value}\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-ENDLIST\n");
+            routes.insert(format!("/bad{index}.m3u8"), playlist.into_bytes());
+        }
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        for index in 0..4 {
+            let variants = inspect_video(&format!("{base}/bad{index}.m3u8"), None, &rate_limiter).await.unwrap();
+            assert_eq!(variants.len(), 1);
+            assert!(!variants[0].downloadable, "bad{index}.m3u8 has a malformed MAP BYTERANGE");
+            let note = variants[0].note.as_deref().unwrap_or_default();
+            assert!(note.contains("EXT-X-MAP") && note.contains("BYTERANGE"), "{note}");
+        }
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_refuses_empty_vod_playlists() {
+        // An empty VOD playlist has no init to verify, so the
+        // init proof passes it, but the download plan refuses it
+        // for having no segments. Inspect must refuse it too, as
+        // a bare playlist, as a master variant, and as a separate
+        // audio track with its audio-only row.
+        let empty = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-ENDLIST\n";
+        let mut routes = HashMap::new();
+        routes.insert("/empty.m3u8".into(), empty.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nempty.m3u8\n";
+        routes.insert("/master-empty.m3u8".into(), master.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"empty.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n";
+        routes.insert("/master-empty-audio.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), fmp4_media_playlist("v-init.mp4", &["v0.m4s".to_string()]).into_bytes());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        let note = "No media segments were found in this HLS playlist";
+
+        let variants = inspect_video(&format!("{base}/empty.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "a bare empty VOD playlist has nothing to download");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+
+        let variants = inspect_video(&format!("{base}/master-empty.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "an empty variant has nothing to download");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+
+        let variants = inspect_video(&format!("{base}/master-empty-audio.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 2);
+        assert!(!variants[0].downloadable, "the variant's audio track is empty");
+        assert_eq!(variants[0].note.as_deref(), Some(note));
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(!audio_row.downloadable, "the audio-only row is empty");
+        assert_eq!(audio_row.note.as_deref(), Some(note));
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_live_bare_map_is_refused_at_inspect_and_recording() {
+        // A bare EXT-X-MAP has no URI and the parser rejects it.
+        // Inspect must not offer the live playlist as a TS
+        // recording, and the recorder must refuse it without
+        // leaving the empty reserved target behind.
+        let mut routes = HashMap::new();
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nlive-bare.m3u8\n";
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        let live_bare = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP\n#EXTINF:6.0,\nseg0.m4s\n";
+        routes.insert("/live-bare.m3u8".into(), live_bare.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        let variants = inspect_video(&format!("{base}/live-bare.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(!variants[0].downloadable, "a bare live MAP is not a TS recording");
+        let variants = inspect_video(&format!("{base}/master.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(!variants[0].downloadable, "a bare live MAP variant is not a TS recording");
+
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-bare-map-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let error = download_hls_live(&format!("{base}/live-bare.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
+        assert!(error.to_string().contains("EXT-X-MAP"), "{error}");
+        assert!(!target.exists(), "a refused bare-MAP recording must not leave an empty target file behind");
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_inspect_marks_live_separate_audio_row() {
+        // The audio-only row of a live master is a live recording
+        // in its own right: it must carry is_live so it routes to
+        // the recorder, not to the VOD plan that refuses it as
+        // live. A live fMP4 audio track refuses like any live
+        // fMP4, and a VOD variant cannot take a live audio track.
+        let mut routes = HashMap::new();
+        let live_video = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\nv0.ts\n";
+        routes.insert("/video-live.m3u8".into(), live_video.as_bytes().to_vec());
+        let live_audio = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\na0.ts\n";
+        routes.insert("/audio-live.m3u8".into(), live_audio.as_bytes().to_vec());
+        let live_audio_fmp4 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"a-init.mp4\"\n#EXTINF:6.0,\na0.m4s\n";
+        routes.insert("/audio-live-fmp4.m3u8".into(), live_audio_fmp4.as_bytes().to_vec());
+        let vod_video = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nv0.ts\n#EXT-X-ENDLIST\n";
+        routes.insert("/video-vod.m3u8".into(), vod_video.as_bytes().to_vec());
+        for (name, video, audio) in [
+            ("master-live.m3u8", "video-live.m3u8", "audio-live.m3u8"),
+            ("master-live-fmp4.m3u8", "video-live.m3u8", "audio-live-fmp4.m3u8"),
+            ("master-mixed.m3u8", "video-vod.m3u8", "audio-live.m3u8"),
+        ] {
+            let master = format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"{audio}\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\n{video}\n");
+            routes.insert(format!("/{name}"), master.into_bytes());
+        }
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+
+        let variants = inspect_video(&format!("{base}/master-live.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(variants[0].downloadable, "the live TS variant records");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert_eq!(audio_row.is_live, Some(true), "the live audio row must be marked live");
+        assert!(audio_row.downloadable, "the live TS audio row records");
+        assert!(audio_row.note.as_deref().unwrap().contains("records the stream"));
+
+        let variants = inspect_video(&format!("{base}/master-live-fmp4.m3u8"), None, &rate_limiter).await.unwrap();
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert_eq!(audio_row.is_live, Some(true));
+        assert!(!audio_row.downloadable, "live fMP4 audio cannot be recorded yet");
+
+        let variants = inspect_video(&format!("{base}/master-mixed.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(!variants[0].downloadable, "a VOD variant cannot mux a live audio track");
+        let note = variants[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("live") || note.contains("FFmpeg"), "{note}");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert_eq!(audio_row.is_live, Some(true));
+        assert!(audio_row.downloadable, "the live audio row still records on its own");
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_map_that_applies_to_no_segment_is_not_written() {
+        // A MAP replaced before the first segment, and a MAP
+        // trailing after plain segments, apply to no media: the
+        // first track assembles with the second init only, the
+        // second stays a plain TS file. Neither unused init is
+        // fetched or written into the output.
+        let init2 = mp4_segment("init-2");
+        let mut routes = HashMap::new();
+        routes.insert("/init1.mp4".into(), mp4_segment("init-1"));
+        routes.insert("/init2.mp4".into(), init2.clone());
+        routes.insert("/seg0.m4s".into(), mp4_segment("segment-0"));
+        let replaced = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert("/replaced.m3u8".into(), replaced.as_bytes().to_vec());
+        let ts = ts_segment(0, 376);
+        routes.insert("/seg0.ts".into(), ts.clone());
+        let trailing = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXT-X-ENDLIST\n";
+        routes.insert("/trailing.m3u8".into(), trailing.as_bytes().to_vec());
+        let (base, counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-unused-map-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+
+        let target = reserve_download_path(&directory.join("movie.mp4")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/replaced.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let mut expected = init2;
+        expected.extend_from_slice(&mp4_segment("segment-0"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+
+        assert_eq!(hls_output_extension(&format!("{base}/trailing.m3u8"), &HlsSelection::none(), None, &Arc::new(GlobalRateLimiter::new())).await.unwrap(), "ts");
+        let target = reserve_download_path(&directory.join("movie.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let outcome = run_resumable(&format!("{base}/trailing.m3u8"), &target, control_rx).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), ts);
+        assert!(!counts.lock().unwrap().contains_key("/init1.mp4"), "the unused init must not be fetched");
         stop_server(shutdown, server);
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
@@ -8572,8 +10228,8 @@ mod hls_download_tests {
             routes.insert("/v-init.mp4".into(), init.clone());
             routes.insert("/a-init.mp4".into(), init);
             for index in 0..2 {
-                routes.insert(format!("/v{index}.m4s"), format!("video-fragment-{index}").into_bytes());
-                routes.insert(format!("/a{index}.m4s"), format!("audio-fragment-{index}").into_bytes());
+                routes.insert(format!("/v{index}.m4s"), mp4_segment(&format!("video-fragment-{index}")));
+                routes.insert(format!("/a{index}.m4s"), mp4_segment(&format!("audio-fragment-{index}")));
             }
             video_segments = vec!["v0.m4s".into(), "v1.m4s".into()];
             audio_segments = vec!["a0.m4s".into(), "a1.m4s".into()];
@@ -8663,7 +10319,10 @@ mod hls_download_tests {
         let mut expected = Vec::new();
         let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n");
         for index in 0..segment_count {
-            let plaintext: Vec<u8> = (0..512).map(|byte| ((index * 37 + byte) % 251) as u8).collect();
+            let mut plaintext: Vec<u8> = (0..512).map(|byte| ((index * 37 + byte) % 251) as u8).collect();
+            for offset in (0..plaintext.len()).step_by(188) {
+                plaintext[offset] = 0x47;
+            }
             expected.extend_from_slice(&plaintext);
             // Default IV for segment `index` is its media sequence
             // number (index) as a 16-byte big-endian integer.
@@ -8755,9 +10414,9 @@ mod hls_download_tests {
             low_segments = vec!["l0.m4s".into(), "l1.m4s".into()];
             audio_segments = vec!["a0.m4s".into(), "a1.m4s".into()];
             for index in 0..2 {
-                routes.insert(format!("/h{index}.m4s"), format!("high-fragment-{index}").into_bytes());
-                routes.insert(format!("/l{index}.m4s"), format!("low-fragment-{index}").into_bytes());
-                routes.insert(format!("/a{index}.m4s"), format!("audio-fragment-{index}").into_bytes());
+                routes.insert(format!("/h{index}.m4s"), mp4_segment(&format!("high-fragment-{index}")));
+                routes.insert(format!("/l{index}.m4s"), mp4_segment(&format!("low-fragment-{index}")));
+                routes.insert(format!("/a{index}.m4s"), mp4_segment(&format!("audio-fragment-{index}")));
             }
         }
         let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"audio-en\"\nlow.m3u8\n";
@@ -8817,7 +10476,7 @@ mod hls_download_tests {
             media_url: Some(format!("{base}/gone.m3u8")),
             audio_group: None,
         };
-        let error = super::resolve_hls_plan(&format!("{base}/master.m3u8"), &selection, None).await.unwrap_err();
+        let error = super::resolve_hls_plan(&format!("{base}/master.m3u8"), &selection, None, &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert!(error.to_string().contains("no longer listed"), "expected the stale-selection error, got: {error}");
         // A stale audio group is the same kind of error, not a silent
         // fall back to a different track.
@@ -8825,7 +10484,7 @@ mod hls_download_tests {
             media_url: Some(format!("{base}/low.m3u8")),
             audio_group: Some("audio-missing".to_string()),
         };
-        let error = super::resolve_hls_plan(&format!("{base}/master.m3u8"), &selection, None).await.unwrap_err();
+        let error = super::resolve_hls_plan(&format!("{base}/master.m3u8"), &selection, None, &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert!(error.to_string().contains("no longer listed"), "expected the stale-audio error, got: {error}");
         stop_server(shutdown, server);
     }
@@ -8919,7 +10578,7 @@ mod hls_download_tests {
                         let latest = epoch.load(Ordering::Relaxed).saturating_sub(1);
                         let valid = !never_valid && token == Some(latest) && latest >= 1;
                         if valid {
-                            let body = vec![(index % 251) as u8; 8192];
+                            let body = ts_segment(index, 8192);
                             let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len()).as_bytes());
                             for chunk in body.chunks(1024) {
                                 if stream.write_all(chunk).is_err() { return; }
@@ -8953,7 +10612,7 @@ mod hls_download_tests {
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = Vec::new();
         for index in 0..segment_count {
-            expected.extend_from_slice(&vec![(index % 251) as u8; 8192]);
+            expected.extend_from_slice(&ts_segment(index, 8192));
         }
         assert_eq!(bytes, expected);
         // Exactly one refresh: the first playlist's token-0 URLs were all
@@ -9037,7 +10696,7 @@ mod hls_download_tests {
         let bytes = tokio::fs::read(&target).await.unwrap();
         let mut expected = Vec::new();
         for index in 0..segment_count {
-            expected.extend_from_slice(&vec![(index % 251) as u8; 8192]);
+            expected.extend_from_slice(&ts_segment(index, 8192));
         }
         assert_eq!(bytes, expected);
         assert_eq!(playlist_fetches.load(Ordering::Relaxed), 3,
@@ -9285,10 +10944,13 @@ mod hls_download_tests {
         routes.insert("/master.m3u8".into(), "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio\"\nvideo.m3u8\n".as_bytes().to_vec());
         routes.insert("/video.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nv0.ts\n#EXTINF:10.0,\nv1.ts\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
         routes.insert("/audio.m3u8".into(), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\na0.ts\n#EXTINF:10.0,\na1.ts\n#EXT-X-ENDLIST\n".as_bytes().to_vec());
-        routes.insert("/v0.ts".into(), b"VIDEO0".to_vec());
-        routes.insert("/v1.ts".into(), b"VIDEO1".to_vec());
-        routes.insert("/a0.ts".into(), b"AUDIO0".to_vec());
-        routes.insert("/a1.ts".into(), b"AUDIO1".to_vec());
+        routes.insert("/v0.ts".into(), ts_segment(0, 188));
+        routes.insert("/v1.ts".into(), ts_segment(1, 188));
+        // Small packed-audio segments: an ADTS sync header and a label.
+        let audio0 = [vec![0xff, 0xf1], b"AUDIO0".to_vec()].concat();
+        let audio1 = [vec![0xff, 0xf1], b"AUDIO1".to_vec()].concat();
+        routes.insert("/a0.ts".into(), audio0.clone());
+        routes.insert("/a1.ts".into(), audio1.clone());
         let (base, counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::from_millis(8), HlsServerOptions { ..Default::default() });
         let directory = std::env::temp_dir().join(format!("thunderload-hls-audio-only-{}", uuid::Uuid::new_v4()));
@@ -9302,7 +10964,7 @@ mod hls_download_tests {
         let outcome = run_resumable_with_selection_and_session(&url, &target, control_rx, selection, None).await.unwrap();
         assert_eq!(outcome, DownloadOutcome::Completed);
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"AUDIO0AUDIO1");
+        assert_eq!(bytes, [audio0, audio1].concat());
         let counts = counts.lock().unwrap();
         assert_eq!(counts.get("/v0.ts"), None, "no video segment may be fetched for the audio-only row");
         assert_eq!(counts.get("/v1.ts"), None);
@@ -9368,7 +11030,7 @@ mod hls_download_tests {
                     };
                     playlist.as_bytes().to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".ts")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9447,7 +11109,7 @@ mod hls_download_tests {
         let outcome = download_hls_live(&url, &HlsSelection::none(), &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert_eq!(outcome, DownloadOutcome::Completed, "the recording must stop when the playlist gains ENDLIST");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2SEG3SEG4", "each live segment exactly once, in order");
+        assert_eq!(bytes, (0..5).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "each live segment exactly once, in order");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -9498,7 +11160,7 @@ mod hls_download_tests {
                 } else if path_only == "/init.mp4" {
                     b"FAKEINIT".to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".m4s")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9575,7 +11237,7 @@ mod hls_download_tests {
                 let body: Vec<u8> = if path_only == "/live.m3u8" {
                     b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n".to_vec()
                 } else if let Some(index) = path_only.strip_prefix("/seg").and_then(|rest| rest.strip_suffix(".ts")) {
-                    format!("SEG{index}").into_bytes()
+                    [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -9614,7 +11276,7 @@ mod hls_download_tests {
         // stall, so the message must say the partial was kept.
         assert!(error.to_string().contains("The partial recording was kept."), "a stall after segments arrived must say the partial was kept, got: {error}");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2", "the partial recording of the stalled stream is kept");
+        assert_eq!(bytes, (0..3).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "the partial recording of the stalled stream is kept");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -9654,7 +11316,7 @@ mod hls_download_tests {
         assert!(error.to_string().contains("control channel closed"),
             "expected the control-closed error, got: {error}");
         let bytes = tokio::fs::read(&target).await.unwrap();
-        assert_eq!(bytes, b"SEG0SEG1SEG2", "the partial recording of what arrived before the close is kept");
+        assert_eq!(bytes, (0..3).flat_map(|index| [vec![0xff, 0xf1], format!("SEG{index}").into_bytes()].concat()).collect::<Vec<_>>(), "the partial recording of what arrived before the close is kept");
         shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         tokio::fs::remove_dir_all(directory).await.unwrap();

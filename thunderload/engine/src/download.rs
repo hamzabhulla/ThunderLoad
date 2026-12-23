@@ -1194,6 +1194,16 @@ struct ResumeMetadata {
     /// only copy left. An explicit caller session always wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<SessionHeaders>,
+    /// Sequential checkpoints only: part-file bytes known to be on
+    /// disk. The part length alone proves nothing after a power
+    /// loss, where the length can survive with zero-filled data
+    /// behind it, so resume truncates the part back to this length
+    /// and re-fetches the rest. It only ever moves after the part
+    /// file is synced. Absent in segmented checkpoints. A
+    /// sequential checkpoint without it predates the field, so
+    /// resume trusts none of the part and restarts from byte 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced_len: Option<u64>,
 }
 
 /// One byte range of a segmented checkpoint. A segment is only ever written
@@ -1591,6 +1601,20 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
         let _ = fs::remove_file(&temporary).await;
         return Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
             .with_context(|| format!("Could not save resume metadata at {}", path.display()));
+    }
+    // Callers resize or truncate the part file right after this
+    // returns, trusting the new checkpoint to describe the result.
+    // Sync the directory so a power loss cannot bring the old
+    // checkpoint back beside the resized part.
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(dir) = fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
     }
     Ok(())
 }
@@ -2708,6 +2732,7 @@ fn fresh_segmented_metadata(
         segments: Some(segments),
         dynamic: Some(true),
         session: session.cloned(),
+        synced_len: None,
     }
 }
 
@@ -2719,6 +2744,23 @@ async fn ensure_segmented_part(part: &Path, total: u64) -> Result<()> {
     let file = fs::OpenOptions::new().write(true).create(true).open(part).await?;
     file.set_len(total).await?;
     Ok(())
+}
+
+/// Starts a segmented checkpoint with nothing marked done. The
+/// checkpoint is written before the part file is sized: a crash in
+/// between leaves nothing-done metadata beside a missing or short
+/// part, which resume simply refetches. Sizing first could leave a
+/// stale checkpoint with segments marked done beside a freshly
+/// sized sparse part, and resume would trust those marks and
+/// commit the zero-filled gaps.
+async fn start_segmented_checkpoint(
+    part: &Path,
+    metadata_path: &Path,
+    metadata: &ResumeMetadata,
+    total: u64,
+) -> Result<()> {
+    write_resume_metadata(metadata_path, metadata).await?;
+    ensure_segmented_part(part, total).await
 }
 
 /// Runs a segmented checkpoint, allowing exactly one clean restart if a
@@ -2810,8 +2852,7 @@ async fn run_segmented_with_restart(
                 let _ = fs::remove_file(metadata_path).await;
                 total = fresh_total;
                 metadata = fresh_segmented_metadata(url, total, connections, &fresh_server, session);
-                ensure_segmented_part(part, total).await?;
-                write_resume_metadata(metadata_path, &metadata).await?;
+                start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
             }
             SegmentedRun::ValidatorChanged => {
                 // Second fresh validator failed too: the validator
@@ -2825,8 +2866,7 @@ async fn run_segmented_with_restart(
                 let _ = fs::remove_file(metadata_path).await;
                 metadata.etag = None;
                 metadata.last_modified = None;
-                ensure_segmented_part(part, total).await?;
-                write_resume_metadata(metadata_path, &metadata).await?;
+                start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
                 let checkpoint = Arc::new(AsyncMutex::new(SegmentCheckpoint {
                     metadata_path: metadata_path.to_path_buf(),
                     metadata: metadata.clone(),
@@ -2933,8 +2973,7 @@ async fn download_segmented_resumable_fresh(
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
 ) -> Result<DownloadOutcome> {
     let metadata = fresh_segmented_metadata(url, total, connections, server, session);
-    ensure_segmented_part(part, total).await?;
-    write_resume_metadata(metadata_path, &metadata).await?;
+    start_segmented_checkpoint(part, metadata_path, &metadata, total).await?;
     run_segmented_with_restart(
         client,
         url,
@@ -3050,7 +3089,23 @@ pub async fn download_url_resumable_with_connections(
             offset = 0;
             saved_metadata = None;
         } else if let Some(saved) = saved_metadata.as_ref() {
-            if saved.etag.is_none() && saved.last_modified.is_none() {
+            // A sequential part can be longer than the bytes known
+            // to be on disk: a power loss keeps the length but not
+            // the data behind the last sync. Drop that tail before
+            // anything trusts the length as the resume offset.
+            // Checkpoints from before synced_len existed record no
+            // synced length, so none of the part can be trusted
+            // and the download restarts from byte 0.
+            if saved.segments.is_none() {
+                let synced = saved.synced_len.unwrap_or(0);
+                if synced < offset {
+                    let file = fs::OpenOptions::new().write(true).open(&part).await?;
+                    file.set_len(synced).await?;
+                    drop(file);
+                    offset = synced;
+                }
+            }
+            if offset > 0 && saved.etag.is_none() && saved.last_modified.is_none() {
                 eprintln!("[ThunderLoad] resuming validator-less checkpoint for {url}: keeping {offset} bytes with no ETag or Last-Modified; the server's Content-Range total must match the saved total ({:?}) before any bytes are joined onto the prefix", saved.total);
             }
         }
@@ -3162,6 +3217,26 @@ pub async fn download_url_resumable_with_connections(
         &server,
     )
     .await
+}
+
+/// Bytes of sequential download between part-file syncs. Each sync
+/// also rewrites the checkpoint, so this trades a bounded
+/// re-download after a crash against stalling the stream on disk
+/// flushes; 8 MiB keeps both small.
+const SEQUENTIAL_SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
+
+/// Sync the part file, then record how much of it is durable.
+/// The order matters: the checkpoint must never claim bytes that
+/// a power loss could still take away.
+async fn sync_sequential_checkpoint(
+    file: &fs::File,
+    metadata_path: &Path,
+    metadata: &mut ResumeMetadata,
+    downloaded: u64,
+) -> Result<()> {
+    file.sync_data().await?;
+    metadata.synced_len = Some(downloaded);
+    write_resume_metadata(metadata_path, metadata).await
 }
 
 /// Sequential, checkpointed transfer: one continuous partial file, used when
@@ -3313,6 +3388,10 @@ async fn download_sequential_resumable(
                 resume_checkpoint_matches(saved, url, response_etag, response_modified, Some(offset))
             });
             if total_matches && identity_matches {
+                // Durable before the rename, same as the normal commit.
+                let part_file = fs::OpenOptions::new().write(true).open(&part).await?;
+                part_file.sync_data().await?;
+                drop(part_file);
                 replace_file(&part, target).await?;
                 let _ = fs::remove_file(&metadata_path).await;
                 let _ = progress_tx.send(DownloadProgress {
@@ -3428,7 +3507,14 @@ async fn download_sequential_resumable(
         segments: None,
         dynamic: None,
         session: session.cloned(),
+        synced_len: Some(start_offset),
     };
+    // Written before the part is truncated below. That is safe
+    // only because synced_len claims no bytes the truncation
+    // would remove: it is the append offset, or 0 for a restart.
+    // A crash before the truncation leaves the old prefix beside
+    // a checkpoint claiming none of it, and resume drops the
+    // prefix instead of joining the new object onto it.
     write_resume_metadata(&metadata_path, &current_metadata).await?;
     saved_metadata = Some(current_metadata);
 
@@ -3441,6 +3527,7 @@ async fn download_sequential_resumable(
     }
     let mut stream = response.bytes_stream();
     let mut downloaded = start_offset;
+    let mut last_synced = start_offset;
     // Mid-stream retry budget: the opening request above retries on
     // its own counter; this counts stream attempts (initial stream
     // included) so a transient failure mid-body gets the same
@@ -3451,6 +3538,9 @@ async fn download_sequential_resumable(
     'download_stream: loop {
         if *control.borrow() == DownloadControl::Paused {
             file.flush().await?;
+            if let Some(saved) = saved_metadata.as_mut() {
+                sync_sequential_checkpoint(&file, &metadata_path, saved, downloaded).await?;
+            }
             let _ = progress_tx.send(DownloadProgress {
                 downloaded, total, percent: total.map(|size| if size == 0 { 0.0 } else { downloaded as f64 * 100.0 / size as f64 }),
                 phase: "paused".into(), segments_done: None, segments_total: None,
@@ -3641,6 +3731,7 @@ async fn download_sequential_resumable(
                                         saved.etag = retry_etag;
                                         saved.last_modified = retry_modified;
                                         saved.total = total;
+                                        saved.synced_len = Some(0);
                                         write_resume_metadata(&metadata_path, saved).await?;
                                     }
                                     // `set_len(0)` truncates the file but
@@ -3651,6 +3742,7 @@ async fn download_sequential_resumable(
                                     file.set_len(0).await?;
                                     file.seek(SeekFrom::Start(0)).await?;
                                     downloaded = 0;
+                                    last_synced = 0;
                                     stream = retry_response.bytes_stream();
                                 }
                                 StatusCode::RANGE_NOT_SATISFIABLE
@@ -3751,6 +3843,12 @@ async fn download_sequential_resumable(
         };
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded.saturating_sub(last_synced) >= SEQUENTIAL_SYNC_INTERVAL {
+            if let Some(saved) = saved_metadata.as_mut() {
+                sync_sequential_checkpoint(&file, &metadata_path, saved, downloaded).await?;
+            }
+            last_synced = downloaded;
+        }
 
         let wait = rate_limiter.reserve(chunk.len() as u64).await;
         if !wait.is_zero() {
@@ -3780,12 +3878,15 @@ async fn download_sequential_resumable(
     }
 
     file.flush().await?;
-    drop(file);
     if let Some(expected_total) = total {
         if downloaded != expected_total {
             return Err(anyhow!("Download ended at {downloaded} bytes, but the server reported {expected_total}. Partial data is preserved; Resume can retry."));
         }
     }
+    // The finished file must be on disk before it replaces the
+    // target and the run reports Completed.
+    file.sync_data().await?;
+    drop(file);
     replace_file(&part, target).await?;
     let _ = fs::remove_file(&metadata_path).await;
     let _ = progress_tx.send(DownloadProgress {
@@ -4017,6 +4118,11 @@ mod resumable_http_tests {
         let saved = tokio::fs::metadata(&part).await.unwrap().len();
         assert!(saved > 0 && saved < BODY_SIZE as u64);
         assert!(tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
+        // Pausing syncs the part file and records the durable
+        // length, so a power loss right after cannot leave a
+        // checkpoint claiming bytes that never reached disk.
+        let checkpoint = read_resume_metadata(&partial_download_metadata_path(&target)).await.unwrap();
+        assert_eq!(checkpoint.synced_len, Some(saved));
 
         let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
         let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
@@ -4029,6 +4135,127 @@ mod resumable_http_tests {
         assert!(!tokio::fs::try_exists(&part).await.unwrap());
         assert!(!tokio::fs::try_exists(partial_download_metadata_path(&target)).await.unwrap());
         drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_refetches_part_tail_past_the_synced_length() {
+        // What a power loss leaves behind: the part length survived
+        // but the tail past the last sync is zero-filled. Resume
+        // must drop that tail and re-fetch it, not join new bytes
+        // onto the hole and complete a corrupt file.
+        let (url, _version, shutdown, server) = spawn_range_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-synced-tail-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let part = partial_download_path(&target);
+        let mut partial = vec![b'A'; 100_000];
+        partial.resize(150_000, 0);
+        tokio::fs::write(&part, &partial).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(BODY_SIZE as u64),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: Some(100_000),
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &metadata).await.unwrap();
+
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_checkpoint_without_synced_len_restarts_from_zero() {
+        // A checkpoint from before synced_len existed cannot prove
+        // any part bytes reached disk. Resuming past its length
+        // would keep a possible zero-filled hole, so the part is
+        // dropped and the file is fetched again from byte 0.
+        let (url, _version, shutdown, server) = spawn_range_server();
+        let directory = std::env::temp_dir().join(format!("thunderload-legacy-checkpoint-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let part = partial_download_path(&target);
+        let mut partial = vec![b'A'; 100_000];
+        partial.resize(150_000, 0);
+        tokio::fs::write(&part, &partial).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(BODY_SIZE as u64),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &metadata).await.unwrap();
+
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'A'; BODY_SIZE]);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_ahead_of_part_truncation_restarts_from_zero() {
+        // Crash state from a changed-object restart: the checkpoint
+        // already names the new object, but the part still holds
+        // the old object's prefix because the truncation never
+        // ran. synced_len is 0, so resume must drop the prefix
+        // and fetch the new object from byte 0, not append its
+        // tail to the old bytes.
+        let (url, version, shutdown, server) = spawn_range_server();
+        version.store(2, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("thunderload-untruncated-part-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let part = partial_download_path(&target);
+        tokio::fs::write(&part, vec![b'A'; 150_000]).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.clone(),
+            etag: Some("\"v2\"".into()),
+            last_modified: None,
+            total: Some(BODY_SIZE as u64),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: Some(0),
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &metadata).await.unwrap();
+
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, vec![b'B'; BODY_SIZE]);
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         tokio::fs::remove_dir_all(directory).await.unwrap();
@@ -5083,8 +5310,9 @@ mod resumable_http_tests {
 
     /// Seeds a complete sequential checkpoint: a part file holding all
     /// BODY_SIZE bytes plus metadata naming the same object (ETag "v1",
-    /// total BODY_SIZE). A resume of this checkpoint sends
-    /// `Range: bytes={BODY_SIZE}-`, which a correct server answers 416.
+    /// total BODY_SIZE) with the full length recorded as synced. A
+    /// resume of this checkpoint sends `Range: bytes={BODY_SIZE}-`,
+    /// which a correct server answers 416.
     async fn seed_complete_checkpoint(target: &std::path::Path, url: &str) {
         let part = partial_download_path(target);
         let metadata_path = partial_download_metadata_path(target);
@@ -5098,6 +5326,7 @@ mod resumable_http_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: Some(BODY_SIZE as u64),
         };
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
     }
@@ -5592,6 +5821,16 @@ mod resume_metadata_tests {
     use super::{resume_checkpoint_matches, resume_identity_matches, resume_validators_conflict, ResumeMetadata};
 
     #[test]
+    fn checkpoint_without_synced_len_still_parses() {
+        // Checkpoints written before synced_len existed have no
+        // such field; they must keep parsing so resume can restart
+        // them cleanly instead of failing on the sidecar.
+        let legacy = br#"{"url":"https://example.test/file.bin","etag":"\"v1\"","last_modified":null,"total":1000}"#;
+        let parsed: ResumeMetadata = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(parsed.synced_len, None);
+    }
+
+    #[test]
     fn resume_refuses_a_changed_url_or_etag() {
         let saved = ResumeMetadata {
             url: "https://example.test/file.bin".into(),
@@ -5602,6 +5841,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         assert!(resume_identity_matches(&saved, "https://example.test/file.bin", Some("\"v1\""), None, Some(1000)));
         assert!(!resume_identity_matches(&saved, "https://example.test/other.bin", Some("\"v1\""), None, Some(1000)));
@@ -5620,6 +5860,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         // No validator anywhere: the total is the only signal, and it
         // must agree exactly.
@@ -5641,6 +5882,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         assert!(resume_checkpoint_matches(&saved, "https://example.test/file.bin", Some("\"v1\""), None, Some(1000)));
         assert!(!resume_checkpoint_matches(&saved, "https://example.test/file.bin", Some("\"v2\""), None, Some(1000)));
@@ -5657,6 +5899,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         assert!(resume_identity_matches(&saved, "https://example.test/file.bin", None, Some("Wed, 21 Oct 2015 07:28:00 GMT"), None));
         assert!(!resume_identity_matches(&saved, "https://example.test/file.bin", None, Some("Thu, 22 Oct 2015 07:28:00 GMT"), None));
@@ -5677,6 +5920,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         // Saved ETag, retry omits ETag but sends Last-Modified.
         assert!(!resume_validators_conflict(&saved, None, Some("Wed, 21 Oct 2015 07:28:00 GMT")));
@@ -5694,6 +5938,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         assert!(!resume_validators_conflict(&bare, Some("\"v1\""), None));
         assert!(!resume_validators_conflict(&bare, None, Some("Wed, 21 Oct 2015 07:28:00 GMT")));
@@ -5708,6 +5953,7 @@ mod resume_metadata_tests {
             segments: None,
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         assert!(!resume_validators_conflict(&dated, None, None));
         assert!(resume_validators_conflict(&dated, None, Some("Thu, 22 Oct 2015 07:28:00 GMT")));
@@ -6610,8 +6856,8 @@ mod segmented_resumable_tests {
     use super::{
         download_url_resumable_with_connections, partial_download_metadata_path,
         partial_download_path, read_resume_metadata, reserve_download_path,
-        write_resume_metadata, DownloadControl, DownloadOutcome, GlobalRateLimiter,
-        ResumeMetadata, SegmentState,
+        start_segmented_checkpoint, write_resume_metadata, DownloadControl,
+        DownloadOutcome, GlobalRateLimiter, ResumeMetadata, SegmentState,
     };
     use std::{
         io::{Read, Write},
@@ -6908,6 +7154,102 @@ mod segmented_resumable_tests {
     }
 
     #[tokio::test]
+    async fn fresh_segmented_checkpoint_replaces_stale_marks_before_sizing_part() {
+        // A stale checkpoint can outlive its part file, for
+        // example when a crash lands after a completed part was
+        // renamed onto the target but before the checkpoint was
+        // removed. Starting fresh must replace those done marks
+        // before the part is sized, or a crash in between leaves
+        // them describing a sparse part and resume commits the
+        // zero-filled gaps. The part path is a directory here so
+        // sizing fails and the state at that point is visible.
+        let directory = temp_dir("seg-fresh-order");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let part = partial_download_path(&target);
+        tokio::fs::create_dir_all(&part).await.unwrap();
+        let metadata_path = partial_download_metadata_path(&target);
+        let ranges = super::chunk_ranges(SMALL_BODY as u64);
+        let stale = ResumeMetadata {
+            url: "http://127.0.0.1/file.bin".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(SMALL_BODY as u64),
+            connections: Some(4),
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: true })
+                    .collect(),
+            ),
+            dynamic: Some(true),
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&metadata_path, &stale).await.unwrap();
+        let fresh = ResumeMetadata {
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: false })
+                    .collect(),
+            ),
+            ..stale
+        };
+
+        let result = start_segmented_checkpoint(&part, &metadata_path, &fresh, SMALL_BODY as u64).await;
+        assert!(result.is_err(), "sizing a directory as the part file must fail");
+        let saved = read_resume_metadata(&metadata_path).await.expect("checkpoint metadata missing");
+        let segments = saved.segments.expect("segmented checkpoint must list segments");
+        assert!(
+            segments.iter().all(|segment| !segment.done),
+            "stale done marks must be replaced before the part is sized"
+        );
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_segmented_checkpoint_without_part_is_not_trusted() {
+        // The other half of the crash above: done marks with no
+        // part file at all. The next run must fetch every chunk
+        // again instead of trusting the marks.
+        let fixture = spawn_checkpoint_server(SMALL_BODY);
+        let directory = temp_dir("seg-stale-no-part");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let ranges = super::chunk_ranges(SMALL_BODY as u64);
+        let stale = ResumeMetadata {
+            url: fixture.url.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total: Some(SMALL_BODY as u64),
+            connections: Some(4),
+            segments: Some(
+                ranges
+                    .iter()
+                    .map(|(start, end)| SegmentState { start: *start, end: *end, done: true })
+                    .collect(),
+            ),
+            dynamic: Some(true),
+            session: None,
+            synced_len: None,
+        };
+        write_resume_metadata(&partial_download_metadata_path(&target), &stale).await.unwrap();
+
+        let outcome = resume(&fixture.url, &target, 4).await;
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fixture.range_requests.load(Ordering::Relaxed),
+            ranges.len(),
+            "every chunk must be fetched again"
+        );
+        let bytes = tokio::fs::read(&target).await.unwrap();
+        assert_eq!(bytes, body_for(1, SMALL_BODY));
+        fixture.stop();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn segmented_resumable_pause_then_resume_completes_with_exact_bytes() {
         let fixture = spawn_checkpoint_server(LARGE_BODY);
         fixture.slow.store(true, Ordering::Relaxed);
@@ -7011,6 +7353,7 @@ mod segmented_resumable_tests {
             ),
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         let metadata_path = partial_download_metadata_path(&target);
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
@@ -7084,6 +7427,7 @@ mod segmented_resumable_tests {
             ),
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         let metadata_path = partial_download_metadata_path(&target);
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
@@ -7436,6 +7780,7 @@ mod dynamic_segmentation_tests {
             segments: Some(segments),
             dynamic,
             session: None,
+            synced_len: None,
         }
     }
 
@@ -8099,6 +8444,7 @@ mod dynamic_segmentation_tests {
             ),
             dynamic: None,
             session: None,
+            synced_len: None,
         };
         let json = serde_json::to_string(&metadata).unwrap();
         assert!(!json.contains("dynamic"), "old wire format must not carry the new key: {json}");
@@ -8178,6 +8524,7 @@ mod dynamic_segmentation_tests {
             ),
             dynamic: Some(true),
             session: None,
+            synced_len: None,
         };
         let metadata_path = partial_download_metadata_path(&target);
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
@@ -8242,6 +8589,7 @@ mod mark_coalesce_tests {
             ]),
             dynamic: Some(true),
             session: None,
+            synced_len: None,
         };
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
         let checkpoint = std::sync::Arc::new(tokio::sync::Mutex::new(SegmentCheckpoint {
@@ -8293,6 +8641,7 @@ mod mark_coalesce_expiry_tests {
             ]),
             dynamic: Some(true),
             session: None,
+            synced_len: None,
         };
         write_resume_metadata(&metadata_path, &metadata).await.unwrap();
         let checkpoint = std::sync::Arc::new(tokio::sync::Mutex::new(SegmentCheckpoint {
