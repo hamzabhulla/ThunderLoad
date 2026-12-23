@@ -2277,18 +2277,9 @@ pub async fn download_page(
     {
         return Err(anyhow!("Invalid format selector"));
     }
-    // Verified before executing: missing → ToolsMissing (consent UI),
-    // swapped → a plain refusal. Never run an unverified binary.
-    verify_tool_on_disk(YtDlpTool::YtDlp).await?;
-    let cookies = match session {
-        Some(session) => TempCookiesFile::write(session, url).await?,
-        None => None,
-    };
     // The reserved target names the file (e.g. video.mp4); yt-dlp
     // writes <stem>.<real ext> next to it, so the caller never has
-    // to guess the container up front. The reservation creates an
-    // empty file — remove it before spawning, or yt-dlp sees an
-    // existing file and skips the download as "already downloaded".
+    // to guess the container up front.
     let stem = if target
         .extension()
         .and_then(|e| e.to_str())
@@ -2298,11 +2289,34 @@ pub async fn download_page(
     } else {
         target.to_path_buf()
     };
-    if let Ok(metadata) = tokio::fs::metadata(&target).await {
-        if metadata.len() == 0 {
-            let _ = tokio::fs::remove_file(&target).await;
-        }
+    // A stop that landed before the task ran settles here, before
+    // the tool check and the cookie file: pause keeps the .part
+    // files for the resume, cancel deletes them, neither spawns.
+    // The empty reserved target goes either way, the same cleanup
+    // the spawn path below does: left behind, a cancelled job
+    // leaves an empty file in the download folder and a paused
+    // one shows a finished-looking name with nothing in it. A
+    // non-empty target is never touched here.
+    if *control.borrow() == DownloadControl::Cancelled {
+        cleanup_partial(&stem).await;
+        remove_empty_reserved_target(target).await;
+        return Ok((DownloadOutcome::Cancelled, None));
     }
+    if *control.borrow() == DownloadControl::Paused {
+        remove_empty_reserved_target(target).await;
+        return Ok((DownloadOutcome::Paused, None));
+    }
+    // Verified before executing: missing → ToolsMissing (consent UI),
+    // swapped → a plain refusal. Never run an unverified binary.
+    verify_tool_on_disk(YtDlpTool::YtDlp).await?;
+    let cookies = match session {
+        Some(session) => TempCookiesFile::write(session, url).await?,
+        None => None,
+    };
+    // The reservation creates an empty file: remove it before
+    // spawning, or yt-dlp sees an existing file and skips the
+    // download as "already downloaded".
+    remove_empty_reserved_target(target).await;
     let escaped_stem = stem.to_string_lossy().replace('%', "%%");
     let outtmpl = format!("{escaped_stem}.%(ext)s");
     let mut command = hidden_tokio_command(tool_path(YtDlpTool::YtDlp));
@@ -2646,6 +2660,17 @@ async fn produced_file_for_stem(stem: &Path) -> Option<PathBuf> {
             .unwrap_or(usize::MAX)
     });
     found.into_iter().next()
+}
+
+/// Removes the reserved target when it is still the empty file
+/// the reservation created. A target with bytes in it is a real
+/// file and is never deleted here.
+async fn remove_empty_reserved_target(target: &Path) {
+    if let Ok(metadata) = tokio::fs::metadata(target).await {
+        if metadata.len() == 0 {
+            let _ = tokio::fs::remove_file(target).await;
+        }
+    }
 }
 
 async fn cleanup_partial(stem: &Path) {
@@ -3736,6 +3761,54 @@ exec sleep 30
             "cancel must delete the .part file"
         );
         std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    // A pause or cancel that landed before the task ran settles
+    // before the tool check: no yt-dlp needs to exist, pause keeps
+    // the .part file, cancel deletes it.
+    #[tokio::test]
+    async fn download_page_stop_before_start_settles_without_tool() {
+        let dir = std::env::temp_dir().join(format!("thunderload-ytdlp-stop-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("video.mp4");
+        tokio::fs::write(&target, b"").await.unwrap();
+        tokio::fs::write(dir.join("video.mp4.part"), b"partial").await.unwrap();
+
+        let (_tx, rx) = watch::channel(DownloadControl::Paused);
+        let (progress_tx, _rx) = mpsc::unbounded_channel();
+        let (outcome, produced) = download_page(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "248+251",
+            &target,
+            None,
+            rx,
+            progress_tx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, DownloadOutcome::Paused));
+        assert!(produced.is_none());
+        assert!(dir.join("video.mp4.part").is_file(), "pause before start keeps the .part file");
+        assert!(!target.exists(), "pause before start removes the empty reserved target");
+
+        let (_tx, rx) = watch::channel(DownloadControl::Cancelled);
+        let (progress_tx, _rx) = mpsc::unbounded_channel();
+        let (outcome, produced) = download_page(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "248+251",
+            &target,
+            None,
+            rx,
+            progress_tx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, DownloadOutcome::Cancelled));
+        assert!(produced.is_none());
+        assert!(!dir.join("video.mp4.part").exists(), "cancel before start deletes the .part file");
+        assert!(!target.exists(), "cancel before start removes the empty reserved target");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

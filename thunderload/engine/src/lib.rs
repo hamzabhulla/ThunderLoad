@@ -1,5 +1,6 @@
 mod download;
 mod grabber;
+mod jobcontrols;
 mod jobstore;
 mod link;
 mod session;
@@ -18,6 +19,7 @@ pub use grabber::{
     PageMediaList, DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_PAGES, MAX_CRAWL_DEPTH,
     MAX_CRAWL_ITEMS, MAX_CRAWL_PAGES, MAX_ITEMS as GRAB_MAX_ITEMS,
 };
+pub use jobcontrols::{finish_action, FinishAction, JobControls, PauseOutcome};
 pub use jobstore::{now_ms, store_file_name, JobKind, JobOrigin, JobRecord, JobState, JobStore, Recurrence};
 pub use session::{
     auth_failure_label, error_detail, error_text, map_auth_error, SessionHeaders,

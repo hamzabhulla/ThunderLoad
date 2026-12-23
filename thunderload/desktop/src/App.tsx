@@ -876,6 +876,10 @@ export default function App() {
           recordSpeedSample(speedSamples.current, payload.jobId, payload.progress.downloaded, Date.now());
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
+            // A late tick must not move a settled row: a cancelled
+            // row creeping up in percent while nothing downloads is
+            // exactly the lie a lost cancel used to tell.
+            if (["Paused", "Completed", "Failed", "Interrupted", "Cancelled"].includes(item.status)) return item;
             // A tick may omit total, and may carry a non-finite
             // percent (NaN from a 0/0 division upstream) — keep the
             // row's total and percent in those cases, and store the
@@ -1031,7 +1035,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         listen<{ id: string }>("link-pairing-dismissed", ({ payload }) => {
           setLinkPairing((current) => (current && current.id === payload.id ? null : current));
         }),
-        listen<{ jobId: string; name: string; url: string; kind: string; status?: string; queuedDueAt?: number; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null; live?: boolean | null }>("link-job-started", ({ payload }) => {
+        listen<{ jobId: string; name: string; url: string; kind: string; status?: string; error?: string | null; resumed?: boolean; queuedDueAt?: number; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null; live?: boolean | null }>("link-job-started", ({ payload }) => {
           // A paired extension started (or resumed) this job in the
           // backend. Add its row so progress events have somewhere
           // to land, or flip the existing row back to Downloading
@@ -1040,12 +1044,49 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // job instead: the row says Queued and the dispatcher
           // starts it when a slot frees, like any desktop job.
           const queued = payload.status === "Queued";
+          // The backend echoes the row's actual state: a task that
+          // paused, failed, completed or was cancelled before the
+          // echo must not come back as Downloading with nothing
+          // behind it, stranding the row there.
+          const echoedStatus: Status = queued ? "Queued"
+            : payload.status === "Paused" ? "Paused"
+            : payload.status === "Failed" ? "Failed"
+            : payload.status === "Completed" ? "Completed"
+            : payload.status === "Cancelled" ? "Cancelled"
+            : "Downloading";
+          const echoedDetail = queued ? "Waiting for a free slot"
+            : echoedStatus === "Paused" ? "Paused · partial file saved"
+            : echoedStatus === "Failed" ? "Could not start"
+            : echoedStatus === "Completed" ? "Saved · " + (payload.targetPath || "")
+            : echoedStatus === "Cancelled" ? (payload.live ? "Recording stopped · partial file kept" : "Cancelled · partial file removed")
+            : "Downloading from browser";
           setItems((current) => current.some((item) => item.id === payload.jobId)
-            ? current.map((item) => item.id === payload.jobId ? {
+            ? current.map((item) => item.id === payload.jobId
+              // A resume the user cancelled while it was starting
+              // already flipped this row to Cancelled; the stale
+              // Downloading echo must not resurrect it with no task
+              // behind it. The backend refuses to resume a finished
+              // job, so a terminal row here is always that race. A
+              // Paused or Failed row is settled the same way for a
+              // fresh-start echo, which belongs to a new job and
+              // must never flip it back to Downloading; only a
+              // resume echo may do that, and the backend emits it
+              // atomically with the row state it carries, so a
+              // resume that already paused again echoes Paused.
+              && item.status !== "Cancelled" && item.status !== "Completed"
+              && !(echoedStatus === "Downloading" && !payload.resumed
+                && (item.status === "Paused" || item.status === "Failed")) ? {
                 ...item,
-                status: queued ? "Queued" as Status : "Downloading" as Status,
-                detail: queued ? "Waiting for a free slot" : "Downloading from browser",
-                error: undefined,
+                status: echoedStatus,
+                detail: echoedDetail,
+                // A task that failed before the echo already set
+                // its error from the terminal event; the echo
+                // carries the recorded error and must not wipe it
+                // back to a bare "Could not start".
+                error: echoedStatus === "Failed" ? (payload.error || item.error) : undefined,
+                percent: echoedStatus === "Completed" ? 100
+                  : echoedStatus === "Cancelled" && !item.live ? 0 : item.percent,
+                downloaded: echoedStatus === "Cancelled" && !item.live ? 0 : item.downloaded,
                 // A queued resume is due now by its marker, not
                 // by moving the schedule: a recurring series keeps
                 // its armed next run untouched and the dispatcher
@@ -1054,7 +1095,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
                 // way an immediate resume bypasses it.
                 scheduledAt: queued ? (item.recurrence ? item.scheduledAt : undefined) : item.scheduledAt,
                 queuedDueAt: queued ? (payload.queuedDueAt ?? item.queuedDueAt) : undefined,
-                targetPath: payload.targetPath || item.targetPath,
+                // A cancelled echo drops the target like the
+                // cancelled event does, so the row cannot point a
+                // later cancel at a file already deleted. A live
+                // recording keeps its partial file either way.
+                targetPath: echoedStatus === "Cancelled" && !item.live
+                  ? undefined : payload.targetPath || item.targetPath,
                 representationId: payload.representationId || item.representationId,
                 audioRepresentationId: payload.kind === "ytdlp" ? undefined : payload.audioRepresentationId || item.audioRepresentationId,
                 connections: payload.connections || item.connections,
@@ -1065,12 +1111,14 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             name: payload.name,
             url: payload.url,
             kind: (["direct", "hls", "dash", "ytdlp"].includes(payload.kind) ? payload.kind : "direct") as Kind,
-            status: queued ? "Queued" as Status : "Downloading" as Status,
-            percent: 0,
+            status: echoedStatus,
+            percent: echoedStatus === "Completed" ? 100 : 0,
             downloaded: 0,
-            detail: queued ? "Waiting for a free slot" : "Downloading from browser",
+            detail: echoedDetail,
+            error: echoedStatus === "Failed" ? (payload.error || undefined) : undefined,
             queuedDueAt: queued ? payload.queuedDueAt : undefined,
-            targetPath: payload.targetPath || undefined,
+            targetPath: echoedStatus === "Cancelled" && !payload.live
+              ? undefined : payload.targetPath || undefined,
             representationId: payload.representationId || undefined,
             audioRepresentationId: payload.audioRepresentationId || undefined,
             connections: payload.connections || undefined,
@@ -1229,11 +1277,22 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections: startConnections } : entry));
         }
       } catch (error) {
-        // The backend aborted a start whose Cancel landed
-        // during the extension probe — it already flipped the row to
-        // Cancelled and emitted download-cancelled, so the row must
-        // not flip to Failed here.
+        // The backend aborted a start whose pause or cancel landed
+        // while it was starting: it already flipped the row to
+        // Paused or Cancelled and emitted the event, so the row
+        // must not flip to Failed here.
         if (String(error) === "Download cancelled before it started.") return;
+        if (String(error) === "Download paused before it started.") return;
+        // Another start already owns this job (a browser resume
+        // claimed it first): the row stays Downloading and that
+        // transfer's events land on it, instead of flipping Failed
+        // under a running download.
+        if (String(error) === "This download is already running.") return;
+        // A cancel or finish that landed while the start was
+        // failing owns the row now; the failure flips below must
+        // not overwrite it back to Queued or Failed.
+        const stillStarting = (entry: Item) => entry.id === item.id
+          && entry.status !== "Cancelling" && entry.status !== "Cancelled" && entry.status !== "Completed";
         // A failed scheduled start counts against the series
         // retry cap — the series stays armed for its next run until
         // the cap is hit.
@@ -1249,13 +1308,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             if (kept !== item.scheduledAt) {
               void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(kept) }).catch(() => {});
             }
-            setItems((current) => current.map((entry) => entry.id === item.id
+            setItems((current) => current.map((entry) => stillStarting(entry)
               ? { ...entry, status: "Queued", scheduledAt: kept, queuedDueAt: undefined, detail: "Start failed · next run " + new Date(kept).toLocaleString(), error: String(error) }
               : entry));
             return;
           }
           if (kept === null) {
-            setItems((current) => current.map((entry) => entry.id === item.id
+            setItems((current) => current.map((entry) => stillStarting(entry)
               ? { ...entry, status: "Failed", detail: "Start failed · series stopped after repeated failures", error: String(error), scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
               : entry));
             return;
@@ -1288,10 +1347,6 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             // confirmed. The row still leaves Downloading below,
             // and the startup recovery settles the store row.
           }
-          // A cancel or finish that landed while the writes above
-          // were in flight owns the row now; do not flip it back.
-          const stillStarting = (entry: Item) => entry.id === item.id
-            && entry.status !== "Cancelling" && entry.status !== "Cancelled" && entry.status !== "Completed";
           if (nextRun) {
             const armedNextRun = nextRun;
             // The backend recomputes the next run when the armed
@@ -1326,7 +1381,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             : entry));
           return;
         }
-        setItems((current) => current.map((entry) => entry.id === item.id
+        setItems((current) => current.map((entry) => stillStarting(entry)
           ? { ...entry, status: "Failed", queuedDueAt: undefined, detail: "Could not start", error: String(error) }
           : entry));
       } finally {
@@ -1631,11 +1686,18 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       if (!startingIds.current.has(item.id) && !item.targetPath && item.status === "Queued") {
         // Never started: the durable row must flip too, or the job
         // would come back as Queued on the next startup. Awaited, not
-        // fire-and-forget — cancel_queued_job REFUSES once start_job
-        // has run, and the row must not flip locally when it does.
-        await invoke("cancel_queued_job", { jobId: item.id });
-        setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, status: "Cancelled", queuedDueAt: undefined, detail: "Cancelled" } : entry));
-        return;
+        // fire-and-forget: cancel_queued_job refuses once the start
+        // has claimed and recorded, and the row must not flip
+        // locally when it does. That refusal means the dispatcher
+        // won the race and the job is starting, so fall through to
+        // the live cancel below instead of giving up on the press.
+        try {
+          await invoke("cancel_queued_job", { jobId: item.id });
+          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, status: "Cancelled", queuedDueAt: undefined, detail: "Cancelled" } : entry));
+          return;
+        } catch (error) {
+          if (!String(error).startsWith("This download has already started")) throw error;
+        }
       }
       setItems((current) => current.map((entry) => entry.id === item.id
         && !["Completed", "Failed", "Interrupted", "Cancelled"].includes(entry.status)
