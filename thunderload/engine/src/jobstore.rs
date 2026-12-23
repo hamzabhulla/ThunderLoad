@@ -185,11 +185,11 @@ pub struct JobRecord {
     /// re-records over it. False for every other kind, and for rows
     /// written before this flag existed.
     pub live: bool,
-    /// Parallel connections this job started with, for a direct
-    /// download. Recorded at (re)start so a resume after an app
-    /// restart keeps the original count instead of the live setting.
-    /// None for rows written before this was recorded, and for kinds
-    /// whose resumes intentionally use the current setting (HLS/DASH).
+    /// Parallel connections this job started with. Recorded at
+    /// (re)start so a resume after an app restart keeps the original
+    /// count instead of the live setting. None for rows written
+    /// before this was recorded, and for kinds with no connection
+    /// count (live HLS, yt-dlp).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<usize>,
     pub origin: JobOrigin,
@@ -224,6 +224,17 @@ pub struct JobRecord {
     /// armed by `advance_schedule` when the previous one fires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at_ms: Option<u64>,
+    /// When this queued job became due now even though
+    /// `scheduled_at_ms` still points at a future run: a resume the
+    /// user asked for while every parallel slot was taken, or a
+    /// recurring occurrence whose schedule already advanced to the
+    /// next run before its start command ran. Presence is the due
+    /// signal, the value only records when it was set. Cleared when
+    /// the job leaves the queue, so a row waiting for its next
+    /// scheduled run never carries one. Rows written before this
+    /// field existed load without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_due_at_ms: Option<u64>,
     /// Recurrence of a scheduled download: None is the
     /// existing one-shot behaviour. Old rows without these fields
     /// load as one-shot (the struct-level serde default).
@@ -282,6 +293,7 @@ impl Default for JobRecord {
             representation_id: None,
             audio_representation_id: None,
             scheduled_at_ms: None,
+            queued_due_at_ms: None,
             recurrence: None,
             recurrence_weekday: None,
             recurrence_end_ms: None,
@@ -326,6 +338,17 @@ impl JobRecord {
     /// True when this row carries a recurring schedule.
     pub fn is_recurring(&self) -> bool {
         self.recurrence.is_some()
+    }
+
+    /// True when the dispatcher should start this row as soon as a
+    /// parallel slot frees: it is queued and either due now by
+    /// `queued_due_at_ms` or its scheduled time has come (or it has
+    /// no schedule at all). A queued row waiting for a future
+    /// scheduled run is not due and holds no slot.
+    pub fn is_due_queued(&self, now_ms: u64) -> bool {
+        self.state == JobState::Queued
+            && (self.queued_due_at_ms.is_some()
+                || self.scheduled_at_ms.map_or(true, |at| at <= now_ms))
     }
 
     /// The retry cap for this series: the stored value, or the
@@ -590,6 +613,13 @@ impl JobStore {
         ) {
             record.session = None;
         }
+        // The due-now marker only means anything on a queued row: a
+        // row written in any other state must not keep one, or a
+        // later reader would dispatch a job that already left the
+        // queue.
+        if record.state != JobState::Queued {
+            record.queued_due_at_ms = None;
+        }
         if let Some(index) = self.jobs.iter().position(|job| job.id == record.id) {
             record.created_at_ms = self.jobs[index].created_at_ms;
             record.updated_at_ms = self.jobs[index].updated_at_ms;
@@ -625,6 +655,8 @@ impl JobStore {
     /// first progress event arrives.
     pub fn start_job(&mut self, record: JobRecord) -> io::Result<bool> {
         let mut record = record;
+        // Starting is what the due-now marker was waiting for.
+        record.queued_due_at_ms = None;
         if let Some(existing) = self.get(&record.id) {
             record.downloaded = existing.downloaded;
             record.total = existing.total;
@@ -654,6 +686,11 @@ impl JobStore {
             if record.session.is_none() {
                 record.session = existing.session.clone();
             }
+            // Where a job came from does not change when it
+            // (re)starts: a browser job queued by the parallel
+            // limit and later started by the desktop dispatcher
+            // stays a browser job, not a desktop one.
+            record.origin = existing.origin;
         }
         self.upsert(record)
     }
@@ -673,7 +710,8 @@ impl JobStore {
         let job = &self.jobs[index];
         let changed = job.state != state
             || detail.is_some_and(|detail| detail != job.detail)
-            || error != job.error.as_deref();
+            || error != job.error.as_deref()
+            || (state != JobState::Queued && job.queued_due_at_ms.is_some());
         if !changed {
             return Ok(false);
         }
@@ -683,6 +721,9 @@ impl JobStore {
         {
             let job = &mut self.jobs[index];
             job.state = state;
+            if state != JobState::Queued {
+                job.queued_due_at_ms = None;
+            }
             if let Some(detail) = detail {
                 job.detail = detail.to_string();
             }
@@ -717,6 +758,73 @@ impl JobStore {
             }
         }
         if let Err(error) = self.persist("update_state") {
+            self.jobs[index] = snapshot;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Queues a resume the user asked for now: the row goes back to
+    /// Queued with the due-now marker set, so the dispatcher starts
+    /// it when a parallel slot frees and the slot gate counts it
+    /// while it waits. Everything a resume needs is preserved,
+    /// including `scheduled_at_ms`: for a recurring series that is
+    /// the armed next run, which a resume of the current occurrence
+    /// must not advance or lose. Returns false when the id is
+    /// unknown or the row cannot resume (already downloading, or
+    /// finished).
+    pub fn queue_resume(&mut self, id: &str, detail: &str) -> io::Result<bool> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.jobs[index].state,
+            JobState::Queued | JobState::Paused | JobState::Failed | JobState::Interrupted
+        ) {
+            return Ok(false);
+        }
+        let snapshot = self.jobs[index].clone();
+        {
+            let job = &mut self.jobs[index];
+            job.state = JobState::Queued;
+            job.queued_due_at_ms = Some(now_ms());
+            job.detail = detail.to_string();
+            job.error = None;
+            job.updated_at_ms = now_ms();
+        }
+        if let Err(error) = self.persist("queue_resume") {
+            self.jobs[index] = snapshot;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Records that a due-now queued job could not start: the
+    /// marker clears so the row is not dispatched again on the next
+    /// startup, and a row still Queued flips to Failed with the
+    /// error, the same resting state a failed start leaves a
+    /// one-shot job in. A recurring series keeps its armed next run
+    /// either way. Returns false when the id is unknown or the row
+    /// carries no marker (its start already recorded the outcome).
+    pub fn fail_queued_due(&mut self, id: &str, error: &str) -> io::Result<bool> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if self.jobs[index].queued_due_at_ms.is_none() {
+            return Ok(false);
+        }
+        let snapshot = self.jobs[index].clone();
+        {
+            let job = &mut self.jobs[index];
+            job.queued_due_at_ms = None;
+            if job.state == JobState::Queued {
+                job.state = JobState::Failed;
+                job.detail = "Could not start".to_string();
+                job.error = Some(error.to_string());
+            }
+            job.updated_at_ms = now_ms();
+        }
+        if let Err(error) = self.persist("fail_queued_due") {
             self.jobs[index] = snapshot;
             return Err(error);
         }
@@ -865,6 +973,7 @@ impl JobStore {
                     job.state = JobState::Interrupted;
                     job.detail = "App closed while downloading · resume from the saved checkpoint".to_string();
                 }
+                job.queued_due_at_ms = None;
                 job.updated_at_ms = now_ms();
                 flipped += 1;
             }
@@ -926,6 +1035,7 @@ impl JobStore {
             job.checkpoint_path = None;
         }
         job.scheduled_at_ms = Some(next);
+        job.queued_due_at_ms = None;
         job.detail = "Waiting for next scheduled run".to_string();
         job.error = None;
         job.updated_at_ms = now_ms();
@@ -941,6 +1051,11 @@ impl JobStore {
     /// occurrence. A stale fired time (the app was closed past it)
     /// jumps straight to the next future grid point instead of
     /// arming a past time the dispatcher would fire at once.
+    /// A queued row also gains the due-now marker: advancing moves
+    /// `scheduled_at_ms` to the future next run before the start
+    /// command runs, and without the marker that window would read
+    /// as waiting for the next run instead of starting now, both
+    /// to the parallel-slot gate and after a restart in between.
     /// Returns the next fire time, or None when there is none
     /// (one-shot job, unknown id, or the series reached its end —
     /// the schedule fields are cleared then).
@@ -954,6 +1069,17 @@ impl JobStore {
         };
         if let Some(armed) = job.scheduled_at_ms {
             if armed > fired_at_ms {
+                // Already armed for this occurrence. A queued row
+                // being dispatched still needs its due-now marker,
+                // or the future armed time hides it from the gate.
+                if job.state == JobState::Queued && job.queued_due_at_ms.is_none() {
+                    let snapshot = self.jobs[index].clone();
+                    self.jobs[index].queued_due_at_ms = Some(now_ms());
+                    if let Err(error) = self.save() {
+                        self.jobs[index] = snapshot;
+                        return Err(error);
+                    }
+                }
                 return Ok(Some(armed));
             }
         }
@@ -968,6 +1094,9 @@ impl JobStore {
             self.jobs[index].clear_schedule();
         } else {
             self.jobs[index].scheduled_at_ms = next;
+        }
+        if self.jobs[index].state == JobState::Queued {
+            self.jobs[index].queued_due_at_ms = Some(now_ms());
         }
         if let Err(error) = self.save() {
             self.jobs[index] = snapshot;
@@ -1001,6 +1130,7 @@ impl JobStore {
         self.jobs[index].recurrence_retries += 1;
         if self.jobs[index].recurrence_retries >= cap {
             self.jobs[index].clear_schedule();
+            self.jobs[index].queued_due_at_ms = None;
             // The stopped series is a failed job, not a queued one
             // that will never fire: earlier failures already flipped
             // the row back to Queued, so say Failed here.
@@ -1028,6 +1158,7 @@ impl JobStore {
                 // schedule and leave the row Failed, like the
                 // cap-hit branch above.
                 self.jobs[index].clear_schedule();
+                self.jobs[index].queued_due_at_ms = None;
                 self.jobs[index].state = JobState::Failed;
                 self.jobs[index].detail = "Series ended".to_string();
                 self.jobs[index].updated_at_ms = now_ms();
@@ -1048,6 +1179,7 @@ impl JobStore {
                 job.state = JobState::Queued;
             }
             job.scheduled_at_ms = Some(next);
+            job.queued_due_at_ms = None;
             job.detail = "Start failed · retrying at next scheduled run".to_string();
             job.updated_at_ms = now_ms();
         }
@@ -1087,6 +1219,7 @@ impl JobStore {
             }
             None => {
                 self.jobs[index].clear_schedule();
+                self.jobs[index].queued_due_at_ms = None;
                 if let Err(error) = self.save() {
                     self.jobs[index] = snapshot;
                     return Err(error);
@@ -1122,6 +1255,7 @@ impl JobStore {
                 }
                 None => {
                     self.jobs[index].clear_schedule();
+                    self.jobs[index].queued_due_at_ms = None;
                     changed = true;
                 }
             }
@@ -1278,6 +1412,7 @@ impl JobStore {
                 representation_id: info.representation_id,
                 audio_representation_id: info.audio_representation_id,
                 scheduled_at_ms: None,
+                queued_due_at_ms: None,
                 recurrence: None,
                 recurrence_weekday: None,
                 recurrence_end_ms: None,
@@ -1313,6 +1448,7 @@ impl JobStore {
                 representation_id: None,
                 audio_representation_id: None,
                 scheduled_at_ms: None,
+                queued_due_at_ms: None,
                 recurrence: None,
                 recurrence_weekday: None,
                 recurrence_end_ms: None,
@@ -1397,6 +1533,7 @@ mod tests {
             representation_id: None,
             audio_representation_id: None,
             scheduled_at_ms: None,
+            queued_due_at_ms: None,
             recurrence: None,
             recurrence_weekday: None,
             recurrence_end_ms: None,
@@ -1552,6 +1689,7 @@ mod tests {
         store.start_job(fresh).unwrap();
         let row = store.get("job-browser").expect("row must exist");
         assert_eq!(row.session.as_ref().map(|session| session.cookies.as_deref()), Some(Some("sessionid=abc123; token=xyz")));
+        assert_eq!(row.origin, JobOrigin::Browser, "a restart keeps the job origin");
         // A fresh record that DOES carry a session replaces the stored one.
         let mut replacement = sample_record("job-browser");
         replacement.session = Some(SessionHeaders {
@@ -2484,6 +2622,172 @@ mod tests {
         // occurrence fires at or after the end, so the series ends.
         assert_eq!(store.advance_schedule("daily-end", anchor + MS_PER_DAY).unwrap(), None);
         let row = store.get("daily-end").unwrap();
+        assert!(row.recurrence.is_none(), "an ended series loses its recurrence");
+        assert!(row.scheduled_at_ms.is_none(), "an ended series loses its armed time");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_resume_is_due_now_and_keeps_the_armed_run() {
+        let dir = test_dir("queue-resume");
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        // A paused recurring occurrence: the armed next run is in
+        // the future, so the row alone does not read as due.
+        let mut record = recurring_record("daily-resume", Recurrence::Daily, anchor);
+        record.state = JobState::Paused;
+        record.scheduled_at_ms = Some(next);
+        store.upsert(record).unwrap();
+        assert!(!store.get("daily-resume").unwrap().is_due_queued(now_ms()));
+        assert!(store.queue_resume("daily-resume", "Waiting for a free slot").unwrap());
+        let row = store.get("daily-resume").unwrap();
+        assert_eq!(row.state, JobState::Queued);
+        assert!(row.queued_due_at_ms.is_some(), "the resume is due now, durably");
+        assert_eq!(row.scheduled_at_ms, Some(next), "the armed next run is untouched");
+        assert!(row.is_due_queued(now_ms()), "a queued resume holds a slot claim");
+        // The marker survives a reload, so a restart still
+        // dispatches the resume instead of waiting for the next run.
+        let (reloaded, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none());
+        let row = reloaded.get("daily-resume").unwrap();
+        assert!(row.is_due_queued(now_ms()));
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        // Starting consumes the marker and keeps the armed run.
+        let mut store = reloaded;
+        let fresh = JobRecord::new_desktop(
+            "daily-resume",
+            "archive.zip",
+            "https://example.com/archive.zip",
+            JobKind::Direct,
+            Some(std::path::Path::new("/tmp/archive.zip")),
+        );
+        store.start_job(fresh).unwrap();
+        let row = store.get("daily-resume").unwrap();
+        assert!(row.queued_due_at_ms.is_none(), "a started job carries no due marker");
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        // Finished and unknown rows cannot queue a resume.
+        assert!(!store.queue_resume("missing", "Waiting").unwrap());
+        store.update_state("daily-resume", JobState::Completed, Some("Saved"), None).unwrap();
+        assert!(!store.queue_resume("daily-resume", "Waiting").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_marks_the_fired_occurrence_due_until_it_starts() {
+        let dir = test_dir("advance-due");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        store.upsert(recurring_record("daily-due", Recurrence::Daily, anchor)).unwrap();
+        assert_eq!(store.advance_schedule("daily-due", anchor).unwrap(), Some(anchor + MS_PER_DAY));
+        let row = store.get("daily-due").unwrap();
+        assert_eq!(row.scheduled_at_ms, Some(anchor + MS_PER_DAY));
+        assert!(row.is_due_queued(now_ms()), "the fired occurrence stays due while its start is in flight");
+        // A second advance for the same occurrence returns the
+        // armed time and does not advance again.
+        assert_eq!(store.advance_schedule("daily-due", anchor).unwrap(), Some(anchor + MS_PER_DAY));
+        assert_eq!(store.get("daily-due").unwrap().scheduled_at_ms, Some(anchor + MS_PER_DAY));
+        // A failed start hands the row back to the next run: the
+        // marker clears and the armed time stands.
+        assert_eq!(store.note_schedule_failure("daily-due").unwrap(), Some(anchor + MS_PER_DAY));
+        let row = store.get("daily-due").unwrap();
+        assert!(row.queued_due_at_ms.is_none());
+        assert!(!row.is_due_queued(now_ms()), "waiting for the next run holds no slot");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_queued_start_clears_the_marker_and_keeps_the_series() {
+        let dir = test_dir("queue-resume-fail");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let mut record = recurring_record("daily-resume-fail", Recurrence::Daily, anchor);
+        record.state = JobState::Paused;
+        record.scheduled_at_ms = Some(next);
+        store.upsert(record).unwrap();
+        assert!(store.queue_resume("daily-resume-fail", "Waiting for a free slot").unwrap());
+        assert!(store.fail_queued_due("daily-resume-fail", "probe failed").unwrap());
+        let row = store.get("daily-resume-fail").unwrap();
+        assert_eq!(row.state, JobState::Failed);
+        assert!(row.queued_due_at_ms.is_none(), "a failed resume is not redispatched on restart");
+        assert_eq!(row.scheduled_at_ms, Some(next), "the series keeps its armed run");
+        assert_eq!(row.recurrence, Some(Recurrence::Daily));
+        assert!(!store.fail_queued_due("daily-resume-fail", "again").unwrap());
+        // The dispatcher re-queues the series right after recording
+        // the failure, so the next run still fires this session
+        // instead of the row resting Failed until a restart. The
+        // checkpoint survives for that run to resume, and with the
+        // marker gone the row holds no slot while it waits, so the
+        // failed start is not retried at once.
+        assert_eq!(store.requeue_recurring("daily-resume-fail").unwrap(), Some(next));
+        let row = store.get("daily-resume-fail").unwrap();
+        assert_eq!(row.state, JobState::Queued);
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        assert!(row.queued_due_at_ms.is_none(), "waiting for the next run carries no due marker");
+        assert!(!row.is_due_queued(now_ms()), "waiting for the next run holds no slot");
+        assert_eq!(row.target_path.as_deref(), Some("/tmp/archive.zip"));
+        assert!(row.checkpoint_path.is_some(), "the next run resumes the kept checkpoint");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_queued_start_with_stale_armed_run_requeues_to_the_future() {
+        let dir = test_dir("queue-resume-fail-stale");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        // The armed run is genuinely past: the resume waited in the
+        // queue past it. Re-queueing must land on the next future
+        // grid point, never the past time, or the dispatcher would
+        // retry the failed start at once.
+        let past = anchor - 2 * MS_PER_DAY;
+        assert!(past < now_ms(), "test setup: the armed time must be past");
+        let mut record = recurring_record("daily-resume-stale", Recurrence::Daily, anchor);
+        record.state = JobState::Paused;
+        record.scheduled_at_ms = Some(past);
+        store.upsert(record).unwrap();
+        assert!(store.queue_resume("daily-resume-stale", "Waiting for a free slot").unwrap());
+        assert!(store.fail_queued_due("daily-resume-stale", "probe failed").unwrap());
+        let next = store.requeue_recurring("daily-resume-stale").unwrap().unwrap();
+        assert!(next > now_ms(), "a stale armed time must recompute to a future grid point");
+        assert_eq!(next % MS_PER_DAY, anchor % MS_PER_DAY, "the recomputed time stays on the daily grid");
+        let row = store.get("daily-resume-stale").unwrap();
+        assert_eq!(row.state, JobState::Queued);
+        assert_eq!(row.scheduled_at_ms, Some(next));
+        assert!(!row.is_due_queued(now_ms()), "the recomputed run does not dispatch at once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_queued_start_without_a_next_run_rests_failed() {
+        let dir = test_dir("queue-resume-fail-rest");
+        let (mut store, _) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        // One-shot queued resume: no series to re-queue, the row
+        // rests Failed with its marker cleared.
+        let mut one_shot = sample_record("once-resume-fail");
+        one_shot.state = JobState::Paused;
+        store.upsert(one_shot).unwrap();
+        assert!(store.queue_resume("once-resume-fail", "Waiting for a free slot").unwrap());
+        assert!(store.fail_queued_due("once-resume-fail", "probe failed").unwrap());
+        assert_eq!(store.requeue_recurring("once-resume-fail").unwrap(), None);
+        let row = store.get("once-resume-fail").unwrap();
+        assert_eq!(row.state, JobState::Failed);
+        assert!(row.queued_due_at_ms.is_none());
+        // A series whose end has arrived rests Failed too, and its
+        // schedule is cleared so no later run can fire.
+        let mut ended = recurring_record("daily-resume-ended", Recurrence::Daily, anchor);
+        ended.state = JobState::Paused;
+        ended.scheduled_at_ms = Some(next);
+        ended.recurrence_end_ms = Some(next);
+        store.upsert(ended).unwrap();
+        assert!(store.queue_resume("daily-resume-ended", "Waiting for a free slot").unwrap());
+        assert!(store.fail_queued_due("daily-resume-ended", "probe failed").unwrap());
+        assert_eq!(store.requeue_recurring("daily-resume-ended").unwrap(), None);
+        let row = store.get("daily-resume-ended").unwrap();
+        assert_eq!(row.state, JobState::Failed, "the ended series rests Failed, visible to the user");
+        assert!(row.queued_due_at_ms.is_none());
         assert!(row.recurrence.is_none(), "an ended series loses its recurrence");
         assert!(row.scheduled_at_ms.is_none(), "an ended series loses its armed time");
         let _ = fs::remove_dir_all(&dir);

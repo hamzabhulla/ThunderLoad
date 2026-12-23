@@ -351,11 +351,16 @@ function renderLinkJobs() {
       globalThis.ThunderLink ? ThunderLink.jobProgressText(job, job.speedBps) : (job.state || "")));
     if (job.state === "Downloading" || job.state === "Paused" || job.state === "Queued") {
       const actions = el("span", "link-job-actions");
-      const toggle = el("button", "download-btn", job.state === "Paused" ? "Resume" : "Pause");
-      toggle.addEventListener("click", () => { void controlLinkJob(job.id, job.state === "Paused" ? "resume" : "pause", toggle); });
+      // A queued job has no transfer to pause; Cancel is its
+      // only control until a slot frees and it starts.
+      if (job.state !== "Queued") {
+        const toggle = el("button", "download-btn", job.state === "Paused" ? "Resume" : "Pause");
+        toggle.addEventListener("click", () => { void controlLinkJob(job.id, job.state === "Paused" ? "resume" : "pause", toggle); });
+        actions.append(toggle);
+      }
       const cancel = el("button", "download-btn", "Cancel");
       cancel.addEventListener("click", () => { void controlLinkJob(job.id, "cancel", cancel); });
-      actions.append(toggle, cancel);
+      actions.append(cancel);
       meta.append(actions);
     }
     row.append(meta);

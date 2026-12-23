@@ -908,13 +908,13 @@
   function syncPanelDownloadWatchdog() {
     clearTimeout(panelDownloadWatchdogTimer);
     panelDownloadWatchdogTimer = null;
-    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadState.phase !== "browser" && panelDownloadState.phase !== "paused" && panelDownloadJobId) {
+    if (panelDownloadState && panelDownloadState.phase !== "complete" && panelDownloadState.phase !== "error" && panelDownloadState.phase !== "browser" && panelDownloadState.phase !== "paused" && panelDownloadState.phase !== "queued" && panelDownloadJobId) {
       panelDownloadWatchdogTimer = setTimeout(onPanelDownloadSilent, PANEL_DOWNLOAD_SILENCE_MS);
     }
   }
   async function onPanelDownloadSilent() {
     panelDownloadWatchdogTimer = null;
-    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || panelDownloadState.phase === "browser" || !panelDownloadJobId) return;
+    if (!panelDownloadState || panelDownloadState.phase === "complete" || panelDownloadState.phase === "error" || panelDownloadState.phase === "browser" || panelDownloadState.phase === "queued" || !panelDownloadJobId) return;
     const jobId = panelDownloadJobId;
     // Re-check with the background: a download the worker still
     // tracks is alive (slow start, big file), so the wait
@@ -997,6 +997,7 @@
     if (state.phase === "complete") return state.text || "Download complete";
     if (state.phase === "preparing") return state.text || "Preparing download…";
     if (state.phase === "paused") return "Paused";
+    if (state.phase === "queued") return "Waiting for a free slot in ThunderLoad…";
     const percent = typeof state.percent === "number" ? Math.max(0, Math.min(100, Math.round(state.percent))) : null;
     const downloaded = formatBytes(state.downloaded);
     const total = formatBytes(state.total);
@@ -1056,7 +1057,7 @@
     // the job, so control is one call away.
     let actions = section.querySelector(".p-progress-actions");
     const controllable = panelDownloadJobId
-      && (panelDownloadState.phase === "downloading" || panelDownloadState.phase === "paused" || panelDownloadState.phase === "preparing");
+      && (panelDownloadState.phase === "downloading" || panelDownloadState.phase === "paused" || panelDownloadState.phase === "preparing" || panelDownloadState.phase === "queued");
     if (!controllable) {
       if (actions) actions.remove();
     } else {
@@ -1066,17 +1067,21 @@
         section.append(actions);
       }
       actions.replaceChildren();
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "p-dl";
-      toggle.textContent = panelDownloadState.phase === "paused" ? "Resume" : "Pause";
-      toggle.addEventListener("click", () => controlPanelDownload(panelDownloadState?.phase === "paused" ? "resume" : "pause", toggle));
+      // A queued job has no transfer to pause; Cancel only.
+      if (panelDownloadState.phase !== "queued") {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "p-dl";
+        toggle.textContent = panelDownloadState.phase === "paused" ? "Resume" : "Pause";
+        toggle.addEventListener("click", () => controlPanelDownload(panelDownloadState?.phase === "paused" ? "resume" : "pause", toggle));
+        actions.append(toggle);
+      }
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "p-dl";
       cancel.textContent = "Cancel";
       cancel.addEventListener("click", () => controlPanelDownload("cancel", cancel));
-      actions.append(toggle, cancel);
+      actions.append(cancel);
     }
     return section;
   }
@@ -2201,6 +2206,10 @@
         if (isPanelOpen()) progressSection();
         // A progress event resets the silence clock even with
         // the panel closed (progressSection above only runs open).
+        syncPanelDownloadWatchdog();
+      } else if (event.event === "download.queued") {
+        panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "queued" };
+        if (isPanelOpen()) progressSection();
         syncPanelDownloadWatchdog();
       } else if (event.event === "download.paused") {
         panelDownloadState = { ...(panelDownloadState || { label: "Download" }), phase: "paused" };

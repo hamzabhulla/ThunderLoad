@@ -4,7 +4,7 @@
 // Windows opens a black console titled with the exe path next to the app
 // window — and closing that console kills the app process. Debug builds
 // keep the console so eprintln! logs stay visible during development.
-use std::{collections::HashMap, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
@@ -117,6 +117,144 @@ fn job_has_live_task(job_id: &str) -> bool {
         Ok(controls) => has_live(&controls),
         Err(poisoned) => has_live(&poisoned.into_inner()),
     }
+}
+
+/// The simultaneous-download limit from Settings. The frontend owns
+/// the setting (localStorage) and syncs it here on load and on every
+/// change; the value is also persisted next to the speed limit so a
+/// browser start that lands before the webview loads still sees the
+/// user's choice. None means not known yet (first run after an
+/// upgrade, before the frontend syncs): browser jobs queue instead
+/// of guessing a limit the user may not have chosen, and the
+/// frontend dispatcher starts them once it knows the setting.
+/// `starting` holds jobs whose start command is in flight but whose
+/// control channel may not be registered yet (a direct start
+/// reserves its target first), so a browser claim cannot take a
+/// slot a desktop start is already on its way into.
+#[derive(Default)]
+struct ParallelGate {
+    limit: Option<usize>,
+    starting: HashSet<String>,
+}
+
+impl ParallelGate {
+    fn note_starting(&mut self, job_id: &str) -> bool {
+        self.starting.insert(job_id.to_string())
+    }
+
+    /// Claims a slot for a browser start or resume. Due queued jobs
+    /// count against the limit too: the frontend dispatcher is
+    /// about to start them into the free slots, and a browser job
+    /// claiming one of those slots first would run over the limit
+    /// once the dispatcher fires, as well as jumping the queue.
+    fn claim_browser_slot(
+        &mut self,
+        job_id: &str,
+        live: &HashSet<String>,
+        due_queued: &HashSet<String>,
+    ) -> bool {
+        let Some(limit) = self.limit else { return false };
+        let active: HashSet<&String> = live.iter().chain(self.starting.iter()).collect();
+        let waiting = due_queued
+            .iter()
+            .filter(|id| id.as_str() != job_id && !active.contains(id))
+            .count();
+        if active.len() + waiting >= limit {
+            return false;
+        }
+        self.starting.insert(job_id.to_string());
+        true
+    }
+}
+
+static PARALLEL_GATE: OnceLock<Mutex<ParallelGate>> = OnceLock::new();
+
+fn parallel_gate() -> &'static Mutex<ParallelGate> {
+    PARALLEL_GATE.get_or_init(|| Mutex::new(ParallelGate::default()))
+}
+
+fn lock_parallel_gate() -> std::sync::MutexGuard<'static, ParallelGate> {
+    match parallel_gate().lock() {
+        Ok(gate) => gate,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Removes a job from the gate's starting set when its start command
+/// returns, however it returns. By then a spawned task holds a live
+/// control channel and counts through that instead; a failed start
+/// frees the slot it was on its way into.
+struct StartingSlot(Option<String>);
+
+impl Drop for StartingSlot {
+    fn drop(&mut self) {
+        if let Some(job_id) = &self.0 {
+            lock_parallel_gate().starting.remove(job_id);
+        }
+    }
+}
+
+/// Marks a start command in flight. Every start command calls this
+/// first, desktop and browser alike; only browser starts are gated
+/// on the limit, desktop starts just become visible to the gate. A
+/// browser start that already claimed its slot nests inside that
+/// claim, so the inner mark is a no-op and its drop removes
+/// nothing.
+fn note_starting(job_id: &str) -> StartingSlot {
+    if lock_parallel_gate().note_starting(job_id) {
+        StartingSlot(Some(job_id.to_string()))
+    } else {
+        StartingSlot(None)
+    }
+}
+
+fn live_job_ids() -> HashSet<String> {
+    let collect = |controls: &HashMap<String, watch::Sender<DownloadControl>>| {
+        controls
+            .iter()
+            .filter(|(_, sender)| !sender.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    match job_controls().lock() {
+        Ok(controls) => collect(&controls),
+        Err(poisoned) => collect(&poisoned.into_inner()),
+    }
+}
+
+/// Queued rows due to start as soon as a slot frees: the jobs the
+/// frontend dispatcher will start into free slots. A future
+/// schedule is not waiting for a slot and does not count, unless
+/// the row carries the due-now marker (a queued resume, or an
+/// occurrence whose schedule already advanced), which is exactly
+/// the case the future armed time would otherwise hide.
+fn due_queued_job_ids() -> HashSet<String> {
+    let Some(store) = JOB_STORE.get() else { return HashSet::new() };
+    let Ok(store) = store.lock() else { return HashSet::new() };
+    let now = thunderload_engine::now_ms();
+    store
+        .all()
+        .iter()
+        .filter(|record| record.is_due_queued(now))
+        .map(|record| record.id.clone())
+        .collect()
+}
+
+/// Claims a parallel slot for a browser start or resume, or None
+/// when every slot is taken (or the limit is not known yet): the
+/// caller queues the job instead of starting it.
+fn claim_browser_slot(job_id: &str) -> Option<StartingSlot> {
+    let live = live_job_ids();
+    let due_queued = due_queued_job_ids();
+    if lock_parallel_gate().claim_browser_slot(job_id, &live, &due_queued) {
+        Some(StartingSlot(Some(job_id.to_string())))
+    } else {
+        None
+    }
+}
+
+fn job_is_starting_or_live(job_id: &str) -> bool {
+    job_has_live_task(job_id) || lock_parallel_gate().starting.contains(job_id)
 }
 
 /// Jobs that already finished successfully, with the time they completed.
@@ -441,6 +579,26 @@ async fn set_speed_limit(bytes_per_second: u64, app: tauri::AppHandle) -> Result
     let config_dir = app.path().app_config_dir().map_err(|error| error.to_string())?;
     tokio::fs::create_dir_all(&config_dir).await.map_err(|error| error.to_string())?;
     tokio::fs::write(config_dir.join("speed-limit.bytes"), limit.to_string()).await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The frontend syncs the Simultaneous downloads setting here on
+/// load and on every change, so the backend can hold browser
+/// starts and resumes to the same limit the dispatcher uses. The
+/// value is persisted like the speed limit, so the next launch
+/// knows it before the webview loads. Settings only offers 1 to 4;
+/// anything else is refused rather than clamped into a limit the
+/// user never chose.
+#[tauri::command]
+async fn set_parallel_limit(parallel: usize, app: tauri::AppHandle) -> Result<(), String> {
+    if !(1..=4).contains(&parallel) {
+        return Err("Simultaneous downloads must be between 1 and 4.".into());
+    }
+    lock_parallel_gate().limit = Some(parallel);
+    let config_dir = app.path().app_config_dir().map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&config_dir).await.map_err(|error| error.to_string())?;
+    tokio::fs::write(config_dir.join("parallel-limit.count"), parallel.to_string()).await
         .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -1015,6 +1173,7 @@ async fn start_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let _starting = note_starting(&job_id);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS download URLs are supported".into());
     }
@@ -1106,6 +1265,7 @@ async fn start_hls_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let _starting = note_starting(&job_id);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1138,6 +1298,7 @@ async fn start_hls_download(
     let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
     register_job_control(&job_id, control_tx)?;
     let mut record = JobRecord::new_desktop(&job_id, &safe_filename(&filename, "video.mp4"), &url, JobKind::Hls, None);
+    record.connections = Some(connections);
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = representation_id.clone();
     record.audio_representation_id = audio_representation_id.clone();
@@ -1263,6 +1424,7 @@ async fn start_hls_live_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let _starting = note_starting(&job_id);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1451,6 +1613,7 @@ async fn start_dash_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let _starting = note_starting(&job_id);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS DASH manifests are supported".into());
     }
@@ -1470,6 +1633,7 @@ async fn start_dash_download(
     let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
     register_job_control(&job_id, control_tx)?;
     let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Dash, None);
+    record.connections = Some(connections);
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = Some(representation_id.clone());
     record.audio_representation_id = audio_representation_id.clone();
@@ -1673,6 +1837,7 @@ async fn start_ytdlp_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let _starting = note_starting(&job_id);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS page URLs are supported".into());
     }
@@ -1957,6 +2122,11 @@ struct SyncJob {
     created_at: u64,
     #[serde(default)]
     scheduled_at: Option<u64>,
+    /// Due-now marker for a queued resume the store does not know
+    /// yet, carried so the inserted row is dispatchable and counts
+    /// against the parallel limit like any other queued resume.
+    #[serde(default)]
+    queued_due_at: Option<u64>,
     #[serde(default)]
     representation_id: Option<String>,
     #[serde(default)]
@@ -2056,6 +2226,7 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         representation_id: job.representation_id,
         audio_representation_id: job.audio_representation_id,
         scheduled_at_ms: job.scheduled_at,
+        queued_due_at_ms: if state == JobState::Queued { job.queued_due_at } else { None },
         recurrence,
         recurrence_weekday,
         recurrence_end_ms,
@@ -2188,6 +2359,69 @@ async fn cancel_queued_job(job_id: String) -> Result<(), String> {
     if refused {
         return Err("This download has already started — cancel it from the queue instead.".into());
     }
+    Ok(())
+}
+
+/// Queues a desktop resume in the durable store before the
+/// frontend flips its row to Queued. The row carries the due-now
+/// marker, so the parallel-slot gate counts it while it waits and
+/// a restart still dispatches it, including a recurring series
+/// whose armed next run is in the future. Returns false when the
+/// store does not know the job yet: the frontend then syncs its
+/// queued row in through `sync_jobs`, marker included. A live
+/// recording, a running job and a finished job are refused, and a
+/// failed write is an error, never a queued row only the frontend
+/// can see.
+#[tauri::command]
+async fn queue_resume(job_id: String) -> Result<bool, String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    if job_is_starting_or_live(&job_id) {
+        return Err("This download is already running.".into());
+    }
+    let store = JOB_STORE
+        .get()
+        .ok_or_else(|| "The job history is not available, so the resume could not be queued.".to_string())?;
+    let mut store = store
+        .lock()
+        .map_err(|_| "The job history is not available, so the resume could not be queued.".to_string())?;
+    let Some(record) = store.get(&job_id) else {
+        return Ok(false);
+    };
+    if record.live {
+        return Err("A live recording cannot be resumed".into());
+    }
+    if matches!(
+        record.state,
+        JobState::Downloading | JobState::Completed | JobState::Cancelled
+    ) {
+        return Err("This download cannot be resumed.".into());
+    }
+    note_job_store(
+        "queue_resume",
+        store.queue_resume(&job_id, "Resume queued from saved checkpoint"),
+    )
+    .map_err(|error| format!("The resume could not be saved to the job history: {error}"))
+}
+
+/// Records that a due-now queued job could not start, so its
+/// marker clears instead of dispatching it again on the next
+/// startup. The frontend dispatcher calls this on the start
+/// failure path for a queued resume; a scheduled occurrence
+/// failure goes through `note_schedule_failure` instead, which
+/// counts against the series retry cap.
+#[tauri::command]
+async fn note_queued_start_failure(job_id: String, error: String) -> Result<(), String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let Some(store) = JOB_STORE.get() else {
+        return Ok(());
+    };
+    let mut store = store.lock().map_err(|error| error.to_string())?;
+    note_job_store("fail_queued_due", store.fail_queued_due(&job_id, &error))
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -2409,18 +2643,100 @@ impl LinkHost for DesktopLinkHost {
                 .clone()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| default_name.to_string());
+            // Computed before the start so the frontend row can
+            // carry it as its representationId: a UI resume re-runs
+            // the identical selector chain. A yt-dlp row carries the
+            // whole selector there and no audio id beside it, or the
+            // dispatcher would append the audio id a second time.
+            let selector = link_format_selector(
+                request.format_selector.clone(),
+                request.representation_id.clone(),
+                request.audio_representation_id.clone(),
+            );
+            let job_kind = match kind.as_str() {
+                "hls" => JobKind::Hls,
+                "dash" => JobKind::Dash,
+                "ytdlp" => JobKind::YtDlp,
+                _ => JobKind::Direct,
+            };
+            let row_representation_id = if kind == "ytdlp" {
+                Some(selector.clone())
+            } else {
+                representation_id.clone()
+            };
+            let row_audio_representation_id = if kind == "ytdlp" {
+                None
+            } else {
+                request.audio_representation_id.clone()
+            };
+            // The simultaneous limit holds for browser starts too.
+            // With no slot free the job is queued, never refused:
+            // the durable row and the frontend row both say Queued,
+            // the extension sees Waiting, and the frontend
+            // dispatcher starts it when a slot frees, through the
+            // same start commands a desktop job uses. The row
+            // carries everything that start needs, session included.
+            let Some(_slot) = claim_browser_slot(&job_id) else {
+                let mut record = JobRecord::new_desktop(
+                    &job_id,
+                    &safe_filename(&filename, default_name),
+                    &url,
+                    job_kind,
+                    None,
+                );
+                record.state = JobState::Queued;
+                record.origin = JobOrigin::Browser;
+                record.live = live;
+                record.connections = Some(connections);
+                record.representation_id = row_representation_id.clone();
+                record.audio_representation_id = row_audio_representation_id.clone();
+                record.session = session;
+                record.detail = "Waiting for a free slot".to_string();
+                // A queued job the store refused is not queued at
+                // all: no durable row means the gate cannot count
+                // it and a restart loses it, so say so instead of
+                // reporting Waiting.
+                let mut saved = None;
+                with_job_store(|store| {
+                    saved = Some(note_job_store("upsert", store.upsert(record)));
+                });
+                match saved {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        return Err(LinkError::new(format!(
+                            "The download could not be queued: {error}"
+                        )));
+                    }
+                    None => {
+                        return Err(LinkError::new(
+                            "The download could not be queued: the job history is not available",
+                        ));
+                    }
+                }
+                let _ = app.emit(
+                    "link-job-started",
+                    json!({
+                        "jobId": job_id,
+                        "name": safe_filename(&filename, default_name),
+                        "url": url,
+                        "kind": kind,
+                        "status": "Queued",
+                        "targetPath": null,
+                        "representationId": row_representation_id,
+                        "audioRepresentationId": row_audio_representation_id,
+                        "connections": connections,
+                        "live": live,
+                    }),
+                );
+                emit_job_event(&app, "download-queued", json!({ "jobId": job_id }));
+                return Ok(job_id);
+            };
             // Store the browser session on the row before starting:
             // start_job preserves an existing row's session and the
             // start commands load it back through job_session, the
             // same handoff a desktop resume of a browser job uses.
             let stored_session_row = session.is_some();
             if let Some(session) = session {
-                let job_kind = match kind.as_str() {
-                    "hls" => JobKind::Hls,
-                    "dash" => JobKind::Dash,
-                    "ytdlp" => JobKind::YtDlp,
-                    _ => JobKind::Direct,
-                };
                 let mut record = JobRecord::new_desktop(
                     &job_id,
                     &safe_filename(&filename, default_name),
@@ -2433,14 +2749,6 @@ impl LinkHost for DesktopLinkHost {
                     let _ = note_job_store("upsert", store.upsert(record));
                 });
             }
-            // Computed before the start so the frontend row can
-            // carry it as its representationId: a UI resume re-runs
-            // the identical selector chain.
-            let selector = link_format_selector(
-                request.format_selector.clone(),
-                request.representation_id.clone(),
-                request.audio_representation_id.clone(),
-            );
             let started = match kind.as_str() {
                 "hls" if live => {
                     start_hls_live_download(
@@ -2545,11 +2853,6 @@ impl LinkHost for DesktopLinkHost {
             // have a row to land on. The row carries the target and
             // representation ids so a later UI pause/resume/cancel
             // behaves exactly like a desktop-started job.
-            let representation_id = if kind == "ytdlp" {
-                Some(selector)
-            } else {
-                representation_id.clone()
-            };
             let _ = app.emit(
                 "link-job-started",
                 json!({
@@ -2557,9 +2860,10 @@ impl LinkHost for DesktopLinkHost {
                     "name": safe_filename(&filename, default_name),
                     "url": url,
                     "kind": kind,
+                    "status": "Downloading",
                     "targetPath": target_path,
-                    "representationId": representation_id,
-                    "audioRepresentationId": request.audio_representation_id.clone(),
+                    "representationId": row_representation_id,
+                    "audioRepresentationId": row_audio_representation_id,
                     "connections": connections,
                     "live": live,
                 }),
@@ -2714,6 +3018,79 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
     if record.live {
         return Err("A live recording cannot be resumed".to_string());
     }
+    if job_is_starting_or_live(job_id) {
+        return Err("This download is already running.".to_string());
+    }
+    // A resume that can never start says so now, queued or not,
+    // instead of waiting for a slot and failing then.
+    match record.kind {
+        JobKind::Dash
+            if record
+                .representation_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("This DASH download has no saved quality".to_string());
+        }
+        JobKind::YtDlp
+            if record
+                .representation_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("This download has no saved format".to_string());
+        }
+        _ => {}
+    }
+    let kind = match record.kind {
+        JobKind::Direct => "direct",
+        JobKind::Hls => "hls",
+        JobKind::Dash => "dash",
+        JobKind::YtDlp => "ytdlp",
+    };
+    // The simultaneous limit holds for browser resumes too. With
+    // no slot free the job goes back to Queued with the due-now
+    // marker, checkpoint and session kept, and the frontend
+    // dispatcher restarts it when a slot frees. The marker is
+    // what makes the resume due despite a recurring series armed
+    // next run in the future, in the gate and after a restart.
+    // The frontend row flips with it, or it would keep saying
+    // Paused and never be dispatched.
+    let Some(_slot) = claim_browser_slot(job_id) else {
+        let queued = {
+            let store = JOB_STORE
+                .get()
+                .ok_or_else(|| "Job history is unavailable".to_string())?;
+            let mut store = store
+                .lock()
+                .map_err(|_| "Job history is unavailable".to_string())?;
+            note_job_store(
+                "queue_resume",
+                store.queue_resume(job_id, "Waiting for a free slot"),
+            )
+            .map_err(|error| format!("The resume could not be queued: {error}"))?
+        };
+        if !queued {
+            return Err("This download cannot be resumed.".to_string());
+        }
+        let _ = app.emit(
+            "link-job-started",
+            json!({
+                "jobId": job_id,
+                "name": record.name,
+                "url": record.url,
+                "kind": kind,
+                "status": "Queued",
+                "queuedDueAt": thunderload_engine::now_ms(),
+                "targetPath": record.target_path,
+                "representationId": record.representation_id,
+                "audioRepresentationId": record.audio_representation_id,
+                "connections": record.connections,
+            }),
+        );
+        emit_job_event(&app, "download-queued", json!({ "jobId": job_id }));
+        return Ok(());
+    };
     let connections = record
         .connections
         .unwrap_or(DEFAULT_RESUMABLE_CONNECTIONS)
@@ -2786,12 +3163,6 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
     // Tell the frontend the job is running again: without this the
     // row keeps saying Paused while the backend downloads, and a UI
     // resume would queue a second start the backend refuses.
-    let kind = match record.kind {
-        JobKind::Direct => "direct",
-        JobKind::Hls => "hls",
-        JobKind::Dash => "dash",
-        JobKind::YtDlp => "ytdlp",
-    };
     let _ = app.emit(
         "link-job-started",
         json!({
@@ -2799,6 +3170,7 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
             "name": record.name,
             "url": record.url,
             "kind": kind,
+            "status": "Downloading",
             "targetPath": record.target_path,
             "representationId": record.representation_id,
             "audioRepresentationId": record.audio_representation_id,
@@ -2940,6 +3312,11 @@ fn main() {
                 if let Ok(value) = std::fs::read_to_string(config_dir.join("speed-limit.bytes")) {
                     if let Ok(limit) = value.trim().parse::<u64>() { rate_limiter().set_limit(limit); }
                 }
+                if let Ok(value) = std::fs::read_to_string(config_dir.join("parallel-limit.count")) {
+                    if let Ok(limit) = value.trim().parse::<usize>() {
+                        if (1..=4).contains(&limit) { lock_parallel_gate().limit = Some(limit); }
+                    }
+                }
             }
             // Open the durable job database in the app-data
             // directory (never next to the downloads). Jobs that were
@@ -3028,7 +3405,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, get_link_status, revoke_link_browser, link_pairing_decision])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision])
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
     app.run(|_app_handle, _event| {
@@ -3360,6 +3737,7 @@ mod live_job_tests {
             target_path: Some("/tmp/live.ts".to_string()),
             created_at: 1,
             scheduled_at: None,
+            queued_due_at: None,
             representation_id: None,
             audio_representation_id: None,
             detail: "Paused · partial recording kept".to_string(),
@@ -3388,6 +3766,7 @@ mod live_job_tests {
             target_path: Some("/tmp/video.mp4".to_string()),
             created_at: 1,
             scheduled_at: None,
+            queued_due_at: None,
             representation_id: None,
             audio_representation_id: None,
             detail: "Paused".to_string(),
@@ -3403,6 +3782,36 @@ mod live_job_tests {
             !sync_job_to_record(vod).live,
             "a VOD row must not come back live"
         );
+        // A queued resume the store does not know yet keeps its
+        // due-now marker through the sync insert; a paused row
+        // never carries one.
+        let queued_resume = SyncJob {
+            id: "resume-1".to_string(),
+            name: "file.zip".to_string(),
+            url: "https://example.test/file.zip".to_string(),
+            kind: "direct".to_string(),
+            status: "Queued".to_string(),
+            downloaded: 10,
+            total: None,
+            percent: None,
+            target_path: Some("/tmp/file.zip".to_string()),
+            created_at: 1,
+            scheduled_at: Some(9_999_999_999_999),
+            queued_due_at: Some(1_700_000_000_000),
+            representation_id: None,
+            audio_representation_id: None,
+            detail: "Resume queued from saved checkpoint".to_string(),
+            error: None,
+            live: false,
+            connections: Some(4),
+            recurrence: Some("daily".to_string()),
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
+        };
+        let record = sync_job_to_record(queued_resume);
+        assert_eq!(record.queued_due_at_ms, Some(1_700_000_000_000));
+        assert!(record.is_due_queued(1_700_000_000_000));
     }
 
     #[test]
@@ -3483,4 +3892,43 @@ mod live_job_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+}
+
+#[cfg(test)]
+mod parallel_gate_tests {
+    use super::{HashSet, ParallelGate};
+
+    fn ids(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn browser_claims_stop_at_the_limit() {
+        let mut gate = ParallelGate { limit: Some(2), starting: HashSet::new() };
+        assert!(gate.claim_browser_slot("a", &ids(&[]), &ids(&[])));
+        assert!(gate.claim_browser_slot("b", &ids(&[]), &ids(&[])));
+        assert!(!gate.claim_browser_slot("c", &ids(&[]), &ids(&[])));
+    }
+
+    #[test]
+    fn live_and_starting_jobs_both_count() {
+        let mut gate = ParallelGate { limit: Some(2), starting: ids(&["starting"]) };
+        assert!(!gate.claim_browser_slot("c", &ids(&["live"]), &ids(&[])));
+        // The same job live and starting is one transfer, not two.
+        assert!(gate.claim_browser_slot("c", &ids(&["starting"]), &ids(&[])));
+    }
+
+    #[test]
+    fn due_queued_jobs_hold_their_slots() {
+        let mut gate = ParallelGate { limit: Some(2), starting: HashSet::new() };
+        assert!(!gate.claim_browser_slot("c", &ids(&["live"]), &ids(&["queued"])));
+        // A queued job resuming itself is not waiting behind itself.
+        assert!(gate.claim_browser_slot("queued", &ids(&["live"]), &ids(&["queued"])));
+    }
+
+    #[test]
+    fn unknown_limit_queues_instead_of_guessing() {
+        let mut gate = ParallelGate::default();
+        assert!(!gate.claim_browser_slot("a", &ids(&[]), &ids(&[])));
+    }
 }

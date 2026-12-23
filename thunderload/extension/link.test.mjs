@@ -152,6 +152,7 @@ check("progress event", ThunderLink.normalizeLinkEvent({
 });
 check("complete event", ThunderLink.normalizeLinkEvent({ type: "download-complete", jobId: "j1", path: "C:\\v.mp4" }).event, "download.complete");
 check("paused event", ThunderLink.normalizeLinkEvent({ type: "download-paused", jobId: "j1" }).event, "download.paused");
+check("queued event", ThunderLink.normalizeLinkEvent({ type: "download-queued", jobId: "j1" }).event, "download.queued");
 check("tool progress event", ThunderLink.normalizeLinkEvent({ type: "ytdlp-tool-progress", tool: "deno", percent: 45 }),
   { event: "ytdlp.tool_progress", tool: "deno", downloaded: null, total: null, percent: 45, speedBps: null, etaSecs: null });
 check("auth frame ignored", ThunderLink.normalizeLinkEvent({ type: "auth-ok" }), null);
@@ -163,6 +164,8 @@ const progressed = ThunderLink.applyEventToJob(job, { event: "download.progress"
 check("job progress fold", [progressed.downloaded, progressed.percent, progressed.state], [40, 40, "Downloading"]);
 check("job fold does not mutate", job.downloaded, 10);
 check("job paused fold", ThunderLink.applyEventToJob(job, { event: "download.paused", jobId: "j1" }).state, "Paused");
+check("job queued fold", ThunderLink.applyEventToJob(job, { event: "download.queued", jobId: "j1" }).state, "Queued");
+check("queued job text", ThunderLink.jobProgressText({ state: "Queued" }), "Waiting");
 check("job complete fold", ThunderLink.applyEventToJob(job, { event: "download.complete", jobId: "j1" }).percent, 100);
 check("job other id untouched", ThunderLink.applyEventToJob(job, { event: "download.paused", jobId: "other" }).state, "Downloading");
 check("active job", ThunderLink.isActiveJob({ state: "Paused" }), true);
