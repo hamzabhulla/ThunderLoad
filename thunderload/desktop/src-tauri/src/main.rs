@@ -194,8 +194,9 @@ fn note_finishing(job_id: &str) -> FinishingSlot {
 /// occurrence whose schedule already advanced), which is exactly
 /// the case the future armed time would otherwise hide.
 fn due_queued_job_ids() -> HashSet<String> {
-    let Some(store) = JOB_STORE.get() else { return HashSet::new() };
-    let Ok(store) = store.lock() else { return HashSet::new() };
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else {
+        return HashSet::new();
+    };
     let now = thunderload_engine::now_ms();
     store
         .all()
@@ -266,8 +267,7 @@ fn job_completed(job_id: &str) -> bool {
 /// Completed in the store while the map is empty, so `cancel_download`
 /// must consult the store too before deleting anything.
 fn job_store_completed(job_id: &str) -> bool {
-    let Some(store) = JOB_STORE.get() else { return false };
-    let Ok(store) = store.lock() else { return false };
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else { return false };
     store.get(job_id).map(|record| matches!(record.state, JobState::Completed)).unwrap_or(false)
 }
 
@@ -280,11 +280,12 @@ fn job_store_completed(job_id: &str) -> bool {
 static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
 
 /// Runs `f` with the job store when it exists. A failed write must
-/// never break a download, so errors stay non-fatal — but they are no
+/// never break a download, so errors stay non-fatal, but they are no
 /// longer silent: every store call reports its result through
-/// `note_job_store`, and a missing store or a poisoned lock is logged
-/// once here. The checkpoint files on disk remain the resume mechanism
-/// either way.
+/// `note_job_store` or `note_job_store_saved`, and a missing store
+/// or a poisoned lock is logged once and recorded for the frontend.
+/// The checkpoint files on disk remain the resume mechanism either
+/// way.
 fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
     let Some(store) = JOB_STORE.get() else {
         if !JOB_STORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
@@ -292,32 +293,133 @@ fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
         }
         return;
     };
-    let Ok(mut store) = store.lock() else {
-        if !JOB_STORE_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
-            eprintln!("ThunderLoad job store: lock poisoned; job history will not be saved for this run");
-        }
-        return;
-    };
+    let Some(mut store) = lock_job_store(store) else { return };
     f(&mut store);
 }
 
-/// The last job-store write failure, if any. A failed write never
-/// breaks a download, but it must not be silent either: `note_job_store`
-/// records it here so the frontend can surface it (see
-/// `get_job_store_error`). The stderr line for the same failure comes
-/// from the engine's `persist` funnel (one line per failed persist),
-/// not from here, so a single failed write is logged exactly once.
+/// Locks the job store, recording a poisoned lock for the frontend
+/// instead of letting the caller fail silently. Every direct store
+/// lock goes through here: a poisoned lock means history will not
+/// be saved for this run, and that must reach the banner whichever
+/// command or read path trips over it first, not only the writes
+/// that happen to run through `with_job_store`.
+fn lock_job_store(store: &Mutex<JobStore>) -> Option<std::sync::MutexGuard<'_, JobStore>> {
+    match store.lock() {
+        Ok(store) => Some(store),
+        Err(_) => {
+            if !JOB_STORE_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("ThunderLoad job store: lock poisoned; job history will not be saved for this run");
+            }
+            record_job_store_error(
+                "lock",
+                "the job history lock is poisoned, so history will not be saved for this run",
+            );
+            None
+        }
+    }
+}
+
+/// The current job-store failure, if any. A failed write never
+/// breaks a download, but it must not be silent either: the note
+/// helpers record it here so the frontend can surface it (see
+/// `get_job_store_error`), and a later save that reaches disk
+/// clears it, so the warning tracks the store's health instead of
+/// latching on the first failure. `recovered` marks a failure a
+/// proven save already fixed before the frontend's first poll, the
+/// startup load failure above all: it is still shown on that first
+/// poll, worded as recovered, and clears right after, so the user
+/// learns history was lost at startup without the banner claiming
+/// saves are still failing or staying up for the whole session
+/// when the first sync writes nothing. The stderr line for the
+/// same failure comes from the engine's `persist` funnel (one line
+/// per failed persist), not from here, so a single failed write is
+/// logged exactly once.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct JobStoreError {
     operation: String,
     message: String,
     at_ms: u64,
+    recovered: bool,
 }
 
-static LAST_JOB_STORE_ERROR: OnceLock<Mutex<Option<JobStoreError>>> = OnceLock::new();
+/// The recorded failure plus the first-poll bookkeeping: `polled`
+/// turns true on the frontend's first `get_job_store_error`, and
+/// `clear_after_poll` holds a recovered failure for that one poll
+/// before it clears.
+#[derive(Default)]
+struct JobStoreErrorState {
+    current: Option<JobStoreError>,
+    polled: bool,
+    clear_after_poll: bool,
+}
 
-fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
-    LAST_JOB_STORE_ERROR.get_or_init(|| Mutex::new(None))
+static JOB_STORE_ERROR: OnceLock<Mutex<JobStoreErrorState>> = OnceLock::new();
+
+fn job_store_error() -> &'static Mutex<JobStoreErrorState> {
+    JOB_STORE_ERROR.get_or_init(|| Mutex::new(JobStoreErrorState::default()))
+}
+
+/// Records one job-store failure for the frontend. The same
+/// operation failing with the same message again keeps the first
+/// record, timestamp included: a persistently broken store fails
+/// on every progress save, and each repeat must not look like a
+/// new problem. A different failure replaces the record, so a new
+/// problem is never hidden behind the old one, and so does the
+/// same failure landing again after a recovery: that is a new
+/// problem, not a repeat of the recovered one.
+fn record_job_store_error(operation: &str, message: &str) {
+    if let Ok(mut state) = job_store_error().lock() {
+        let repeat = state.current.as_ref().is_some_and(|error| {
+            !error.recovered && error.operation == operation && error.message == message
+        });
+        if !repeat {
+            state.current = Some(JobStoreError {
+                operation: operation.to_string(),
+                message: message.to_string(),
+                at_ms: thunderload_engine::now_ms(),
+                recovered: false,
+            });
+            state.clear_after_poll = false;
+        }
+    }
+}
+
+/// Clears the recorded failure after a save reached disk. Before
+/// the frontend's first poll the failure is only marked recovered
+/// and held for that poll: a startup load failure fixed by a
+/// startup recovery write must still be seen once, then go. After
+/// the first poll it clears at once, as the banner has had its
+/// chance to show it.
+fn clear_job_store_error_on_save() {
+    if let Ok(mut state) = job_store_error().lock() {
+        if state.current.is_some() {
+            if state.polled {
+                state.current = None;
+                state.clear_after_poll = false;
+            } else {
+                if let Some(error) = state.current.as_mut() {
+                    error.recovered = true;
+                }
+                state.clear_after_poll = true;
+            }
+        }
+    }
+}
+
+/// The recorded failure for one frontend poll. The first poll
+/// returns a recovered startup failure and clears it behind the
+/// return, so the next poll reads clean even when nothing has
+/// written since, the sync that skips every known row included.
+fn take_job_store_error_for_poll() -> Option<JobStoreError> {
+    let mut state = job_store_error().lock().ok()?;
+    state.polled = true;
+    let current = state.current.clone();
+    if state.clear_after_poll {
+        state.current = None;
+        state.clear_after_poll = false;
+    }
+    current
 }
 
 // One line per failure mode, not one per call: a persistently broken
@@ -325,26 +427,47 @@ fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
 static JOB_STORE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 static JOB_STORE_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Records the result of one job-store write. On failure it remembers
-/// the last failure for `get_job_store_error`, so a persistently
-/// failing `jobs.json` (disk full, permissions, locked file) is
-/// diagnosable instead of invisible. It deliberately does NOT log:
-/// the engine's `persist` funnel already writes the one stderr line
-/// for the failed write, and a second line here would log every
-/// failure twice. The result is returned unchanged, so call sites keep
-/// their existing control flow and a failed write still never breaks a
-/// download.
-fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Result<T> {
-    if let Err(error) = &result {
-        if let Ok(mut last) = last_job_store_error().lock() {
-            *last = Some(JobStoreError {
-                operation: operation.to_string(),
-                message: error.to_string(),
-                at_ms: thunderload_engine::now_ms(),
-            });
+/// Records the result of one job-store call, given how its value
+/// proves a save reached disk. The three outcomes are exact: an
+/// error records the failure for `get_job_store_error`, a value
+/// `saved` accepts clears any recorded failure (the store just
+/// proved it can save again), and a value it rejects, a call that
+/// changed nothing, proves nothing either way and leaves the
+/// record alone. The schedule and startup calls need this form:
+/// their next run time or count alone cannot tell a save from a
+/// no-op, so the engine returns the saved flag beside it, and the
+/// startup counts and imported rows only count as proof when they
+/// are non-empty, which is exactly when those calls persist. It
+/// deliberately does NOT log: the engine's `persist` funnel
+/// already writes the one stderr line for the failed write, and a
+/// second line here would log every failure twice. The result is
+/// returned unchanged, so call sites keep their existing control
+/// flow and a failed write still never breaks a download.
+fn note_job_store_saved<T>(
+    operation: &str,
+    result: std::io::Result<T>,
+    saved: impl FnOnce(&T) -> bool,
+) -> std::io::Result<T> {
+    match result {
+        Ok(value) => {
+            if saved(&value) {
+                clear_job_store_error_on_save();
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            record_job_store_error(operation, &error.to_string());
+            Err(error)
         }
     }
-    result
+}
+
+/// `note_job_store_saved` for the mutating store methods that
+/// return true only when their save reached disk: a throttled
+/// progress report or an unchanged row returns false and leaves
+/// the record alone.
+fn note_job_store(operation: &str, result: std::io::Result<bool>) -> std::io::Result<bool> {
+    note_job_store_saved(operation, result, |saved| *saved)
 }
 
 /// The stored browser session for one job, if it handed one off.
@@ -353,8 +476,7 @@ fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Re
 /// Rust side: `get_jobs` strips it before returning rows to the
 /// frontend, and it is never logged.
 fn job_session(job_id: &str) -> Option<SessionHeaders> {
-    let store = JOB_STORE.get()?;
-    let store = store.lock().ok()?;
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
     store.get(job_id).and_then(|record| record.session.clone())
 }
 
@@ -363,8 +485,7 @@ fn job_session(job_id: &str) -> Option<SessionHeaders> {
 /// it is never deleted by a cancel and never re-recorded over. Unknown
 /// jobs (no row yet) report false, which is the safe VOD behaviour.
 fn job_is_live(job_id: &str) -> bool {
-    let Some(store) = JOB_STORE.get() else { return false };
-    let Ok(store) = store.lock() else { return false };
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else { return false };
     store.get(job_id).map(|record| record.live).unwrap_or(false)
 }
 
@@ -381,8 +502,7 @@ fn cancel_may_delete_target(is_live: bool, completed: bool) -> bool {
 /// target the backend itself reserved: the frontend must never be
 /// able to point a delete at an arbitrary path.
 fn job_target_path(job_id: &str) -> Option<PathBuf> {
-    let store = JOB_STORE.get()?;
-    let store = store.lock().ok()?;
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
     store.get(job_id).and_then(|record| record.target_path.clone()).map(PathBuf::from)
 }
 
@@ -460,8 +580,7 @@ const CANCELLED_BEFORE_START: &str = "Download cancelled before it started.";
 const PAUSED_BEFORE_START: &str = "Download paused before it started.";
 
 fn job_store_record(job_id: &str) -> Option<JobRecord> {
-    let store = JOB_STORE.get()?;
-    let store = store.lock().ok()?;
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
     store.get(job_id).cloned()
 }
 
@@ -1211,9 +1330,13 @@ async fn advance_schedule(job_id: String, fired_at_ms: u64) -> Result<Option<u64
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .advance_schedule(&job_id, fired_at_ms)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("advance_schedule", store.advance_schedule(&job_id, fired_at_ms), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
@@ -1230,9 +1353,13 @@ async fn note_schedule_failure(job_id: String) -> Result<Option<u64>, String> {
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .note_schedule_failure(&job_id)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("note_schedule_failure", store.note_schedule_failure(&job_id), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
@@ -1248,9 +1375,13 @@ async fn requeue_recurring_job(job_id: String) -> Result<Option<u64>, String> {
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .requeue_recurring(&job_id)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("requeue_recurring", store.requeue_recurring(&job_id), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
@@ -2276,26 +2407,27 @@ async fn get_jobs() -> Vec<JobRecord> {
     // The session (browser cookies) is stripped here: it lives only in
     // jobs.json on the user's machine and in Rust memory, never in the
     // JS runtime.
-    match JOB_STORE.get() {
-        Some(store) => store.lock().map(|store| {
-            store.all().iter().map(|row| {
-                let mut row = row.clone();
-                row.session = None;
-                row
-            }).collect()
-        }).unwrap_or_default(),
+    match JOB_STORE.get().and_then(lock_job_store) {
+        Some(store) => store.all().iter().map(|row| {
+            let mut row = row.clone();
+            row.session = None;
+            row
+        }).collect(),
         None => Vec::new(),
     }
 }
 
-/// The last job-store write failure, if any — the read path for the
-/// in-memory record `note_job_store` keeps. The frontend can poll this
-/// after a download (or on startup) and warn that history is not being
-/// saved, instead of the failure staying invisible. `None` means no
-/// write has failed since launch.
+/// The current job-store failure, if any: the read path for the
+/// in-memory record the note helpers keep. The frontend polls this
+/// on startup, on its schedule tick and after download state
+/// changes, and warns while it is set that history is not being
+/// saved. A startup failure a proven save already fixed comes
+/// back once, marked recovered, on the first poll and clears
+/// behind it. `None` means the last save that was attempted
+/// reached disk (or none has failed yet).
 #[tauri::command]
 async fn get_job_store_error() -> Option<JobStoreError> {
-    last_job_store_error().lock().ok().and_then(|last| last.clone())
+    take_job_store_error_for_poll()
 }
 
 /// Read-only durability check: whether the store holds a row for this
@@ -2672,12 +2804,10 @@ async fn queue_resume(job_id: String) -> Result<bool, String> {
     if controls.has_pending_cancel(&job_id) {
         return Err("This download is already cancelling.".into());
     }
-    let store = JOB_STORE
+    let mut store = JOB_STORE
         .get()
+        .and_then(lock_job_store)
         .ok_or_else(|| "The job history is not available, so the resume could not be queued.".to_string())?;
-    let mut store = store
-        .lock()
-        .map_err(|_| "The job history is not available, so the resume could not be queued.".to_string())?;
     let Some(record) = store.get(&job_id) else {
         // The frontend syncs its queued row in and the dispatcher
         // starts that: a pause queued while the job waited must
@@ -2721,7 +2851,11 @@ async fn note_queued_start_failure(job_id: String, error: String) -> Result<(), 
     let Some(store) = JOB_STORE.get() else {
         return Ok(());
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
     note_job_store("fail_queued_due", store.fail_queued_due(&job_id, &error))
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -3355,21 +3489,16 @@ impl LinkHost for DesktopLinkHost {
             // Same rows get_jobs returns, session stripped: cookies
             // never leave the Rust side, not even to a paired
             // extension.
-            let rows = match JOB_STORE.get() {
+            let rows = match JOB_STORE.get().and_then(lock_job_store) {
                 Some(store) => store
-                    .lock()
-                    .map(|store| {
-                        store
-                            .all()
-                            .iter()
-                            .map(|row| {
-                                let mut row = row.clone();
-                                row.session = None;
-                                row
-                            })
-                            .collect::<Vec<_>>()
+                    .all()
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        row.session = None;
+                        row
                     })
-                    .unwrap_or_default(),
+                    .collect::<Vec<_>>(),
                 None => Vec::new(),
             };
             serde_json::to_value(rows).unwrap_or_else(|_| json!([]))
@@ -3406,10 +3535,8 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
     let record = {
         let store = JOB_STORE
             .get()
+            .and_then(lock_job_store)
             .ok_or_else(|| "Job history is unavailable".to_string())?;
-        let store = store
-            .lock()
-            .map_err(|_| "Job history is unavailable".to_string())?;
         store
             .get(job_id)
             .cloned()
@@ -3486,12 +3613,10 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
             return Err("This download is already cancelling.".to_string());
         }
         let queued = {
-            let store = JOB_STORE
+            let mut store = JOB_STORE
                 .get()
+                .and_then(lock_job_store)
                 .ok_or_else(|| "Job history is unavailable".to_string())?;
-            let mut store = store
-                .lock()
-                .map_err(|_| "Job history is unavailable".to_string())?;
             note_job_store(
                 "queue_resume",
                 store.queue_resume(
@@ -3875,7 +4000,7 @@ fn active_jobs_for_close(
     let runs = controls.active_incarnations();
     let recordings = JOB_STORE
         .get()
-        .and_then(|store| store.lock().ok())
+        .and_then(lock_job_store)
         .map(|store| {
             runs.keys()
                 .filter(|id| store.get(id).map(|record| record.live).unwrap_or(false))
@@ -4162,12 +4287,33 @@ fn main() {
             // instead of on every call.
             match app.path().app_data_dir() {
                 Ok(data_dir) => {
-                    let _ = std::fs::create_dir_all(&data_dir);
+                    if let Err(error) = std::fs::create_dir_all(&data_dir) {
+                        record_job_store_error(
+                            "open",
+                            &format!("the job history folder could not be created: {error}"),
+                        );
+                    }
                     let (mut store, note) = JobStore::load(&data_dir.join(store_file_name()), Duration::from_secs(5));
                     if let Some(note) = note {
                         eprintln!("ThunderLoad job store: {note}");
+                        record_job_store_error("load", &note);
                     }
-                    match store.mark_interrupted_on_startup() {
+                    // Startup recovery writes record their failures
+                    // the same way transfer writes do, so a store
+                    // that cannot save is visible from the first
+                    // poll instead of only on stderr. A recovery
+                    // save that reaches disk proves the store can
+                    // save again, so it clears a load or open
+                    // failure recorded above, but only behind the
+                    // first poll: the record is marked recovered
+                    // and held for that poll, then clears, even
+                    // when the first sync writes nothing because
+                    // it already knows every row.
+                    match note_job_store_saved(
+                        "mark_interrupted_on_startup",
+                        store.mark_interrupted_on_startup(),
+                        |count| *count > 0,
+                    ) {
                         Ok(0) => {}
                         Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
                         Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
@@ -4178,12 +4324,20 @@ fn main() {
                     // lose their schedule). Heals the gap where the app
                     // closed between an occurrence finishing and the
                     // frontend re-queueing it.
-                    match store.requeue_finished_recurring() {
-                        Ok(0) => {}
-                        Ok(count) => eprintln!("ThunderLoad job store: {count} recurring download(s) re-queued for their next run"),
+                    match note_job_store_saved(
+                        "requeue_finished_recurring",
+                        store.requeue_finished_recurring(),
+                        |(_, saved)| *saved,
+                    ) {
+                        Ok((0, _)) => {}
+                        Ok((count, _)) => eprintln!("ThunderLoad job store: {count} recurring download(s) re-queued for their next run"),
                         Err(error) => eprintln!("ThunderLoad job store: could not re-queue recurring jobs: {error}"),
                     }
-                    match store.import_orphans(&default_download_dir()) {
+                    match note_job_store_saved(
+                        "import_orphans",
+                        store.import_orphans(&default_download_dir()),
+                        |imported| !imported.is_empty(),
+                    ) {
                         Ok(imported) if !imported.is_empty() => {
                             eprintln!("ThunderLoad job store: imported {} orphaned checkpoint(s)", imported.len())
                         }
@@ -4192,9 +4346,17 @@ fn main() {
                     }
                     let _ = JOB_STORE.set(Mutex::new(store));
                 }
-                Err(error) => eprintln!(
-                    "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
+                    );
+                    record_job_store_error(
+                        "open",
+                        &format!(
+                            "the app data directory is unavailable, so job history cannot be saved this run: {error}"
+                        ),
+                    );
+                }
             }
             // ThunderLink: the local server the browser extension
             // connects to directly (127.0.0.1 only, pairing token).
@@ -4487,9 +4649,10 @@ mod scheduler_tests {
 mod live_job_tests {
     use super::{
         cancel_may_delete_target, default_download_dir, finish_may_delete_target, job_completed,
-        job_store_completed, last_job_store_error, mark_job_completed, note_job_store,
-        sync_job_to_record, with_job_store, JobKind, JobRecord, JobState, JobStore, SyncJob,
-        JOB_STORE, Mutex,
+        job_store_completed, job_store_error, lock_job_store, mark_job_completed, note_job_store,
+        note_job_store_saved, record_job_store_error, sync_job_to_record,
+        take_job_store_error_for_poll, with_job_store, JobKind, JobRecord, JobState, JobStore,
+        JobStoreErrorState, SyncJob, JOB_STORE, Mutex,
     };
     use serde_json::json;
 
@@ -4674,27 +4837,31 @@ mod live_job_tests {
 
     #[test]
     fn job_store_failures_are_recorded_not_swallowed() {
-        // No failure has been recorded yet: a successful write records nothing.
+        // The error record is process-wide, so this test owns it
+        // start to finish and resets it between scenarios instead
+        // of racing another test over the same state.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
         assert!(
-            last_job_store_error().lock().unwrap().is_none(),
+            job_store_error().lock().unwrap().current.is_none(),
             "no job-store write has run yet, so no failure can be recorded"
         );
-        let _ = note_job_store("upsert", Ok(()));
+        let _ = note_job_store("upsert", Ok(true));
         assert!(
-            last_job_store_error().lock().unwrap().is_none(),
+            job_store_error().lock().unwrap().current.is_none(),
             "a successful write must not record a failure"
         );
-        // A failed write is recorded with its operation and error...
+        // A failed write is recorded with its operation and error.
         let _ = note_job_store(
             "upsert",
-            Err::<(), std::io::Error>(std::io::Error::new(
+            Err::<bool, std::io::Error>(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "denied",
             )),
         );
-        let recorded = last_job_store_error()
+        let recorded = job_store_error()
             .lock()
             .unwrap()
+            .current
             .clone()
             .expect("a failed write must be recorded");
         assert_eq!(recorded.operation, "upsert");
@@ -4704,14 +4871,174 @@ mod live_job_tests {
             recorded.message
         );
         assert!(recorded.at_ms > 0, "the record must carry a timestamp");
-        // ...and a later success does not clear it: the last failure stays
-        // visible until a newer failure replaces it.
-        let _ = note_job_store("remove", Ok(true));
-        assert_eq!(
-            last_job_store_error().lock().unwrap().as_ref().unwrap().operation,
+        assert!(!recorded.recovered, "a fresh failure is not recovered");
+        // The same failure again is a repeat, not a new problem:
+        // the first record stands, timestamp included, so a store
+        // failing on every progress save cannot spam the warning.
+        job_store_error().lock().unwrap().current.as_mut().unwrap().at_ms = 1;
+        let _ = note_job_store(
             "upsert",
-            "a success must not clear the last recorded failure"
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
         );
+        assert_eq!(
+            job_store_error().lock().unwrap().current.as_ref().unwrap().at_ms,
+            1,
+            "a repeat of the same failure must keep the first record"
+        );
+        // A different failure is a new problem and replaces it.
+        let _ = note_job_store(
+            "note_progress",
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            )),
+        );
+        let recorded = job_store_error().lock().unwrap().current.clone().unwrap();
+        assert_eq!(recorded.operation, "note_progress");
+        assert!(recorded.message.contains("disk full"));
+        assert!(recorded.at_ms > 1, "a new failure carries its own timestamp");
+        // A call that saved nothing proves nothing: a throttled
+        // progress report or an unchanged row leaves the warning up.
+        let _ = note_job_store("note_progress", Ok(false));
+        assert!(
+            job_store_error().lock().unwrap().current.is_some(),
+            "a write that reached no disk must not clear the failure"
+        );
+        // A save that reaches disk before the first poll marks the
+        // failure recovered and holds it for that poll instead of
+        // clearing it unseen. The first poll returns it, the next
+        // reads clean with no write in between.
+        let _ = note_job_store("note_progress", Ok(true));
+        let first_poll = take_job_store_error_for_poll()
+            .expect("the first poll must still see the recovered failure");
+        assert_eq!(first_poll.operation, "note_progress");
+        assert!(first_poll.recovered, "a proven save marks the failure recovered");
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "the recovered failure clears behind the first poll"
+        );
+        // Startup order: a load failure, then recovery writes. A
+        // count of zero and an empty import saved nothing and prove
+        // nothing. A non-zero count proves a save and marks the
+        // load failure recovered, held for the first poll. A
+        // schedule no-op after that changes nothing, and a schedule
+        // save keeps it held. The first poll sees the load failure
+        // as recovered, and the second reads clean even though the
+        // first sync may write nothing at all.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let _ = note_job_store_saved(
+            "mark_interrupted_on_startup",
+            Ok::<usize, std::io::Error>(0),
+            |count| *count > 0,
+        );
+        let _ = note_job_store_saved(
+            "import_orphans",
+            Ok::<Vec<JobRecord>, std::io::Error>(Vec::new()),
+            |imported| !imported.is_empty(),
+        );
+        assert!(
+            !job_store_error().lock().unwrap().current.as_ref().unwrap().recovered,
+            "startup calls that saved nothing must not mark the load failure recovered"
+        );
+        let _ = note_job_store_saved(
+            "mark_interrupted_on_startup",
+            Ok::<usize, std::io::Error>(2),
+            |count| *count > 0,
+        );
+        let _ = note_job_store_saved(
+            "advance_schedule",
+            Ok::<(Option<u64>, bool), std::io::Error>((Some(123), false)),
+            |(_, saved)| *saved,
+        );
+        let _ = note_job_store_saved(
+            "requeue_finished_recurring",
+            Ok::<(usize, bool), std::io::Error>((0, true)),
+            |(_, saved)| *saved,
+        );
+        let first_poll = take_job_store_error_for_poll()
+            .expect("the first poll must see the startup load failure");
+        assert_eq!(first_poll.operation, "load");
+        assert!(
+            first_poll.recovered,
+            "a startup recovery save marks the load failure recovered"
+        );
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "no further write is needed for the recovered banner to clear"
+        );
+        // After the first poll, a schedule save clears a failure at
+        // once, and a schedule no-op leaves one standing: success
+        // alone is not proof, only the saved flag is.
+        let _ = note_job_store(
+            "upsert",
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied again",
+            )),
+        );
+        let _ = note_job_store_saved(
+            "note_schedule_failure",
+            Ok::<(Option<u64>, bool), std::io::Error>((None, false)),
+            |(_, saved)| *saved,
+        );
+        assert!(
+            take_job_store_error_for_poll().is_some(),
+            "a schedule call that saved nothing must not clear the failure"
+        );
+        let _ = note_job_store_saved(
+            "requeue_recurring",
+            Ok::<(Option<u64>, bool), std::io::Error>((None, true)),
+            |(_, saved)| *saved,
+        );
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "a schedule save that reached disk clears the failure"
+        );
+        // The same failure landing again after a recovery is a new
+        // problem: it replaces the recovered record and is not
+        // cleared behind the next poll.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let _ = note_job_store("upsert", Ok(true));
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let first_poll = take_job_store_error_for_poll().expect("the new failure must show");
+        assert!(!first_poll.recovered, "a failure after recovery is not recovered");
+        assert!(
+            take_job_store_error_for_poll().is_some(),
+            "a fresh failure must not clear behind the poll"
+        );
+        let _ = note_job_store("upsert", Ok(true));
+        assert!(take_job_store_error_for_poll().is_none());
+        // A poisoned store lock is recorded by the shared helper,
+        // whichever site trips over it, instead of failing silent.
+        let poison_dir = std::env::temp_dir().join(format!(
+            "thunderload-jobstore-poison-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&poison_dir);
+        std::fs::create_dir_all(&poison_dir).unwrap();
+        let (poison_store, _note) = JobStore::load(
+            &poison_dir.join("jobs.json"),
+            std::time::Duration::from_secs(0),
+        );
+        let poisoned = Mutex::new(poison_store);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the job store lock for the test");
+        }));
+        assert!(
+            lock_job_store(&poisoned).is_none(),
+            "a poisoned lock hands out no guard"
+        );
+        let recorded = take_job_store_error_for_poll()
+            .expect("a poisoned lock must be recorded for the frontend");
+        assert_eq!(recorded.operation, "lock");
+        assert!(!recorded.recovered);
+        let _ = std::fs::remove_dir_all(&poison_dir);
         // A real failing store, driven through `with_job_store` the way the
         // download paths drive it: `jobs.json` under a path whose parent is
         // a file, so every save fails and the error used to die in `let _ =`.
@@ -4737,9 +5064,10 @@ mod live_job_tests {
                 )),
             );
         });
-        let recorded = last_job_store_error()
+        let recorded = job_store_error()
             .lock()
             .unwrap()
+            .current
             .clone()
             .expect("a failing store write through with_job_store must be recorded");
         assert_eq!(recorded.operation, "start_job");

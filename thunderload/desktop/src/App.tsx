@@ -28,6 +28,47 @@ type ScheduleRecurrence = { kind: RecurrenceKind; weekday?: number; endMs?: numb
 type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; queuedDueAt?: number; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; queuedDueAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
 type SyncJobsResult = { added: number; failed: string[] };
+// The backend's current job-store failure (get_job_store_error):
+// set while saves are failing, cleared by the first save that
+// reaches disk again. A failure that save already fixed before
+// the first poll, a startup load failure above all, comes back
+// once with recovered set and clears behind that poll. Null
+// means history is being saved.
+type JobStoreError = { operation: string; message: string; atMs: number; recovered: boolean };
+// Plain words for the store operation that failed, so the warning
+// says what was being saved when it broke. Unknown operations
+// fall back to their backend name.
+const JOB_STORE_OPERATION_LABELS: Record<string, string> = {
+  open: "opening the job history",
+  load: "reading the job history at startup",
+  lock: "opening the job history",
+  upsert: "saving a job",
+  start_job: "saving a starting job",
+  update_state: "saving a download state change",
+  note_progress: "saving download progress",
+  refresh_segments: "saving segment progress",
+  remove: "removing a job from the history",
+  queue_resume: "saving a queued resume",
+  fail_queued_due: "saving a failed start",
+  advance_schedule: "saving the next scheduled run",
+  note_schedule_failure: "saving a failed scheduled start",
+  requeue_recurring: "saving the next scheduled run",
+  mark_interrupted_on_startup: "saving interrupted downloads at startup",
+  requeue_finished_recurring: "saving scheduled downloads at startup",
+  import_orphans: "saving recovered downloads at startup"
+};
+function jobStoreErrorText(error: JobStoreError): string {
+  const label = JOB_STORE_OPERATION_LABELS[error.operation] || error.operation;
+  if (error.recovered) {
+    return "Job history hit a problem at startup (" + label + " failed: " + error.message + "). "
+      + "Saving has recovered since, so new progress will be saved, but history from before "
+      + "the problem may be missing. This warning clears itself.";
+  }
+  return "Job history is not being saved (" + label + " failed: " + error.message + "). "
+    + "Downloads keep running, but their progress and state may not survive a restart "
+    + "until a save succeeds. A row marked not saved is a single job the history refused; "
+    + "this warning is the history itself.";
+}
 // ThunderLink: the local server the extension connects to directly.
 type PairedBrowser = { id: string; browser: string; extensionVersion: string; pairedAtMs: number; lastSeenMs: number };
 type LinkStatus = { listening: boolean; port: number; error?: string | null; pairedBrowsers: PairedBrowser[] };
@@ -439,6 +480,47 @@ export default function App() {
       // Store unreachable — nothing is confirmed, leave the mark.
     }
   }
+  // The store-wide counterpart of the unsaved mark: writes the
+  // frontend never invokes (progress saves and state flips during
+  // a transfer, the finish write) fail in the backend, which
+  // records the current failure for get_job_store_error and clears
+  // it on the first save that reaches disk. This polls that record
+  // into a banner of its own, never the global notice, so a later
+  // "Download completed." cannot overwrite the warning and the
+  // warning cannot overwrite a notice. Polls run on startup,
+  // after download state changes and on the 15 s schedule tick.
+  // Overlapping polls share the one in flight: the first poll is
+  // the one a recovered startup failure is held for, so a second
+  // startup poll must not consume it unseen or land after it and
+  // clear the banner before it was ever shown. An unchanged
+  // record keeps its identity so repeat polls do not re-render
+  // the banner. A failed poll keeps the last known state: no
+  // answer is not proof the store recovered.
+  const [jobStoreError, setJobStoreError] = useState<JobStoreError | null>(null);
+  const jobStoreErrorPoll = useRef<Promise<void> | null>(null);
+  function refreshJobStoreError(): Promise<void> {
+    if (jobStoreErrorPoll.current) return jobStoreErrorPoll.current;
+    const poll = (async () => {
+      try {
+        const current = await invoke<JobStoreError | null>("get_job_store_error");
+        setJobStoreError((previous) =>
+          previous && current
+            && previous.operation === current.operation
+            && previous.message === current.message
+            && previous.atMs === current.atMs
+            && previous.recovered === current.recovered
+            ? previous
+            : current);
+      } catch {
+        // Backend unreachable: keep the last known state.
+      }
+    })();
+    jobStoreErrorPoll.current = poll;
+    void poll.finally(() => {
+      if (jobStoreErrorPoll.current === poll) jobStoreErrorPoll.current = null;
+    });
+    return poll;
+  }
   const [videoNotice, setVideoNotice] = useState("");
   // Site grabber: paste-a-page-URL path. The desktop reads the page's
   // static HTML only, so `grabbed` may miss media that a login or
@@ -747,6 +829,7 @@ export default function App() {
     const scheduleTimer = window.setInterval(() => setScheduleTick(Date.now()), 15000);
     return () => { window.clearInterval(timer); window.clearInterval(scheduleTimer); };
   }, []);
+  useEffect(() => { void refreshJobStoreError(); }, [scheduleTick]);
   // Direction A shortcuts: Ctrl/Cmd+N opens Add (never while typing);
   // Escape closes the topmost layer (context menu, dialog, inspector);
   // Delete removes and P pauses/resumes the selected row.
@@ -805,6 +888,7 @@ export default function App() {
   useEffect(() => {
     if (seededRef.current) return;
     seededRef.current = true;
+    const storeErrorChecked = refreshJobStoreError();
     void invoke<Array<StoredJob>>("get_jobs").then(async (rows) => {
       const stored = rows.map(storedJobToItem);
       const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
@@ -837,6 +921,7 @@ export default function App() {
       // startup would put it back on the Scheduler page.
       const merged = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt).map(forgetStaleSchedule);
       setItems(merged);
+      await storeErrorChecked;
       const desktop = merged.filter((item) => !skipped.has(item.id));
       // Awaited, not fire-and-forget: a refused save must surface, or
       // jobs from the last session live only in memory and local
@@ -958,6 +1043,7 @@ export default function App() {
             return { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined, queuedDueAt: undefined };
           }));
           setNotice("Download completed.");
+          void refreshJobStoreError();
         }),
         listen<{ jobId: string; targetPath: string }>("download-paused", ({ payload }) => {
           // A paused job's rate sample is done, like complete, cancelled
@@ -970,6 +1056,7 @@ export default function App() {
             // is the wrong words for it — the partial IS the recording.
             ? { ...item, status: "Paused", queuedDueAt: undefined, targetPath: payload.targetPath, detail: item.live ? "Paused · partial recording kept" : "Paused · partial file saved", error: undefined }
             : item));
+          void refreshJobStoreError();
         }),
         listen<{ jobId: string }>("download-cancelled", ({ payload }) => {
           speedSamples.current.delete(payload.jobId);
@@ -986,6 +1073,7 @@ export default function App() {
               ? { ...item, status: "Cancelled", detail: "Recording stopped · partial file kept", scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
               : { ...item, status: "Cancelled", detail: "Cancelled · partial file removed", targetPath: undefined, downloaded: 0, percent: 0, scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
             : item));
+          void refreshJobStoreError();
         }),
 listen<{ jobId: string; error: string; targetPath?: string }>("download-error", ({ payload }) => {
           speedSamples.current.delete(payload.jobId);
@@ -1028,6 +1116,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             return { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined, queuedDueAt: undefined };
           }));
           setNotice(payload.error);
+          void refreshJobStoreError();
         }),
         listen<{ id: string; browser: string; extensionVersion: string }>("link-pairing-request", ({ payload }) => {
           setLinkPairing(payload);
@@ -1125,6 +1214,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             live: payload.live || undefined,
             createdAt: Date.now()
           }]);
+          void refreshJobStoreError();
         })
       ]);
       if (!alive) listeners.forEach((fn) => fn());
@@ -1408,6 +1498,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // leaves it. Runs on every settle path, including the
         // cancelled-before-start return in the catch above.
         await clearUnsavedIfSaved(item.id);
+        void refreshJobStoreError();
       }
     });
   }, [items, parallel, connections, scheduleTick, seeded]);
@@ -2433,6 +2524,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           so it shows on every page — it used to render only on
           Downloads (and inside the Add dialog), leaving Queues,
           Scheduler and Settings silent. */}
+        {jobStoreError && <div className="notice store-error" role="alert">{jobStoreErrorText(jobStoreError)}</div>}
         {notice !== "Ready." && <div className="notice">{notice}</div>}
 
         {page === "downloads" && <>

@@ -127,3 +127,5 @@
 .ffmpeg-row .field{height:34px;font-size:10px}
 .ffmpeg-row .secondary-button{height:34px;white-space:nowrap}
 @media(max-width:1100px){.ffmpeg-row{grid-template-columns:1fr}.ffmpeg-row>button{justify-self:start}}
+
+.store-error{padding:9px 10px;border:1px solid #6b3a34;border-radius:5px;background:#241512;color:#e8b3aa}
