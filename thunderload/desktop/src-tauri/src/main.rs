@@ -4,7 +4,7 @@
 // Windows opens a black console titled with the exe path next to the app
 // window — and closing that console kills the app process. Debug builds
 // keep the console so eprintln! logs stay visible during development.
-use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
@@ -2400,18 +2400,43 @@ async fn set_ffmpeg_path(path: String, app: tauri::AppHandle) -> Result<String, 
     Ok(format!("{version} · saved in ThunderLoad settings"))
 }
 
+/// One durable job as the frontend reads it: the stored row plus
+/// whether a task in this session owns it right now. The link
+/// server starts before the webview, so a browser job can already
+/// be downloading when the frontend first asks; without the flag
+/// that row reads like one left Downloading by a closed app and
+/// the startup recovery mapping would queue it for a second start
+/// beside the running transfer. A Downloading row with no owner
+/// is the closed-app case and still recovers as before.
+#[derive(Serialize)]
+struct JobRecordView {
+    #[serde(flatten)]
+    record: JobRecord,
+    active: bool,
+}
+
 /// All durable jobs (desktop-started and browser-started), newest
-/// first. The frontend seeds its queue from this on startup.
+/// first. The frontend seeds its queue from this on startup and
+/// reconciles against it afterwards, so a browser job whose
+/// started event fired before the frontend was listening still
+/// gets its row, counts against the parallel limit, and, when it
+/// queued for a slot, reaches the dispatcher in this session.
 #[tauri::command]
-async fn get_jobs() -> Vec<JobRecord> {
+async fn get_jobs() -> Vec<JobRecordView> {
     // The session (browser cookies) is stripped here: it lives only in
     // jobs.json on the user's machine and in Rust memory, never in the
-    // JS runtime.
+    // JS runtime. The registry lock is held across the store read,
+    // the same order every start and finish takes, so a row and its
+    // active flag describe the same moment: a task cannot finish
+    // and flip its row between the two reads.
+    let controls = lock_job_controls();
+    let active = controls.active_job_ids();
     match JOB_STORE.get().and_then(lock_job_store) {
         Some(store) => store.all().iter().map(|row| {
             let mut row = row.clone();
             row.session = None;
-            row
+            let active = active.contains(&row.id);
+            JobRecordView { record: row, active }
         }).collect(),
         None => Vec::new(),
     }
@@ -2882,11 +2907,68 @@ async fn open_download_folder() -> Result<(), String> {
 
 static LINK_HANDLE: OnceLock<LinkHandle> = OnceLock::new();
 static LINK_ERROR: OnceLock<String> = OnceLock::new();
-static PENDING_PAIRINGS: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+static PENDING_PAIRINGS: OnceLock<Mutex<HashMap<String, PendingPairing>>> =
     OnceLock::new();
+static PAIRING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn pending_pairings() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
+/// One pairing prompt waiting for the user's answer. The labels
+/// ride beside the answer channel so the frontend can pull the
+/// prompts it missed: the link server starts before the webview,
+/// Tauri events are not queued for absent listeners, and a prompt
+/// emitted into that gap used to sit unseen until it timed out.
+/// The sequence keeps prompts in arrival order when several wait
+/// at once, so each is answered in turn instead of a later one
+/// overwriting an earlier one.
+struct PendingPairing {
+    sender: oneshot::Sender<bool>,
+    browser: String,
+    extension_version: String,
+    sequence: u64,
+}
+
+/// One waiting pairing prompt as the frontend reads it. The id is
+/// the answer handle for link_pairing_decision, nothing more: it
+/// carries no token and approves nothing by itself.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingPromptView {
+    id: String,
+    browser: String,
+    extension_version: String,
+}
+
+fn pending_pairings() -> &'static Mutex<HashMap<String, PendingPairing>> {
     PENDING_PAIRINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The waiting prompts in arrival order, labels included.
+fn pairing_prompt_views(
+    pending: &HashMap<String, PendingPairing>,
+) -> Vec<PairingPromptView> {
+    let mut prompts: Vec<(&String, &PendingPairing)> = pending.iter().collect();
+    prompts.sort_by_key(|(_, prompt)| prompt.sequence);
+    prompts
+        .into_iter()
+        .map(|(id, prompt)| PairingPromptView {
+            id: id.clone(),
+            browser: prompt.browser.clone(),
+            extension_version: prompt.extension_version.clone(),
+        })
+        .collect()
+}
+
+/// Every pairing prompt still waiting for an answer. The frontend
+/// pulls this once its listeners are registered and on its
+/// schedule tick, so a prompt whose event fired before it was
+/// listening is shown from here instead, well inside the pairing
+/// timeout. An answered or expired prompt leaves the registry at
+/// once, so it never comes back from a later pull.
+#[tauri::command]
+async fn get_pending_pairings() -> Vec<PairingPromptView> {
+    match pending_pairings().lock() {
+        Ok(pending) => pairing_prompt_views(&pending),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Emit one job event to the frontend and, when the link server is
@@ -3012,11 +3094,24 @@ impl LinkHost for DesktopLinkHost {
             let (sender, receiver) = oneshot::channel::<bool>();
             match pending_pairings().lock() {
                 Ok(mut pending) => {
-                    pending.insert(id.clone(), sender);
+                    pending.insert(
+                        id.clone(),
+                        PendingPairing {
+                            sender,
+                            browser: request.browser.clone(),
+                            extension_version: request.extension_version.clone(),
+                            sequence: PAIRING_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                        },
+                    );
                 }
                 Err(_) => return false,
             }
             let _guard = PairingPromptGuard { id: id.clone(), app: app.clone() };
+            // The event is only the fast path. When it fires
+            // before the frontend is listening it is gone, and the
+            // prompt is recovered from get_pending_pairings
+            // instead; the registry above is the durable copy for
+            // as long as the prompt waits.
             let _ = app.emit(
                 "link-pairing-request",
                 json!({
@@ -3027,10 +3122,7 @@ impl LinkHost for DesktopLinkHost {
             );
             // Bring the window forward: a pairing prompt nobody
             // sees would just time out in the extension.
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            bring_main_window_forward(&app);
             receiver.await.unwrap_or(false)
         })
     }
@@ -3840,7 +3932,8 @@ async fn link_pairing_decision(id: String, allow: bool) -> Result<(), String> {
     let sender = pending_pairings()
         .lock()
         .map_err(|_| "Pairing is unavailable".to_string())?
-        .remove(&id);
+        .remove(&id)
+        .map(|prompt| prompt.sender);
     match sender {
         Some(sender) => sender
             .send(allow)
@@ -4399,7 +4492,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision, get_pending_pairings])
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
     // No ExitRequested handler: in the pinned runtime that
@@ -5078,4 +5171,90 @@ mod live_job_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+}
+
+#[cfg(test)]
+mod pairing_prompt_tests {
+    use super::{
+        pairing_prompt_views, JobKind, JobRecord, JobRecordView, PendingPairing,
+    };
+    use std::collections::HashMap;
+    use tokio::sync::oneshot;
+
+    fn prompt(
+        browser: &str,
+        sequence: u64,
+    ) -> (PendingPairing, oneshot::Receiver<bool>) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            PendingPairing {
+                sender,
+                browser: browser.to_string(),
+                extension_version: "1.2.3".to_string(),
+                sequence,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn waiting_prompts_pull_in_arrival_order_with_labels() {
+        // Two prompts waiting at once both survive the pull, the
+        // earlier one first, so neither overwrites the other.
+        let (second, _second_rx) = prompt("Firefox", 7);
+        let (first, _first_rx) = prompt("Chrome", 3);
+        let mut pending = HashMap::new();
+        pending.insert("prompt-b".to_string(), second);
+        pending.insert("prompt-a".to_string(), first);
+        let views = pairing_prompt_views(&pending);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].id, "prompt-a");
+        assert_eq!(views[0].browser, "Chrome");
+        assert_eq!(views[0].extension_version, "1.2.3");
+        assert_eq!(views[1].id, "prompt-b");
+        assert_eq!(views[1].browser, "Firefox");
+    }
+
+    #[test]
+    fn answered_or_expired_prompts_leave_the_pull() {
+        // Answering takes the sender out of the registry, and the
+        // guard removes an expired prompt the same way; either
+        // way a later pull must not offer it again, and the other
+        // waiting prompt is untouched.
+        let (answered, mut answered_rx) = prompt("Chrome", 0);
+        let (waiting, _waiting_rx) = prompt("Firefox", 1);
+        let mut pending = HashMap::new();
+        pending.insert("prompt-a".to_string(), answered);
+        pending.insert("prompt-b".to_string(), waiting);
+        let sender = pending
+            .remove("prompt-a")
+            .map(|prompt| prompt.sender)
+            .expect("prompt-a is waiting");
+        sender.send(true).expect("receiver still waiting");
+        assert_eq!(answered_rx.try_recv(), Ok(true));
+        let views = pairing_prompt_views(&pending);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, "prompt-b");
+        pending.remove("prompt-b");
+        assert!(pairing_prompt_views(&pending).is_empty());
+    }
+
+    #[test]
+    fn job_view_carries_the_active_flag_beside_the_row() {
+        // The frontend reads the row fields and the flag from one
+        // flat object, and the stripped session stays stripped.
+        let record = JobRecord::new_desktop(
+            "job-1",
+            "file.zip",
+            "https://example.com/file.zip",
+            JobKind::Direct,
+            None,
+        );
+        let view = JobRecordView { record, active: true };
+        let json = serde_json::to_value(&view).expect("view serializes");
+        assert_eq!(json["id"], "job-1");
+        assert_eq!(json["state"], "Downloading");
+        assert_eq!(json["active"], true);
+        assert!(json.get("session").is_none());
+    }
 }
