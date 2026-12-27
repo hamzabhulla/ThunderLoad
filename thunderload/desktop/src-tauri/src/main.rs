@@ -1493,6 +1493,7 @@ fn validated_resume_target(target_path: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
+#[allow(unused_variables)]
 async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHandle) -> Result<(), String> {
     // A starting or running job takes the cancel through its
     // control channel; the sender stays registered until the start
@@ -4080,7 +4081,7 @@ const QUIT_MENU_ID: &str = "thunderload-quit";
 /// default menu is returned unchanged and the bypass stays,
 /// loudly in the log rather than silently.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu> {
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, MenuItem, MenuItemKind};
     let menu = Menu::default(handle)?;
     for item in menu.items()? {
@@ -4379,7 +4380,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api } = event {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     if warn_before_close(window.app_handle()) {
                         api.prevent_close();
                     }
