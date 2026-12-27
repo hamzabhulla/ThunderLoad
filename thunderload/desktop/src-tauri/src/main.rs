@@ -8,7 +8,7 @@ use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Comma
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, finish_action, FinishAction, JobControls, PauseOutcome, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, verify_tool, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool, inspect_page_with, start_link_server, DownloadRequest, InspectRequest, JobAction, LinkError, LinkFuture, LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, SubtitlesRequest, ToolRequest, LINK_PORT, DEFAULT_RESUMABLE_CONNECTIONS};
+use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, finish_action, FinishAction, JobControls, PauseOutcome, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool_report, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, update_deno as engine_update_deno, verify_tool, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool, inspect_page_with, start_link_server, DownloadRequest, InspectRequest, JobAction, LinkError, LinkFuture, LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, SubtitlesRequest, ToolRequest, LINK_PORT, DEFAULT_RESUMABLE_CONNECTIONS};
 use tokio::{process::Command as TokioCommand, sync::{mpsc, oneshot, watch}};
 use uuid::Uuid;
 
@@ -2287,9 +2287,10 @@ async fn get_ytdlp_tools_status() -> Result<YtDlpToolsStatusView, String> {
 /// Settings download button — the tap is the consent. Progress is
 /// emitted as "ytdlp-tool-progress" events carrying the tool's display
 /// name so the UI can say "yt-dlp download ho raha hai — 45%".
-/// Routed through ensure_tool, not download_tool: a second tap when
-/// the tool is already present no-ops instead of re-downloading 23 MB
-/// / 41 MB (and on Windows renaming over a running binary fails).
+/// Routed through ensure_tool_report: a second tap when the tool is
+/// already present no-ops instead of re-downloading 23 MB / 41 MB,
+/// and the returned message says which happened, so the UI never
+/// claims a download that did not occur.
 #[tauri::command]
 async fn ensure_ytdlp_tool(tool: String, app: tauri::AppHandle) -> Result<String, String> {
     let tool = match tool.as_str() {
@@ -2312,8 +2313,35 @@ async fn ensure_ytdlp_tool(tool: String, app: tauri::AppHandle) -> Result<String
             }));
         }
     });
-    let path = ensure_tool(tool, Some(progress_tx)).await.map_err(|error| error.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+    let result = ensure_tool_report(tool, Some(progress_tx))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(result.message(tool))
+}
+
+/// Update Deno to the latest stable release. The engine verifies
+/// the download against the checksum published with that release
+/// and keeps the installed copy until the new one checks out; the
+/// returned message says updated, already up to date, or why not.
+#[tauri::command]
+async fn update_deno(app: tauri::AppHandle) -> Result<String, String> {
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ToolDownloadProgress>();
+    let progress_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(progress) = progress_rx.recv().await {
+            let _ = progress_app.emit("ytdlp-tool-progress", json!({
+                "tool": "Deno",
+                "downloaded": progress.downloaded,
+                "total": progress.total,
+                "percent": progress.percent,
+                "speedBps": progress.speed_bps,
+                "etaSecs": progress.eta_secs,
+            }));
+        }
+    });
+    engine_update_deno(Some(progress_tx))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3560,10 +3588,15 @@ impl LinkHost for DesktopLinkHost {
                     }
                 }
             });
-            let path = ensure_tool(tool, Some(progress_tx))
+            let result = ensure_tool_report(tool, Some(progress_tx))
                 .await
                 .map_err(|error| LinkError::new(error.to_string()))?;
-            Ok(json!({ "tool": tool.id(), "path": path.to_string_lossy().to_string() }))
+            Ok(json!({
+                "tool": tool.id(),
+                "path": result.path.to_string_lossy().to_string(),
+                "downloaded": result.downloaded,
+                "message": result.message(tool),
+            }))
         })
     }
 
@@ -4492,7 +4525,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision, get_pending_pairings])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, update_deno, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision, get_pending_pairings])
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
     // No ExitRequested handler: in the pinned runtime that

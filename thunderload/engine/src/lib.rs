@@ -31,10 +31,11 @@ pub use video::{
     hls_work_dir, inspect_video, set_ffmpeg_override, HlsSelection, SubtitleVariant, VideoVariant,
 };
 pub use ytdlp::{
-    check_ytdlp_update, download_page, download_tool, ensure_tool, failure_label,
-    fallback_format_selector, format_selector, format_size_bytes, inspect_page, inspect_page_with,
-    map_formats, parse_progress_line, stderr_detail, tool_path, tool_present, tool_status, verify_tool,
-    tools_dir, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpFailure, YtDlpInspect,
+    check_ytdlp_update, download_page, download_tool, ensure_tool, ensure_tool_report,
+    failure_label, fallback_format_selector, format_selector, format_size_bytes, inspect_page,
+    inspect_page_with, map_formats, parse_progress_line, stderr_detail, tool_path, tool_present,
+    tool_status, tools_dir, update_deno, verify_tool, ToolDownloadProgress, ToolEnsureResult,
+    ToolStatus, ToolsMissing, YtDlpFailure, YtDlpInspect,
     YtDlpTool, DENO_VERSION, DENO_ZIP_SHA256, PLAYER_CLIENT_CHAIN, YTDLP_DETAIL_MAX_CHARS,
     YTDLP_EXE_SHA256, YTDLP_VERSION,
 };

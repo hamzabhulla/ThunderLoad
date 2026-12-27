@@ -812,7 +812,7 @@ export default function App() {
   const [ytdlpToolProgress, setYtdlpToolProgress] = useState<{ tool: string; percent?: number; speedBps?: number; etaSecs?: number } | null>(null);
   const [ytdlpDownloading, setYtdlpDownloading] = useState<string | null>(null);
   const [ytdlpUpdateStatus, setYtdlpUpdateStatus] = useState("");
-  const [ytdlpCheckingUpdate, setYtdlpCheckingUpdate] = useState(false);
+  const [ytdlpUpdating, setYtdlpUpdating] = useState<string | null>(null);
   const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
   // Pairing prompts queue in arrival order and are answered one
   // at a time; a second browser asking must not overwrite the
@@ -2595,9 +2595,10 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     setYtdlpDownloading(tool);
     setYtdlpToolProgress({ tool: displayName, percent: 0 });
     try {
-      await invoke<string>("ensure_ytdlp_tool", { tool });
+      // The backend says what happened: downloaded, or already
+      // installed with nothing fetched. Never claim a download here.
+      setYtdlpUpdateStatus(await invoke<string>("ensure_ytdlp_tool", { tool }));
       setYtdlpToolProgress(null);
-      setYtdlpUpdateStatus(displayName + " downloaded and verified.");
       await loadYtDlpTools();
     } catch (error) {
       setYtdlpToolProgress(null);
@@ -2606,23 +2607,31 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setYtdlpDownloading(null);
     }
   }
-  async function checkYtDlpUpdate() {
-    // This button APPLIES an update, it does not just check: yt-dlp -U
+  async function updateTool(tool: "ytdlp" | "deno", displayName: string) {
+    // This button APPLIES an update, it does not just check: it
     // downloads and installs the latest release, so ask first.
+    const question = "Update " + displayName + "?\n\nThis downloads and installs the latest " + displayName + " release. It does not just check for one. The new version replaces the installed binary after it verifies.";
     let ok: boolean;
     try {
-      ok = await confirm("Update yt-dlp?\n\nThis downloads and installs the latest yt-dlp release — it does not just check for one. The new version replaces the installed binary.");
+      ok = await confirm(question);
     } catch {
-      ok = window.confirm("Update yt-dlp? This downloads and installs the latest yt-dlp release — it does not just check for one. The new version replaces the installed binary.");
+      ok = window.confirm(question);
     }
     if (!ok) return;
-    setYtdlpCheckingUpdate(true);
-    setYtdlpUpdateStatus("Updating yt-dlp…");
+    setYtdlpUpdating(tool);
+    // No progress line until bytes actually move: an up-to-date
+    // tool downloads nothing, and the UI must not suggest it did.
+    setYtdlpUpdateStatus("Checking for " + displayName + " updates…");
     try {
-      setYtdlpUpdateStatus(await invoke<string>("check_ytdlp_update"));
+      // Updated, already up to date, or why not: the backend
+      // message is the honest result, shown as-is.
+      setYtdlpUpdateStatus(await invoke<string>(tool === "ytdlp" ? "check_ytdlp_update" : "update_deno"));
       await loadYtDlpTools();
     } catch (error) { setYtdlpUpdateStatus(String(error)); }
-    finally { setYtdlpCheckingUpdate(false); }
+    finally {
+      setYtdlpToolProgress(null);
+      setYtdlpUpdating(null);
+    }
   }
   async function inspect(overrideUrl?: string) {
     const clean = (overrideUrl ?? videoUrl).trim();
@@ -3228,22 +3237,23 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           </div>
           <div className="rule" />
           <div className="settings-section">
-            <div><h2>YouTube &amp; social downloads</h2><p>YouTube and social video pages are downloaded with yt-dlp (Deno runs its JavaScript for full quality). Neither tool is bundled with the installer — download each once, here, and ThunderLoad verifies it before use.</p></div>
+            <div><h2>YouTube &amp; social downloads</h2><p>YouTube and social video pages are downloaded with yt-dlp (Deno runs its JavaScript for full quality). Neither tool is bundled with the installer. Download each once, here, and ThunderLoad verifies it before use. An installed tool shows its version and can be updated from here.</p></div>
             <div className="setting-row">
               <div><strong>yt-dlp {ytdlpTools ? (ytdlpTools.ytdlp.present ? (ytdlpTools.ytdlp.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.ytdlp.version ? " · " + ytdlpTools.ytdlp.version : "")) : "· Not installed") : "· Checking…"}</strong><small>Extracts video formats from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch and Vimeo.</small></div>
-              <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null}>Download yt-dlp</button>
+              {ytdlpTools?.ytdlp.present && ytdlpTools.ytdlp.verified === true
+                ? <button className="secondary-button" onClick={() => void updateTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpUpdating === "ytdlp" ? "Updating…" : "Update yt-dlp"}</button>
+                : <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpTools?.ytdlp.present ? "Re-download yt-dlp" : "Download yt-dlp"}</button>}
             </div>
             {ytdlpToolProgress?.tool === "yt-dlp" && <div className="notice settings-notice">yt-dlp download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             <div className="setting-row">
               <div><strong>Deno {ytdlpTools ? (ytdlpTools.deno.present ? (ytdlpTools.deno.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.deno.version ? " · " + ytdlpTools.deno.version : "")) : "· Not installed") : "· Checking…"}</strong><small>JavaScript runtime yt-dlp needs for YouTube's full quality. Without it, YouTube falls back to fewer formats.</small></div>
-              <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null}>Download Deno</button>
+              {ytdlpTools?.deno.present && ytdlpTools.deno.verified === true
+                ? <button className="secondary-button" onClick={() => void updateTool("deno", "Deno")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpUpdating === "deno" ? "Updating…" : "Update Deno"}</button>
+                : <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpTools?.deno.present ? "Re-download Deno" : "Download Deno"}</button>}
             </div>
             {ytdlpToolProgress?.tool === "Deno" && <div className="notice settings-notice">Deno download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             {ytdlpUpdateStatus && <div className="notice settings-notice">{ytdlpUpdateStatus}</div>}
-            <div className="setting-row">
-              <div><strong>Update yt-dlp</strong><small>YouTube changes often — an extractor error usually means yt-dlp needs an update. This downloads and installs the latest release.</small></div>
-              <button className="secondary-button" onClick={() => void checkYtDlpUpdate()} disabled={ytdlpCheckingUpdate}>{ytdlpCheckingUpdate ? "Updating…" : "Update yt-dlp"}</button>
-            </div>
+            <p className="footnote">YouTube changes often, so an extractor error usually means yt-dlp or Deno needs an update. Update checks the latest release and installs it only after it verifies; if the installed copy is already current, nothing is downloaded.</p>
             <div className="setting-row">
               <div><strong>Download it yourself instead</strong><small>Drop the file in the tools folder. ThunderLoad picks it up automatically.</small></div>
               <div style={{ display: "flex", gap: "8px" }}>

@@ -327,7 +327,7 @@ pub async fn tool_status(tool: YtDlpTool) -> ToolStatus {
     let version = if present && verified {
         // Already verified above: run --version without hashing the
         // binary a second time.
-        run_tool_version(tool).await
+        run_tool_version(tool).await.as_deref().map(version_label)
     } else {
         None
     };
@@ -410,12 +410,50 @@ async fn run_tool_version(tool: YtDlpTool) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
+    // Deno prints several lines (deno, v8, typescript); only the
+    // first names the tool version.
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first = text.lines().next().unwrap_or("").trim().to_string();
+    if first.is_empty() {
         None
     } else {
-        Some(text)
+        Some(first)
     }
+}
+
+/// The dotted version inside a `--version` line: yt-dlp prints just
+/// "2026.10.26", Deno prints "deno 2.9.8 (stable, ...)". None when no
+/// token looks like a version, so callers never compare garbage.
+fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        let token = token.strip_prefix('v').unwrap_or(token);
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() < 2 || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        parts.iter().map(|part| part.parse::<u64>().ok()).collect()
+    })
+}
+
+/// Display form of a `--version` line: the bare version when one
+/// parses ("2.9.8"), else the line itself.
+fn version_label(text: &str) -> String {
+    match parse_dotted_version(text) {
+        Some(parts) => parts.iter().map(u64::to_string).collect::<Vec<_>>().join("."),
+        None => text.trim().to_string(),
+    }
+}
+
+/// Order two dotted versions, padding the shorter with zeros.
+fn compare_versions(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
+    for index in 0..left.len().max(right.len()) {
+        let order = left.get(index).copied().unwrap_or(0).cmp(&right.get(index).copied().unwrap_or(0));
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// One progress event while a tool downloads. The UI renders the
@@ -487,23 +525,18 @@ impl ToolSpeedTracker {
     }
 }
 
-/// Download one tool with SHA256 verification. The caller must have
-/// obtained explicit consent first (the download button tap) — this
-/// function never runs unprompted. A hash mismatch deletes the temp
-/// file and fails loudly; a half-downloaded temp file never becomes
-/// the tool.
-/// Check a downloaded tool file against its pinned SHA256 before it
-/// is installed. A mismatch refuses the file outright — the temp file
-/// is discarded by the caller, nothing is installed. Every platform
-/// has a pin now (see `pinned_sha256`), so a first install is
-/// verified against the release hash, not trusted on first use. The
-/// `None` arm below is only the fallback for a future platform with
-/// no pin recorded yet: there the digest is accepted and recorded in
-/// the sidecar at install time, so later launches still verify the
-/// file — trust on first use, not trust forever.
-fn verify_tool_digest(tool: YtDlpTool, digest: &str) -> Result<()> {
-    if let Some(pin) = tool.pinned_sha256() {
-        if digest != pin {
+/// Check a downloaded tool file against the SHA256 it must match
+/// before it is installed: the compile-time pin for a first install,
+/// the release's published .sha256sum for a Deno update. A mismatch
+/// refuses the file outright: the temp file is discarded by the
+/// caller, nothing is installed, and any tool already in place is
+/// untouched. `None` is only the fallback for a future platform
+/// with no pin recorded yet: there the digest is accepted and
+/// recorded in the sidecar at install time, so later launches
+/// still verify the file. Trust on first use, not trust forever.
+fn verify_tool_digest(tool: YtDlpTool, digest: &str, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        if digest != expected.to_ascii_lowercase() {
             return Err(anyhow!(
                 "The {} download failed verification (SHA256 mismatch) — the file was discarded, nothing was installed",
                 tool.display_name()
@@ -780,110 +813,252 @@ fn remove_tool_download_scratch(temp: &Path) {
     let _ = std::fs::remove_file(partial_download_metadata_path(temp));
 }
 
-/// Download one tool (yt-dlp or Deno) and install it into the tools
-/// dir. Merged shape: the fetch is the segmented
-/// `download_tool_file` (8 connections, speed + ETA); the temp name
-/// is the per-attempt unique path, so two processes can never share
-/// a file; the Deno install is the scratch-dir `install_deno_zip`;
-/// and the whole download+install runs inside the wrapper below,
-/// which deletes the temp AND the resumable downloader's `.part` +
-/// `.meta.json` checkpoint on ANY error — a failed attempt leaves
-/// nothing behind.
-pub async fn download_tool(
+/// Swap a staged, verified binary into place, keeping the old one
+/// as a backup until the caller has checked the new install (hash
+/// sidecar, verification, reported version). The old file is renamed
+/// aside, never deleted first: a failed swap or a failed check puts
+/// it back, and renaming a running binary is allowed on Windows
+/// where deleting or overwriting it is not, so an update during a
+/// download does not corrupt the copy that download is using.
+/// Returns the backup path when there was an old install.
+async fn swap_tool_into_place(tool: YtDlpTool, staged: &Path) -> Result<Option<PathBuf>> {
+    let target = tool_path(tool);
+    if !target.is_file() {
+        rename_tool_with_retry(staged, &target)
+            .await
+            .with_context(|| format!("Cannot install {}", target.display()))?;
+        return Ok(None);
+    }
+    let backup = tools_dir().join(format!(".{}-backup-{}", tool.file_name(), attempt_suffix()));
+    tokio::fs::rename(&target, &backup).await.map_err(|error| {
+        anyhow!(
+            "Could not replace {}: {error}. A download using it may still be running; close it and try again. The installed copy was not changed.",
+            target.display()
+        )
+    })?;
+    match rename_tool_with_retry(staged, &target).await {
+        Ok(()) => Ok(Some(backup)),
+        Err(error) => {
+            let _ = tokio::fs::rename(&backup, &target).await;
+            Err(error).with_context(|| {
+                format!("Cannot install {}; the previous copy was put back", target.display())
+            })
+        }
+    }
+}
+
+/// Put the backup back after a post-swap check failed, restoring the
+/// hash sidecar that belonged to it.
+async fn restore_tool_backup(tool: YtDlpTool, backup: Option<PathBuf>, old_sidecar: Option<String>) {
+    let target = tool_path(tool);
+    let _ = tokio::fs::remove_file(&target).await;
+    if let Some(backup) = backup {
+        let _ = tokio::fs::rename(&backup, &target).await;
+    }
+    match old_sidecar {
+        Some(text) => {
+            let _ = std::fs::write(tool_hash_sidecar_path(tool), text);
+        }
+        None => {
+            let _ = tokio::fs::remove_file(tool_hash_sidecar_path(tool)).await;
+        }
+    }
+}
+
+/// Finish an install whose staged binary is already verified:
+/// swap it in, record its hash, re-verify from disk, and confirm
+/// the version it reports when the caller knows which release it
+/// fetched. Any failure after the swap restores the previous copy,
+/// so a bad update never leaves a broken tool behind. Returns the
+/// installed version label when the tool reports one.
+async fn finish_tool_install(
     tool: YtDlpTool,
+    staged: &Path,
+    expected_version: Option<&[u64]>,
+) -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Could not make {} executable", staged.display()))?;
+    }
+    let staged_hash = hash_file(staged).await?;
+    let old_sidecar = std::fs::read_to_string(tool_hash_sidecar_path(tool)).ok();
+    let backup = swap_tool_into_place(tool, staged).await?;
+    let check: Result<Option<String>> = async {
+        write_tool_hash_sidecar(tool, &staged_hash)?;
+        verify_tool_on_disk(tool).await?;
+        let reported = run_tool_version(tool).await;
+        if let Some(expected) = expected_version {
+            let matches = reported
+                .as_deref()
+                .and_then(parse_dotted_version)
+                .is_some_and(|parts| compare_versions(&parts, expected) == std::cmp::Ordering::Equal);
+            if !matches {
+                return Err(anyhow!(
+                    "The downloaded {} reports version {}, not the release that was fetched",
+                    tool.display_name(),
+                    reported.as_deref().map(version_label).unwrap_or_else(|| "unknown".to_string())
+                ));
+            }
+        }
+        Ok(reported.as_deref().map(version_label))
+    }
+    .await;
+    match check {
+        Ok(version) => {
+            if let Some(backup) = backup {
+                // Best effort: a still-running old binary cannot be
+                // deleted on Windows. The hidden leftover is inert
+                // and the next install sweeps it.
+                let _ = tokio::fs::remove_file(backup).await;
+            }
+            Ok(version)
+        }
+        Err(error) => {
+            restore_tool_backup(tool, backup, old_sidecar).await;
+            Err(error.context(format!(
+                "The new {} was not kept; the previous copy was restored",
+                tool.display_name()
+            )))
+        }
+    }
+}
+
+/// Remove backup leftovers from earlier installs whose old binary
+/// was still running when the update finished. Best effort only.
+fn sweep_tool_backups(tool: YtDlpTool) {
+    let prefix = format!(".{}-backup-", tool.file_name());
+    if let Ok(entries) = std::fs::read_dir(tools_dir()) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Download one tool release file, verify it against
+/// `expected_sha256` (the compile-time pin for a first install, the
+/// release's published .sha256sum for a Deno update), and install
+/// it. The caller holds the tool's download lock. Nothing already
+/// installed is touched until the new file is downloaded and
+/// verified, so an offline or partial download leaves the current
+/// tool exactly as it was. Returns the installed version label.
+async fn install_tool_from(
+    tool: YtDlpTool,
+    url: &str,
+    expected_sha256: Option<&str>,
+    expected_version: Option<&[u64]>,
     progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
-) -> Result<PathBuf> {
-    // Serialize same-tool downloads inside this process; the guard
-    // is held until this function returns.
-    let _download_guard = tool_download_lock(tool).lock().await;
+) -> Result<Option<String>> {
     let dir = tools_dir();
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("Cannot create {}", dir.display()))?;
-    let target = tool_path(tool);
-    // A concurrent downloader in another process may have installed
-    // the tool while this call waited on the lock (or before it was
-    // even made): a present, verified tool needs no second download.
-    if tool_present(tool) {
-        if verify_tool_on_disk(tool).await.is_ok() {
-            return Ok(target);
-        }
-        let _ = tokio::fs::remove_file(&target).await;
-        let _ = tokio::fs::remove_file(tool_hash_sidecar_path(tool)).await;
-    }
+    sweep_tool_backups(tool);
     let temp = unique_tool_temp_path(&dir, tool);
-    // Everything after the temp is computed runs inside this block:
-    // if anything fails — the fetch, the hash, the install — the
-    // temp and its checkpoint go with the error. Temp names are
-    // unique per attempt, so no later attempt ever truncates or
-    // reuses a stale one; without this, every failed download leaks
-    // one hidden `.<tool>-download-<pid>-<counter>.tmp` (`.zip` for
-    // Deno — Expand-Archive only accepts `.zip`) plus its
-    // `.part` + `.meta.json` (up to ~41 MB).
-    let result: Result<PathBuf> = async {
-        download_tool_file(tool, tool.download_url(), &temp, progress_tx).await?;
-        // The bytes are on disk now (the resumable downloader moved
-        // its .part file into place): hash the temp file the same
-        // way the installed tool is hashed on every launch, and
-        // verify against the pin before anything becomes the tool.
+    let result: Result<Option<String>> = async {
+        download_tool_file(tool, url, &temp, progress_tx).await?;
         let digest = hash_file(&temp).await?;
-        if let Err(error) = verify_tool_digest(tool, &digest) {
-            return Err(error);
-        }
+        verify_tool_digest(tool, &digest, expected_sha256)?;
         match tool {
-            YtDlpTool::YtDlp => {
-                rename_tool_with_retry(&temp, &target)
-                    .await
-                    .with_context(|| format!("Cannot install {}", temp.display()))?;
-                // Unix binaries need the executable bit: a freshly
-                // renamed download is 0644, and yt-dlp would fail to
-                // spawn with "permission denied" on every launch.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
-                        .with_context(|| format!("Could not make {} executable", target.display()))?;
-                }
-                // The digest was just verified against the pin: record it
-                // so every later launch can re-verify this file. The
-                // binary itself is already installed at this point, so
-                // a failure here must say so instead of reporting the
-                // install as failed.
-                write_tool_hash_sidecar(tool, &digest).context(
-                    "Could not record the hash of the installed tool binary; the binary itself may already be installed",
-                )?;
-            }
+            YtDlpTool::YtDlp => finish_tool_install(tool, &temp, expected_version).await,
             YtDlpTool::Deno => {
-                // `install_deno_zip` deletes the temp zip itself when
-                // the install fails (~41 MB leaked per failed attempt
-                // before); on success the caller deletes it, below.
-                install_deno_zip(&temp, &dir).await?;
-                let _ = tokio::fs::remove_file(&temp).await;
-                if !target.is_file() {
-                    return Err(anyhow!(
-                        "The Deno download unpacked but {} was not found in it",
-                        tool.file_name()
-                    ));
-                }
-                // The zip was verified; record the EXTRACTED exe's hash —
-                // the pin is the zip's hash, so only the sidecar can
-                // verify the exe on later launches. Deno itself is
-                // already installed at this point, so a failure here
-                // must say so instead of reporting the install as failed.
-                if let Ok(exe_hash) = hash_tool_file(tool).await {
-                    write_tool_hash_sidecar(tool, &exe_hash).context(
-                        "Could not record the hash of the installed Deno binary; Deno itself may already be installed",
-                    )?;
-                }
+                let scratch = extract_deno_to_scratch(&temp, &dir).await?;
+                let staged = scratch.join(YtDlpTool::Deno.file_name());
+                let installed = finish_tool_install(tool, &staged, expected_version).await;
+                let _ = tokio::fs::remove_dir_all(&scratch).await;
+                installed
             }
         }
-        Ok(target)
     }
     .await;
-    if result.is_err() {
-        remove_tool_download_scratch(&temp);
-    }
+    // Success or failure, the temp and its checkpoint go: on success
+    // the binary was renamed out of it (yt-dlp) or unpacked from it
+    // (Deno), on failure nothing may be resumed from corrupt bytes.
+    remove_tool_download_scratch(&temp);
     result
+}
+
+/// What an ensure call actually did, so the UI can say "downloaded"
+/// only when bytes were fetched and "already installed" when the
+/// present, verified tool was left alone.
+#[derive(Debug, Clone)]
+pub struct ToolEnsureResult {
+    pub path: PathBuf,
+    pub downloaded: bool,
+    pub version: Option<String>,
+}
+
+impl ToolEnsureResult {
+    pub fn message(&self, tool: YtDlpTool) -> String {
+        let version = self
+            .version
+            .as_deref()
+            .map(|version| format!(" ({version})"))
+            .unwrap_or_default();
+        if self.downloaded {
+            format!("{} downloaded and verified{version}.", tool.display_name())
+        } else {
+            format!(
+                "{} is already installed{version}. Nothing was downloaded.",
+                tool.display_name()
+            )
+        }
+    }
+}
+
+/// Ensure a tool is on disk, downloading the pinned release first
+/// when the caller already has consent (the progress channel is
+/// `Some` only after the user tapped the download button). A present
+/// tool that verifies is reported as already installed and is not
+/// fetched again; a present tool that fails verification is replaced
+/// only after the fresh download verifies, so a failed fetch never
+/// deletes the copy that was there.
+pub async fn ensure_tool_report(
+    tool: YtDlpTool,
+    progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
+) -> Result<ToolEnsureResult> {
+    let _download_guard = tool_download_lock(tool).lock().await;
+    if tool_present(tool) && verify_tool_on_disk(tool).await.is_ok() {
+        return Ok(ToolEnsureResult {
+            path: tool_path(tool),
+            downloaded: false,
+            version: run_tool_version(tool).await.as_deref().map(version_label),
+        });
+    }
+    let version = install_tool_from(
+        tool,
+        tool.download_url(),
+        tool.pinned_sha256(),
+        None,
+        progress_tx,
+    )
+    .await?;
+    Ok(ToolEnsureResult {
+        path: tool_path(tool),
+        downloaded: true,
+        version,
+    })
+}
+
+pub async fn ensure_tool(
+    tool: YtDlpTool,
+    progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
+) -> Result<PathBuf> {
+    Ok(ensure_tool_report(tool, progress_tx).await?.path)
+}
+
+/// Download one tool (yt-dlp or Deno) and install it into the tools
+/// dir, unless a verified copy is already there. Kept for callers
+/// that only need the path; `ensure_tool_report` says which of the
+/// two happened.
+pub async fn download_tool(
+    tool: YtDlpTool,
+    progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
+) -> Result<PathBuf> {
+    ensure_tool(tool, progress_tx).await
 }
 
 /// Escape one value for a PowerShell single-quoted string: a literal
@@ -896,71 +1071,65 @@ fn powershell_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// Install a verified Deno zip: extract it into a fresh scratch
-/// directory, then move the single binary into place.
-///
-/// Why the scratch directory: each attempt now has its own temp
-/// zip, but two attempts extracting straight into the tools dir
-/// would still race on the same `deno.exe` — Expand-Archive
-/// `-Force` overwriting a file another Expand-Archive is still
-/// writing. Extracting into a per-attempt directory and moving the
-/// one finished file into place keeps the race out of the shared
-/// folder entirely.
-///
-/// A leftover `deno.exe` from a crashed older unpack is removed
-/// before extracting, so a half-written exe can never be mistaken
-/// for the new one. If that delete fails the file is locked by a
-/// running process, and the error says so plainly instead of
-/// failing later inside the unpack.
-///
-/// On any failure the temp zip is deleted here — the caller only
-/// deletes it on success — so a failed attempt never leaks ~41 MB.
-async fn install_deno_zip(zip: &Path, dir: &Path) -> Result<()> {
-    let target = tool_path(YtDlpTool::Deno);
-    if target.is_file() {
-        if let Err(error) = tokio::fs::remove_file(&target).await {
-            let _ = tokio::fs::remove_file(zip).await;
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return Err(anyhow!(
-                    "Could not install Deno: {} is in use by another process — a download may still be running. Close it and try again.",
-                    target.display()
-                ));
-            }
-            return Err(error).context("Could not remove the old Deno install");
-        }
-    }
+/// Extract a verified Deno zip into a fresh scratch directory and
+/// return it. Each attempt extracts into its own directory: two
+/// attempts unpacking straight into the tools dir would race on the
+/// same `deno.exe`, one overwriting a file the other is still
+/// writing. The caller moves the one finished binary into place
+/// and removes the scratch directory.
+async fn extract_deno_to_scratch(zip: &Path, dir: &Path) -> Result<PathBuf> {
     let scratch = dir.join(format!(".deno-extract-{}", attempt_suffix()));
-    match install_deno_zip_from_scratch(zip, &scratch, &target).await {
-        Ok(()) => {
-            let _ = tokio::fs::remove_dir_all(&scratch).await;
+    let extracted = async {
+        tokio::fs::create_dir_all(&scratch)
+            .await
+            .with_context(|| format!("Cannot create {}", scratch.display()))?;
+        extract_deno_zip(zip, &scratch).await?;
+        if !scratch.join(YtDlpTool::Deno.file_name()).is_file() {
+            return Err(anyhow!(
+                "The Deno download unpacked but {} was not found in it",
+                YtDlpTool::Deno.file_name()
+            ));
+        }
+        Ok(scratch.clone())
+    }
+    .await;
+    if extracted.is_err() {
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+    }
+    extracted
+}
+
+/// Install a verified Deno zip. The installed copy stays in place
+/// until the new binary is unpacked and ready to swap in, so a
+/// failed unpack leaves the working Deno untouched. On failure the
+/// temp zip is deleted here; on success the caller deletes it.
+/// Test-only: production installs go through `install_tool_from`,
+/// which also records the hash and checks the reported version
+/// before the backup is dropped.
+#[cfg(test)]
+async fn install_deno_zip(zip: &Path, dir: &Path) -> Result<()> {
+    let scratch = match extract_deno_to_scratch(zip, dir).await {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(zip).await;
+            return Err(error);
+        }
+    };
+    let staged = scratch.join(YtDlpTool::Deno.file_name());
+    let swapped = swap_tool_into_place(YtDlpTool::Deno, &staged).await;
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    match swapped {
+        Ok(backup) => {
+            if let Some(backup) = backup {
+                let _ = tokio::fs::remove_file(backup).await;
+            }
             Ok(())
         }
         Err(error) => {
             let _ = tokio::fs::remove_file(zip).await;
-            let _ = tokio::fs::remove_dir_all(&scratch).await;
             Err(error)
         }
     }
-}
-
-/// Extract the zip into `scratch`, then move the binary into place
-/// (same directory, so the rename is atomic).
-async fn install_deno_zip_from_scratch(zip: &Path, scratch: &Path, target: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(scratch)
-        .await
-        .with_context(|| format!("Cannot create {}", scratch.display()))?;
-    extract_deno_zip(zip, scratch).await?;
-    let extracted = scratch.join(YtDlpTool::Deno.file_name());
-    if !extracted.is_file() {
-        return Err(anyhow!(
-            "The Deno download unpacked but {} was not found in it",
-            YtDlpTool::Deno.file_name()
-        ));
-    }
-    rename_tool_with_retry(&extracted, target)
-        .await
-        .with_context(|| format!("Could not install {}", target.display()))?;
-    Ok(())
 }
 
 /// The extractor's stderr, for the failure message: `": <stderr>"`,
@@ -1043,23 +1212,181 @@ async fn extract_deno_zip(zip: &Path, dir: &Path) -> Result<()> {
     }
 }
 
-/// Ensure a tool is on disk, downloading it first when the caller
-/// already has consent (the progress channel is `Some` only after the
-/// user tapped the download button). Returns the tool path. A tool
-/// that is present but fails verification (swapped or corrupt) is
-/// dropped and fetched fresh — presence alone is not trust.
-pub async fn ensure_tool(
-    tool: YtDlpTool,
-    progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
-) -> Result<PathBuf> {
-    if tool_present(tool) {
-        if verify_tool_on_disk(tool).await.is_ok() {
-            return Ok(tool_path(tool));
+/// The Deno release asset for this platform, the same file the
+/// pinned download URL names.
+fn deno_asset_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "deno-x86_64-pc-windows-msvc.zip"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "deno-aarch64-apple-darwin.zip"
+        } else {
+            "deno-x86_64-apple-darwin.zip"
         }
-        let _ = tokio::fs::remove_file(tool_path(tool)).await;
-        let _ = tokio::fs::remove_file(tool_hash_sidecar_path(tool)).await;
+    } else {
+        "deno-x86_64-unknown-linux-gnu.zip"
     }
-    download_tool(tool, progress_tx).await
+}
+
+/// Read the latest stable Deno release from the GitHub API reply:
+/// a strict `vX.Y.Z` tag and both this platform's zip and its
+/// published .sha256sum among the assets. Anything else is refused
+/// before a byte is downloaded, and the download URLs are built
+/// from the validated tag here, never taken from the reply.
+fn parse_deno_latest_release(reply: &serde_json::Value) -> Result<(String, Vec<u64>)> {
+    let tag = reply["tag_name"].as_str().unwrap_or_default();
+    let version = tag.strip_prefix('v').unwrap_or_default();
+    let parts: Vec<u64> = version
+        .split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(anyhow!("unexpected Deno release tag {tag:?}"));
+            }
+            part.parse::<u64>()
+                .map_err(|_| anyhow!("unexpected Deno release tag {tag:?}"))
+        })
+        .collect::<Result<Vec<u64>>>()?;
+    if parts.len() != 3 {
+        return Err(anyhow!("unexpected Deno release tag {tag:?}"));
+    }
+    let asset = deno_asset_name();
+    let names: Vec<&str> = reply["assets"]
+        .as_array()
+        .map(|assets| assets.iter().filter_map(|item| item["name"].as_str()).collect())
+        .unwrap_or_default();
+    if !names.contains(&asset) || !names.contains(&format!("{asset}.sha256sum").as_str()) {
+        return Err(anyhow!(
+            "The latest Deno release ({version}) has no {asset} with a published checksum for this platform"
+        ));
+    }
+    Ok((version.to_string(), parts))
+}
+
+/// The one SHA256 in a published .sha256sum file. Deno publishes
+/// PowerShell Get-FileHash output on Windows and a plain
+/// "hash  filename" line elsewhere; both hold exactly one 64-hex
+/// token. Zero or several different hashes means the file is not
+/// what it claims to be, and the update stops.
+fn parse_sha256sum(text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if token.len() == 64 {
+            let hash = token.to_ascii_lowercase();
+            match &found {
+                Some(existing) if *existing != hash => return None,
+                _ => found = Some(hash),
+            }
+        }
+    }
+    found
+}
+
+/// Fetch one small text file for the update check, with a size cap
+/// so a wrong or hostile reply cannot stream forever.
+async fn fetch_update_text(url: &str, cap: usize) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("ThunderLoad")
+        .build()
+        .context("Could not start the update check")?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("Could not reach {url}"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!("{url} answered {}", response.status()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .with_context(|| format!("Could not read {url}"))?;
+    if bytes.len() > cap {
+        return Err(anyhow!("{url} answered with more data than expected"));
+    }
+    String::from_utf8(bytes.to_vec()).with_context(|| format!("{url} did not answer with text"))
+}
+
+/// Update Deno to the latest stable release, or install it when it
+/// is missing or fails verification. A first install stays on the
+/// pinned release (`ensure_tool_report`); this is the explicit
+/// update tap, the Deno counterpart of `yt-dlp -U`: the latest
+/// release is looked up, its zip is downloaded with progress and
+/// verified against the .sha256sum published with that release
+/// (the same checksum source the pins were taken from), and the
+/// swap keeps the old binary until the new one verifies and
+/// reports the fetched version. Already current, offline, a failed
+/// or partial download, and a checksum mismatch all leave the
+/// installed Deno untouched and say so. Returns the message for
+/// the UI, which claims an update only when one happened.
+pub async fn update_deno(
+    progress_tx: Option<mpsc::UnboundedSender<ToolDownloadProgress>>,
+) -> Result<String> {
+    let _guard = tool_download_lock(YtDlpTool::Deno).lock().await;
+    let present = tool_present(YtDlpTool::Deno);
+    let verified = present && verify_tool_on_disk(YtDlpTool::Deno).await.is_ok();
+    let installed = if verified {
+        run_tool_version(YtDlpTool::Deno).await
+    } else {
+        None
+    };
+    let installed_parts = installed.as_deref().and_then(parse_dotted_version);
+    if verified && installed_parts.is_none() {
+        return Err(anyhow!(
+            "The installed Deno version could not be read, so it was not replaced. Remove it from the tools folder and download Deno again."
+        ));
+    }
+    let unchanged = if present {
+        " The installed Deno was not changed."
+    } else {
+        ""
+    };
+    let reply = fetch_update_text(
+        "https://api.github.com/repos/denoland/deno/releases/latest",
+        1024 * 1024,
+    )
+    .await
+    .map_err(|error| anyhow!("Could not check for Deno updates: {error}.{unchanged}"))?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)
+        .map_err(|error| anyhow!("Could not check for Deno updates: {error}.{unchanged}"))?;
+    let (latest, latest_parts) = parse_deno_latest_release(&reply)
+        .map_err(|error| anyhow!("Could not check for Deno updates: {error}.{unchanged}"))?;
+    if let Some(current) = &installed_parts {
+        if compare_versions(current, &latest_parts) != std::cmp::Ordering::Less {
+            return Ok(format!(
+                "Deno is already up to date ({}). Nothing was downloaded.",
+                version_label(installed.as_deref().unwrap_or_default())
+            ));
+        }
+    }
+    let asset = deno_asset_name();
+    let base = format!("https://github.com/denoland/deno/releases/download/v{latest}");
+    let checksum = fetch_update_text(&format!("{base}/{asset}.sha256sum"), 64 * 1024)
+        .await
+        .map_err(|error| anyhow!("Could not fetch the Deno {latest} checksum: {error}.{unchanged}"))?;
+    let expected = parse_sha256sum(&checksum).ok_or_else(|| {
+        anyhow!("The published checksum for Deno {latest} could not be read.{unchanged}")
+    })?;
+    install_tool_from(
+        YtDlpTool::Deno,
+        &format!("{base}/{asset}"),
+        Some(&expected),
+        Some(&latest_parts),
+        progress_tx,
+    )
+    .await
+    .map_err(|error| anyhow!("{error}{unchanged}"))?;
+    Ok(if !present {
+        format!("Deno {latest} downloaded and verified.")
+    } else if !verified {
+        format!("Deno {latest} downloaded and verified, replacing the copy that failed verification.")
+    } else {
+        format!(
+            "Deno updated from {} to {latest} and verified.",
+            version_label(installed.as_deref().unwrap_or_default())
+        )
+    })
 }
 
 /// Check whether yt-dlp has a newer release than the pin, and apply
@@ -1071,8 +1398,15 @@ pub async fn ensure_tool(
 /// Returns a short human-readable result.
 pub async fn check_ytdlp_update() -> Result<String> {
     let _guard = tool_download_lock(YtDlpTool::YtDlp).lock().await;
+    if !tool_present(YtDlpTool::YtDlp) {
+        return Err(anyhow!("yt-dlp is not installed yet. Download it first."));
+    }
     // Verify before executing: a swapped binary must not run -U.
     verify_tool_on_disk(YtDlpTool::YtDlp).await?;
+    let before = run_tool_version(YtDlpTool::YtDlp)
+        .await
+        .as_deref()
+        .map(version_label);
     // -U downloads a new binary, so this gets a generous timeout
     // instead of hanging the caller forever on a stalled network.
     let output = tokio::time::timeout(
@@ -1107,11 +1441,19 @@ pub async fn check_ytdlp_update() -> Result<String> {
             .context("The yt-dlp update produced a binary that failed verification")?;
         let on_disk = run_tool_version(YtDlpTool::YtDlp)
             .await
-            .unwrap_or_else(|| YTDLP_VERSION.to_string());
-        Ok(if trimmed.is_empty() {
-            format!("yt-dlp is up to date ({on_disk})")
-        } else {
-            format!("{trimmed} (yt-dlp {on_disk} installed)")
+            .as_deref()
+            .map(version_label);
+        // Say "updated" only when the version on disk actually
+        // moved; -U also succeeds when there was nothing to do.
+        Ok(match (before, on_disk) {
+            (Some(before), Some(after)) if before == after => {
+                format!("yt-dlp is already up to date ({after}). Nothing was downloaded.")
+            }
+            (Some(before), Some(after)) => {
+                format!("yt-dlp updated from {before} to {after} and verified.")
+            }
+            (_, Some(after)) => format!("yt-dlp {after} is installed and verified."),
+            _ => "yt-dlp update finished, but its version could not be read.".to_string(),
         })
     } else {
         Err(anyhow!(
@@ -3464,28 +3806,28 @@ mod tests {
         let wrong = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         match YtDlpTool::YtDlp.pinned_sha256() {
             Some(pin) => {
-                assert!(verify_tool_digest(YtDlpTool::YtDlp, pin).is_ok());
-                assert!(verify_tool_digest(YtDlpTool::YtDlp, wrong).is_err());
+                assert!(verify_tool_digest(YtDlpTool::YtDlp, pin, YtDlpTool::YtDlp.pinned_sha256()).is_ok());
+                assert!(verify_tool_digest(YtDlpTool::YtDlp, wrong, YtDlpTool::YtDlp.pinned_sha256()).is_err());
                 // A good hash for the wrong tool is still a mismatch.
-                assert!(verify_tool_digest(YtDlpTool::YtDlp, DENO_ZIP_SHA256).is_err());
+                assert!(verify_tool_digest(YtDlpTool::YtDlp, DENO_ZIP_SHA256, YtDlpTool::YtDlp.pinned_sha256()).is_err());
             }
             None => {
                 // No pin recorded for this platform — every platform
                 // has one now, so reaching this arm means a pin went
                 // missing: a wrong digest must still be rejected,
                 // never silently trusted on first use.
-                assert!(verify_tool_digest(YtDlpTool::YtDlp, wrong).is_err());
+                assert!(verify_tool_digest(YtDlpTool::YtDlp, wrong, YtDlpTool::YtDlp.pinned_sha256()).is_err());
             }
         }
         match YtDlpTool::Deno.pinned_sha256() {
             Some(pin) => {
-                assert!(verify_tool_digest(YtDlpTool::Deno, pin).is_ok());
-                assert!(verify_tool_digest(YtDlpTool::Deno, wrong).is_err());
+                assert!(verify_tool_digest(YtDlpTool::Deno, pin, YtDlpTool::Deno.pinned_sha256()).is_ok());
+                assert!(verify_tool_digest(YtDlpTool::Deno, wrong, YtDlpTool::Deno.pinned_sha256()).is_err());
             }
             None => {
                 // As above: a missing pin must not silently become
                 // trust on first use.
-                assert!(verify_tool_digest(YtDlpTool::Deno, wrong).is_err());
+                assert!(verify_tool_digest(YtDlpTool::Deno, wrong, YtDlpTool::Deno.pinned_sha256()).is_err());
             }
         }
     }
@@ -3570,16 +3912,17 @@ exec sleep 30
         // time on all of them.
         #[cfg(target_os = "windows")]
         {
-            assert!(verify_tool_digest(YtDlpTool::YtDlp, YTDLP_EXE_SHA256).is_ok());
-            assert!(verify_tool_digest(YtDlpTool::Deno, DENO_ZIP_SHA256).is_ok());
+            assert!(verify_tool_digest(YtDlpTool::YtDlp, YTDLP_EXE_SHA256, YtDlpTool::YtDlp.pinned_sha256()).is_ok());
+            assert!(verify_tool_digest(YtDlpTool::Deno, DENO_ZIP_SHA256, YtDlpTool::Deno.pinned_sha256()).is_ok());
             let bad = verify_tool_digest(
                 YtDlpTool::YtDlp,
                 "0000000000000000000000000000000000000000000000000000000000000000",
+                YtDlpTool::YtDlp.pinned_sha256(),
             );
             assert!(bad.is_err());
             assert!(bad.unwrap_err().to_string().contains("SHA256 mismatch"));
             // A good hash for the wrong tool is still a mismatch.
-            assert!(verify_tool_digest(YtDlpTool::YtDlp, DENO_ZIP_SHA256).is_err());
+            assert!(verify_tool_digest(YtDlpTool::YtDlp, DENO_ZIP_SHA256, YtDlpTool::YtDlp.pinned_sha256()).is_err());
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -3593,17 +3936,18 @@ exec sleep 30
             let deno_pin = YtDlpTool::Deno
                 .pinned_sha256()
                 .expect("Deno pin recorded");
-            assert!(verify_tool_digest(YtDlpTool::YtDlp, ytdlp_pin).is_ok());
-            assert!(verify_tool_digest(YtDlpTool::Deno, deno_pin).is_ok());
+            assert!(verify_tool_digest(YtDlpTool::YtDlp, ytdlp_pin, YtDlpTool::YtDlp.pinned_sha256()).is_ok());
+            assert!(verify_tool_digest(YtDlpTool::Deno, deno_pin, YtDlpTool::Deno.pinned_sha256()).is_ok());
             let bad = verify_tool_digest(
                 YtDlpTool::YtDlp,
                 "0000000000000000000000000000000000000000000000000000000000000000",
+                YtDlpTool::YtDlp.pinned_sha256(),
             );
             assert!(bad.is_err());
             assert!(bad.unwrap_err().to_string().contains("SHA256 mismatch"));
             // A good hash for the wrong tool is still a mismatch.
-            assert!(verify_tool_digest(YtDlpTool::YtDlp, deno_pin).is_err());
-            assert!(verify_tool_digest(YtDlpTool::Deno, ytdlp_pin).is_err());
+            assert!(verify_tool_digest(YtDlpTool::YtDlp, deno_pin, YtDlpTool::YtDlp.pinned_sha256()).is_err());
+            assert!(verify_tool_digest(YtDlpTool::Deno, ytdlp_pin, YtDlpTool::Deno.pinned_sha256()).is_err());
         }
     }
 
@@ -3947,6 +4291,189 @@ exec sleep 30
             std::fs::read(dir.join(YtDlpTool::YtDlp.file_name())).unwrap(),
             before
         );
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn version_lines_parse_and_compare() {
+        assert_eq!(parse_dotted_version("2026.10.26"), Some(vec![2026, 10, 26]));
+        assert_eq!(
+            parse_dotted_version("deno 2.9.8 (stable, release, x86_64-unknown-linux-gnu)"),
+            Some(vec![2, 9, 8])
+        );
+        assert_eq!(parse_dotted_version("no version here"), None);
+        assert_eq!(version_label("deno 2.9.10 (stable)"), "2.9.10");
+        // Numeric, not lexical: 2.9.10 is newer than 2.9.8.
+        assert_eq!(
+            compare_versions(&[2, 9, 10], &[2, 9, 8]),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions(&[2, 9], &[2, 9, 0]),
+            std::cmp::Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn sha256sum_files_parse_in_both_published_formats() {
+        let hash = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf";
+        // Plain "hash  filename" line.
+        assert_eq!(
+            parse_sha256sum(&format!("{hash}  deno.zip\n")),
+            Some(hash.to_string())
+        );
+        // PowerShell Get-FileHash table, uppercase hash.
+        let table = format!(
+            "Algorithm       Hash                                                                   Path\n---------       ----                                                                   ----\nSHA256          {}       C:\\deno.zip\n",
+            hash.to_ascii_uppercase()
+        );
+        assert_eq!(parse_sha256sum(&table), Some(hash.to_string()));
+        // No hash, or two different hashes: refuse.
+        assert_eq!(parse_sha256sum("nothing here"), None);
+        assert_eq!(
+            parse_sha256sum(&format!("{hash} {}\n", "0".repeat(64))),
+            None
+        );
+    }
+
+    #[test]
+    fn deno_latest_release_reply_is_validated() {
+        let asset = deno_asset_name();
+        let reply = json!({
+            "tag_name": "v2.9.10",
+            "assets": [
+                { "name": asset },
+                { "name": format!("{asset}.sha256sum") },
+            ],
+        });
+        assert_eq!(
+            parse_deno_latest_release(&reply).unwrap(),
+            ("2.9.10".to_string(), vec![2, 9, 10])
+        );
+        // Missing checksum asset, prerelease-style tag, junk tag.
+        let no_checksum = json!({ "tag_name": "v2.9.10", "assets": [{ "name": asset }] });
+        assert!(parse_deno_latest_release(&no_checksum).is_err());
+        for tag in ["v2.9.10-rc.1", "2.9.10", "v2.9", "latest"] {
+            let reply = json!({
+                "tag_name": tag,
+                "assets": [{ "name": asset }, { "name": format!("{asset}.sha256sum") }],
+            });
+            assert!(parse_deno_latest_release(&reply).is_err(), "tag {tag} accepted");
+        }
+    }
+
+    #[test]
+    fn ensure_messages_say_what_happened() {
+        let present = ToolEnsureResult {
+            path: PathBuf::from("/tools/deno"),
+            downloaded: false,
+            version: Some("2.9.8".to_string()),
+        };
+        assert_eq!(
+            present.message(YtDlpTool::Deno),
+            "Deno is already installed (2.9.8). Nothing was downloaded."
+        );
+        let fetched = ToolEnsureResult {
+            downloaded: true,
+            ..present
+        };
+        assert_eq!(
+            fetched.message(YtDlpTool::Deno),
+            "Deno downloaded and verified (2.9.8)."
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_tool_report_noop_says_already_installed() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-ensure-report-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        write_verified_fake_ytdlp(&dir, "#!/bin/sh\nexit 0\n");
+        let report = ensure_tool_report(YtDlpTool::YtDlp, None).await.unwrap();
+        assert!(!report.downloaded, "present tool must not be fetched again");
+        assert!(report
+            .message(YtDlpTool::YtDlp)
+            .contains("already installed"));
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn ytdlp_update_without_install_says_download_first() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-update-absent-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        let error = check_ytdlp_update().await.unwrap_err();
+        assert!(error.to_string().contains("not installed yet"), "{error}");
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn failed_deno_unpack_keeps_the_installed_copy() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-deno-keep-old-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        std::fs::write(tool_path(YtDlpTool::Deno), b"working-deno").unwrap();
+        let zip = dir.join("deno-bad.zip");
+        std::fs::write(&zip, b"this is not a zip file").unwrap();
+        assert!(install_deno_zip(&zip, &dir).await.is_err());
+        assert_eq!(
+            std::fs::read(tool_path(YtDlpTool::Deno)).unwrap(),
+            b"working-deno",
+            "a failed update must not delete the working Deno"
+        );
+        assert!(!zip.exists());
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn tool_install_swaps_and_rolls_back_on_wrong_version() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-swap-rollback-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        // Installed Deno 2.9.8 with its sidecar.
+        let old = "#!/bin/sh\necho 'deno 2.9.8 (stable)'\n";
+        std::fs::write(tool_path(YtDlpTool::Deno), old).unwrap();
+        let old_hash = format!("{:x}", Sha256::digest(old.as_bytes()));
+        write_tool_hash_sidecar(YtDlpTool::Deno, &old_hash).unwrap();
+        // A staged binary reporting the wrong version is refused
+        // and the old copy, sidecar included, comes back.
+        let staged = dir.join("staged-deno");
+        std::fs::write(&staged, "#!/bin/sh\necho 'deno 9.9.9 (stable)'\n").unwrap();
+        let error = finish_tool_install(YtDlpTool::Deno, &staged, Some(&[3, 0, 0]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("previous copy was restored"), "{error}");
+        assert_eq!(std::fs::read_to_string(tool_path(YtDlpTool::Deno)).unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(tool_hash_sidecar_path(YtDlpTool::Deno)).unwrap(),
+            old_hash
+        );
+        // The right version swaps in and verifies.
+        std::fs::write(&staged, "#!/bin/sh\necho 'deno 3.0.0 (stable)'\n").unwrap();
+        let version = finish_tool_install(YtDlpTool::Deno, &staged, Some(&[3, 0, 0]))
+            .await
+            .unwrap();
+        assert_eq!(version.as_deref(), Some("3.0.0"));
+        assert!(verify_tool_on_disk(YtDlpTool::Deno).await.is_ok());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("-backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup leaked: {leftovers:?}");
         std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
