@@ -395,10 +395,16 @@ async fn download_sequential(
         }
     };
     let response = response.error_for_status().map_err(map_auth_error)?;
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        // No range was requested, so this slice is not the file.
+        return Err(anyhow!("Server returned partial content without a requested byte range"));
+    }
     if response_is_webpage(response.headers()) {
         return Err(anyhow!(WEBPAGE_NOT_MEDIA_MESSAGE));
     }
-    let actual_total = response.content_length().or(total);
+    // A Content-Length of 0 means "unknown" here too, not an empty
+    // object, so a chunked body still completes against no total.
+    let actual_total = response.content_length().filter(|length| *length != 0).or(total);
 
     let transfer_result = async {
         let mut stream = response.bytes_stream();
@@ -432,6 +438,13 @@ async fn download_sequential(
             };
             let Some(chunk) = next else { break };
             let chunk = chunk?;
+            // A chunked body can send more than the reported total.
+            // Fail on the excess instead of writing it and letting
+            // progress run past 100 percent; an unknown total has
+            // no cap to enforce.
+            if actual_total.is_some_and(|limit| chunk.len() as u64 > limit.saturating_sub(downloaded)) {
+                return Err(anyhow!("Server sent more bytes than it reported"));
+            }
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
             let wait = rate_limiter.reserve(chunk.len() as u64).await;
@@ -1632,6 +1645,13 @@ async fn remove_resume_files(part: &Path, metadata: &Path, target: &Path) {
 }
 
 fn parse_resume_content_range(value: &str, expected_start: u64) -> Result<Option<u64>> {
+    Ok(parse_resume_content_range_span(value, expected_start)?.1)
+}
+
+/// Same check as `parse_resume_content_range`, but also returns the
+/// range end: the sequential loop caps writes at end + 1, so a body
+/// longer than its declared range can never inflate the part file.
+fn parse_resume_content_range_span(value: &str, expected_start: u64) -> Result<(u64, Option<u64>)> {
     let range = value.strip_prefix("bytes ")
         .ok_or_else(|| anyhow!("Server returned an invalid Content-Range header"))?;
     let (span, total) = range.split_once('/')
@@ -1643,10 +1663,23 @@ fn parse_resume_content_range(value: &str, expected_start: u64) -> Result<Option
     if start != expected_start || end < start {
         return Err(anyhow!("Server resumed at an unexpected byte offset"));
     }
-    if total == "*" { return Ok(None); }
+    if total == "*" { return Ok((end, None)); }
     let total: u64 = total.parse().context("Invalid Content-Range total")?;
     if end >= total { return Err(anyhow!("Content-Range exceeds the resource length")); }
-    Ok(Some(total))
+    Ok((end, Some(total)))
+}
+
+/// A 206 whose Content-Length disagrees with its Content-Range is
+/// lying about the body size one way or the other. Reject it before
+/// any byte is written, the same check the segmented path makes. A
+/// chunked body carries no Content-Length and is bounded by the
+/// write cap in the stream loop instead.
+fn validate_range_content_length(content_length: Option<u64>, start: u64, end: u64) -> Result<()> {
+    let range_length = end.checked_sub(start).and_then(|span| span.checked_add(1));
+    if content_length.is_some_and(|length| Some(length) != range_length) {
+        return Err(anyhow!("Server returned a range with an unexpected content length"));
+    }
+    Ok(())
 }
 
 /// Whether the stored segment layout is exactly the layout for the stored
@@ -3433,11 +3466,14 @@ async fn download_sequential_resumable(
         .as_ref()
         .is_some_and(|saved| saved.etag.is_none() && saved.last_modified.is_none());
     let mut append = offset > 0 && response.status() == StatusCode::PARTIAL_CONTENT;
+    // End of the declared resume range, kept only when the append
+    // actually happens: it caps how far this stream may write.
+    let mut append_range_end = None;
     if append {
         let range = response.headers().get(header::CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| anyhow!("Server omitted Content-Range while resuming"))?;
-        parse_resume_content_range(range, offset)?;
+        let (range_end, _) = parse_resume_content_range_span(range, offset)?;
         let response_etag = response.headers().get(header::ETAG)
             .and_then(|value| value.to_str().ok());
         let response_modified = response.headers().get(header::LAST_MODIFIED)
@@ -3459,8 +3495,16 @@ async fn download_sequential_resumable(
             }
             let restart = apply_session(session, client.get(url), url);
             response = send_following_redirects(&client, restart, session, false).await.context("Could not restart a changed download")?.error_for_status().map_err(map_auth_error)?;
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                return Err(anyhow!("Server returned partial content without a requested byte range"));
+            }
             append = false;
             let _ = fs::remove_file(&part).await;
+        } else {
+            // Appending for real: the declared body size must match
+            // the declared range before a byte joins the prefix.
+            validate_range_content_length(response.content_length(), offset, range_end)?;
+            append_range_end = Some(range_end);
         }
     } else if offset > 0 {
         // Server ignored Range or If-Range failed because the object changed.
@@ -3536,6 +3580,15 @@ async fn download_sequential_resumable(
     let mut stream = response.bytes_stream();
     let mut downloaded = start_offset;
     let mut last_synced = start_offset;
+    // Furthest offset the current stream may write to: the declared
+    // range end on a 206, the reported total on a 200, whichever is
+    // known and smaller. None means the size is unknown and the
+    // body itself is the only measure. The retry branches below
+    // refresh this with each new response.
+    let mut stream_limit = match append_range_end {
+        Some(range_end) => Some(range_end.saturating_add(1).min(total.unwrap_or(u64::MAX))),
+        None => total,
+    };
     // Mid-stream retry budget: the opening request above retries on
     // its own counter; this counts stream attempts (initial stream
     // included) so a transient failure mid-body gets the same
@@ -3686,14 +3739,34 @@ async fn download_sequential_resumable(
                                         .ok_or_else(|| {
                                             anyhow!("Server omitted Content-Range while resuming")
                                         })?;
+                                    let (range_end, range_total) =
+                                        parse_resume_content_range_span(range, downloaded)?;
+                                    if let Err(error) = validate_range_content_length(
+                                        retry_response.content_length(),
+                                        downloaded,
+                                        range_end,
+                                    ) {
+                                        // Keep every byte already on disk
+                                        // claimed by the checkpoint, so
+                                        // the next resume does not
+                                        // truncate back to the last sync.
+                                        if let Some(saved) = saved_metadata.as_mut() {
+                                            sync_sequential_checkpoint(
+                                                &file,
+                                                &metadata_path,
+                                                saved,
+                                                downloaded,
+                                            )
+                                            .await?;
+                                        }
+                                        return Err(error);
+                                    }
                                     // The server may report a new total in
                                     // Content-Range: refresh it (and the
                                     // saved metadata) so the completion
                                     // check below compares against the
                                     // live version, not the opening one.
-                                    if let Some(new_total) =
-                                        parse_resume_content_range(range, downloaded)?
-                                    {
+                                    if let Some(new_total) = range_total {
                                         total = Some(new_total);
                                         if let Some(saved) = saved_metadata.as_mut() {
                                             saved.total = total;
@@ -3701,6 +3774,11 @@ async fn download_sequential_resumable(
                                                 .await?;
                                         }
                                     }
+                                    stream_limit = Some(
+                                        range_end
+                                            .saturating_add(1)
+                                            .min(total.unwrap_or(u64::MAX)),
+                                    );
                                     stream = retry_response.bytes_stream();
                                 }
                                 StatusCode::OK => {
@@ -3751,6 +3829,10 @@ async fn download_sequential_resumable(
                                     file.seek(SeekFrom::Start(0)).await?;
                                     downloaded = 0;
                                     last_synced = 0;
+                                    // The new version's own total caps
+                                    // this stream; a chunked restart
+                                    // reports none and stays uncapped.
+                                    stream_limit = total;
                                     stream = retry_response.bytes_stream();
                                 }
                                 StatusCode::RANGE_NOT_SATISFIABLE
@@ -3849,6 +3931,28 @@ async fn download_sequential_resumable(
                 continue;
             }
         };
+        if let Some(limit) = stream_limit {
+            let allowed = limit.saturating_sub(downloaded);
+            if chunk.len() as u64 > allowed {
+                // The body runs past the declared range or total.
+                // Keep the bytes that fall inside it, sync the
+                // checkpoint to exactly that length, and fail
+                // honestly: writing the excess would inflate the
+                // part past the total, and the next resume offset
+                // would draw a 416 that clears the partial.
+                if allowed > 0 {
+                    file.write_all(&chunk[..allowed as usize]).await?;
+                    downloaded = limit;
+                }
+                file.flush().await?;
+                if let Some(saved) = saved_metadata.as_mut() {
+                    sync_sequential_checkpoint(&file, &metadata_path, saved, downloaded).await?;
+                }
+                return Err(anyhow!(
+                    "Server sent more bytes than it reported; partial data is preserved for Resume"
+                ));
+            }
+        }
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded.saturating_sub(last_synced) >= SEQUENTIAL_SYNC_INTERVAL {
@@ -3888,6 +3992,11 @@ async fn download_sequential_resumable(
     file.flush().await?;
     if let Some(expected_total) = total {
         if downloaded != expected_total {
+            // Claim the bytes on disk in the checkpoint, or the
+            // next resume truncates back to the last interval sync.
+            if let Some(saved) = saved_metadata.as_mut() {
+                sync_sequential_checkpoint(&file, &metadata_path, saved, downloaded).await?;
+            }
             return Err(anyhow!("Download ended at {downloaded} bytes, but the server reported {expected_total}. Partial data is preserved; Resume can retry."));
         }
     }
@@ -5389,6 +5498,232 @@ mod resumable_http_tests {
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
+    /// A 1000-byte object whose resume answers misbehave by mode:
+    /// 0 over-delivers a chunked 206 past the total, 1 declares a
+    /// Content-Length longer than its Content-Range, and 2 drops the
+    /// first GET mid-body then over-delivers on the retry 206. Mode 0
+    /// also answers a resume at the total with a matching 416, so a
+    /// preserved partial can still commit on the next run.
+    fn spawn_overdelivering_resume_server(mode: u8) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        const TOTAL: usize = 1000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let thread_gets = gets.clone();
+        let handle = thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => {
+                        let _ = connection.0.set_nonblocking(false);
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(3));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            request.extend_from_slice(&buffer[..count]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                if request.lines().next().unwrap_or_default().starts_with("HEAD ") {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    continue;
+                }
+                let get_no = thread_gets.fetch_add(1, Ordering::Relaxed);
+                let start = request
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().strip_prefix("bytes="))?
+                    })
+                    .and_then(|rest| rest.split('-').next()?.parse::<usize>().ok());
+                if mode == 2 && get_no == 0 {
+                    // First GET: headers and the first 400 bytes, then
+                    // drop the socket so the run retries mid-stream.
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        continue;
+                    }
+                    let _ = stream.write_all(&vec![b'A'; 400]);
+                    drop(stream);
+                    continue;
+                }
+                match start {
+                    Some(TOTAL) => {
+                        let headers = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{TOTAL}\r\nContent-Length: 0\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(headers.as_bytes());
+                    }
+                    Some(400) if mode == 1 => {
+                        // The range holds 600 bytes but Content-Length
+                        // promises 700, and 700 are sent.
+                        let headers = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 400-{}/{TOTAL}\r\nContent-Length: 700\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            TOTAL - 1
+                        );
+                        if stream.write_all(headers.as_bytes()).is_err() {
+                            continue;
+                        }
+                        let _ = stream.write_all(&vec![b'B'; 700]);
+                    }
+                    Some(400) => {
+                        // Chunked, so no Content-Length caps the body:
+                        // 700 bytes for a 600-byte range.
+                        let headers = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 400-{}/{TOTAL}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            TOTAL - 1
+                        );
+                        if stream.write_all(headers.as_bytes()).is_err() {
+                            continue;
+                        }
+                        for _ in 0..2 {
+                            let _ = stream.write_all(b"15e\r\n");
+                            let _ = stream.write_all(&vec![b'B'; 350]);
+                            let _ = stream.write_all(b"\r\n");
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                    }
+                    _ => {
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(headers.as_bytes()).is_err() {
+                            continue;
+                        }
+                        let _ = stream.write_all(&vec![b'A'; 400]);
+                        let _ = stream.write_all(&vec![b'B'; TOTAL - 400]);
+                    }
+                }
+            }
+        });
+        (format!("http://{address}/download.bin"), shutdown, handle)
+    }
+
+    async fn seed_sequential_checkpoint(target: &std::path::Path, url: &str) {
+        tokio::fs::write(partial_download_path(target), vec![b'A'; 400]).await.unwrap();
+        let metadata = ResumeMetadata {
+            url: url.to_string(),
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+            total: Some(1000),
+            connections: None,
+            segments: None,
+            dynamic: None,
+            session: None,
+            synced_len: Some(400),
+        };
+        write_resume_metadata(&partial_download_metadata_path(target), &metadata).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_206_over_delivery_caps_the_part_and_resume_still_commits() {
+        let (url, shutdown, server) = spawn_overdelivering_resume_server(0);
+        let directory = std::env::temp_dir().join(format!("thunderload-overdeliver-resume-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        seed_sequential_checkpoint(&target, &url).await;
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let error = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx,
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("more bytes"), "expected an over-delivery error, got: {error}");
+        while let Ok(progress) = progress_rx.try_recv() {
+            assert!(progress.percent.unwrap_or(0.0) <= 100.0, "percent ran past 100: {progress:?}");
+            assert!(progress.downloaded <= 1000, "downloaded ran past the total: {progress:?}");
+        }
+        // The part holds exactly the declared bytes, no excess, and
+        // the checkpoint claims all of them so resume keeps them.
+        let mut expected = vec![b'A'; 400];
+        expected.extend(vec![b'B'; 600]);
+        assert_eq!(tokio::fs::read(partial_download_path(&target)).await.unwrap(), expected);
+        let saved = read_resume_metadata(&partial_download_metadata_path(&target)).await.unwrap();
+        assert_eq!(saved.synced_len, Some(1000));
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "target must not be committed by the failed run");
+        // The next resume asks at the total, gets the matching 416,
+        // and commits the preserved bytes instead of clearing them.
+        let (control_tx2, control_rx2) = watch::channel(DownloadControl::Running);
+        let (progress_tx2, _progress_rx2) = mpsc::unbounded_channel();
+        let outcome = download_url_resumable(
+            &url, &target, None, control_rx2, Arc::new(GlobalRateLimiter::new()), progress_tx2,
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), expected);
+        drop(control_tx);
+        drop(control_tx2);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_206_content_length_past_the_range_is_rejected_before_writing() {
+        let (url, shutdown, server) = spawn_overdelivering_resume_server(1);
+        let directory = std::env::temp_dir().join(format!("thunderload-overdeliver-length-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        seed_sequential_checkpoint(&target, &url).await;
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let error = download_url_resumable(
+            &url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx,
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("unexpected content length"), "expected a content length error, got: {error}");
+        assert_eq!(tokio::fs::read(partial_download_path(&target)).await.unwrap(), vec![b'A'; 400]);
+        let saved = read_resume_metadata(&partial_download_metadata_path(&target)).await.unwrap();
+        assert_eq!(saved.synced_len, Some(400));
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn midstream_retry_206_over_delivery_caps_the_part() {
+        let (url, shutdown, server) = spawn_overdelivering_resume_server(2);
+        let directory = std::env::temp_dir().join(format!("thunderload-overdeliver-retry-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            download_url_resumable(&url, &target, None, control_rx, Arc::new(GlobalRateLimiter::new()), progress_tx),
+        ).await.expect("run hung after the mid-stream failure").unwrap_err();
+        assert!(error.to_string().contains("more bytes"), "expected an over-delivery error, got: {error}");
+        let mut expected = vec![b'A'; 400];
+        expected.extend(vec![b'B'; 600]);
+        assert_eq!(tokio::fs::read(partial_download_path(&target)).await.unwrap(), expected);
+        let saved = read_resume_metadata(&partial_download_metadata_path(&target)).await.unwrap();
+        assert_eq!(saved.synced_len, Some(1000));
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
     /// Serves a 302 to `target` for any GET (HEAD is answered directly),
     /// and records whether Cookie and Referer headers arrived. The
     /// target is a different origin (different port), so neither header
@@ -6759,6 +7094,129 @@ mod segmented_http_tests {
             .unwrap_err();
         assert!(error.to_string().contains("Download cancelled"), "expected the cancel error, got: {error}");
         assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind after a cancel");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    /// HEAD reports `head_length` (or nothing when `None`); the GET
+    /// answers by mode: 0 streams 1400 chunked bytes, 1 returns an
+    /// unsolicited 206 slice. One connection keeps the run on the
+    /// sequential path.
+    fn spawn_sequential_misbehaving_server(head_length: Option<usize>, mode: u8) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let handle = thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => {
+                        let _ = connection.0.set_nonblocking(false);
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(3));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            request.extend_from_slice(&buffer[..count]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                if request.lines().next().unwrap_or_default().starts_with("HEAD ") {
+                    let length = head_length.map(|value| format!("Content-Length: {value}\r\n")).unwrap_or_default();
+                    let headers = format!("HTTP/1.1 200 OK\r\n{length}ETag: \"v1\"\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(headers.as_bytes());
+                    continue;
+                }
+                if mode == 1 {
+                    let headers = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 400-999/1000\r\nContent-Length: 600\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        continue;
+                    }
+                    let _ = stream.write_all(&vec![b'B'; 600]);
+                    continue;
+                }
+                let headers = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(headers.as_bytes()).is_err() {
+                    continue;
+                }
+                for _ in 0..2 {
+                    let _ = stream.write_all(b"2bc\r\n");
+                    let _ = stream.write_all(&vec![b'A'; 700]);
+                    let _ = stream.write_all(b"\r\n");
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+        (format!("http://{address}/file.bin"), shutdown, handle)
+    }
+
+    #[tokio::test]
+    async fn fast_sequential_chunked_over_delivery_is_rejected() {
+        // HEAD says 1000 bytes, the chunked GET sends 1400. The run
+        // must fail on the excess, not write it all and report a
+        // percent past 100 before the final size check.
+        let (url, shutdown, server) = spawn_sequential_misbehaving_server(Some(1000), 0);
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-overdeliver-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let error = download_url(&url, &target, 1, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await.unwrap_err();
+        assert!(format!("{error:?}").contains("more bytes"), "expected an over-delivery error, got: {error:?}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind");
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_sequential_unknown_total_chunked_body_still_completes() {
+        // No total anywhere: the bound must not invent one, and the
+        // full chunked body is the file.
+        let (url, shutdown, server) = spawn_sequential_misbehaving_server(None, 0);
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-unknown-total-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let saved = download_url(&url, &target, 1, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await.unwrap();
+        assert_eq!(tokio::fs::read(&saved).await.unwrap(), vec![b'A'; 1400]);
+        drop(control_tx);
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_sequential_unsolicited_206_is_rejected() {
+        // No range was requested, so a 206 slice must not be saved
+        // as if it were the whole file.
+        let (url, shutdown, server) = spawn_sequential_misbehaving_server(Some(1000), 1);
+        let directory = std::env::temp_dir().join(format!("thunderload-fast-unsolicited-206-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("file.bin");
+        let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let error = download_url(&url, &target, 1, None, progress_tx, Arc::new(GlobalRateLimiter::new()), control_rx).await.unwrap_err();
+        assert!(format!("{error:?}").contains("partial content"), "expected a partial content error, got: {error:?}");
+        assert!(!tokio::fs::try_exists(&target).await.unwrap(), "no file must be left behind");
+        drop(control_tx);
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         tokio::fs::remove_dir_all(directory).await.unwrap();
