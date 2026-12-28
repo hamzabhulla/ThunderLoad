@@ -4178,6 +4178,14 @@ pub async fn download_hls_live(
     progress_tx: mpsc::UnboundedSender<DownloadProgress>,
     rate_limiter: Arc<GlobalRateLimiter>,
 ) -> Result<DownloadOutcome> {
+    // A stop that landed before the task ran keeps the target
+    // untouched: resolving first would fetch, and opening the
+    // target below truncates whatever partial recording sits there.
+    match *control.borrow() {
+        DownloadControl::Cancelled => return Ok(DownloadOutcome::Cancelled),
+        DownloadControl::Paused => return Ok(DownloadOutcome::Paused),
+        DownloadControl::Running => {}
+    }
     let client = client()?;
     let key_cache = HlsKeyCache::default();
     let media_url = match resolve_hls_live_media_url(playlist_url, selection, session).await {
@@ -4189,6 +4197,13 @@ pub async fn download_hls_live(
             return Err(error);
         }
     };
+    // Same check after the resolve, before the truncate: a stop
+    // during the playlist fetch must not erase the partial either.
+    match *control.borrow() {
+        DownloadControl::Cancelled => return Ok(DownloadOutcome::Cancelled),
+        DownloadControl::Paused => return Ok(DownloadOutcome::Paused),
+        DownloadControl::Running => {}
+    }
     // The target is the recording itself: create it once, append every
     // segment in order. The desktop reserves a unique path beforehand.
     let mut output = fs::OpenOptions::new().create(true).write(true).truncate(true).open(target).await?;
@@ -5516,6 +5531,16 @@ pub async fn download_dash_resumable(
     rate_limiter: Arc<GlobalRateLimiter>,
     connections: usize,
 ) -> Result<DownloadOutcome> {
+    // A stop that landed before the task ran settles here, before
+    // the manifest fetch: pause keeps the checkpoint, cancel
+    // deletes it, neither resolves a plan nobody will download.
+    if *control.borrow() == DownloadControl::Cancelled {
+        remove_dash_resume_files(target).await;
+        return Ok(DownloadOutcome::Cancelled);
+    }
+    if *control.borrow() == DownloadControl::Paused {
+        return Ok(DownloadOutcome::Paused);
+    }
     // A resume reuses the handoff stored with the checkpoint when the
     // caller has none, read it before resolving the plan so the
     // manifest fetch itself is authenticated. An explicit caller
@@ -7365,6 +7390,41 @@ mod tests {
 
     fn fresh_dash_control() -> (watch::Sender<DownloadControl>, watch::Receiver<DownloadControl>) {
         watch::channel(DownloadControl::Running)
+    }
+
+    // A pause or cancel that landed before the task ran settles at
+    // the door: no manifest fetch (the URL is unreachable), pause
+    // keeps the checkpoint, cancel deletes it.
+    #[tokio::test]
+    async fn dash_stop_before_start_settles_without_fetching() {
+        let directory = std::env::temp_dir().join(format!("thunderload-dash-stop-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("movie.mp4");
+        tokio::fs::write(&target, b"reserved").await.unwrap();
+        tokio::fs::write(partial_download_metadata_path(&target), b"checkpoint").await.unwrap();
+        tokio::fs::create_dir_all(dash_work_dir(&target)).await.unwrap();
+
+        let (_tx, control_rx) = watch::channel(DownloadControl::Paused);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_dash_resumable(
+            "http://127.0.0.1:9/video.mpd", "v1", None, &target, None,
+            control_rx, progress_tx, Arc::new(GlobalRateLimiter::new()), 1,
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Paused);
+        assert!(target.is_file(), "pause before start keeps the target");
+        assert!(partial_download_metadata_path(&target).is_file(), "pause before start keeps the checkpoint");
+
+        let (_tx, control_rx) = watch::channel(DownloadControl::Cancelled);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let outcome = download_dash_resumable(
+            "http://127.0.0.1:9/video.mpd", "v1", None, &target, None,
+            control_rx, progress_tx, Arc::new(GlobalRateLimiter::new()), 1,
+        ).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Cancelled);
+        assert!(!target.exists(), "cancel before start deletes the target");
+        assert!(!partial_download_metadata_path(&target).exists(), "cancel before start deletes the checkpoint");
+        assert!(!dash_work_dir(&target).exists(), "cancel before start deletes the work dir");
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     /// Segment file names currently on disk in the DASH work dir (final
@@ -11095,6 +11155,36 @@ mod hls_download_tests {
             }
         });
         (format!("http://{address}"), shutdown, handle)
+    }
+
+    // A pause or cancel that landed before the task ran keeps the
+    // partial recording byte for byte: no playlist fetch (the URL
+    // is unreachable) and no truncate of the target.
+    #[tokio::test]
+    async fn hls_live_stop_before_start_keeps_the_partial() {
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-stop-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("live.ts");
+        tokio::fs::write(&target, b"partial recording").await.unwrap();
+
+        for (control, expected) in [
+            (DownloadControl::Paused, DownloadOutcome::Paused),
+            (DownloadControl::Cancelled, DownloadOutcome::Cancelled),
+        ] {
+            let (_tx, control_rx) = watch::channel(control);
+            let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+            let outcome = download_hls_live(
+                "http://127.0.0.1:9/live.m3u8", &HlsSelection::none(), &target, None,
+                control_rx, progress_tx, Arc::new(GlobalRateLimiter::new()),
+            ).await.unwrap();
+            assert_eq!(outcome, expected);
+            assert_eq!(
+                tokio::fs::read(&target).await.unwrap(),
+                b"partial recording",
+                "a stop before start must not truncate the partial"
+            );
+        }
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     #[tokio::test]

@@ -495,6 +495,14 @@ async function refreshLinkJobs() {
     seen.add(job.id);
     const previous = linkJobsById.get(job.id);
     linkJobsById.set(job.id, { ...job, speedBps: previous?.speedBps ?? null });
+    // The app emits download-queued before the start reply that
+    // lets this worker track the job, so that event can pass
+    // before the panel knows the job id. Re-report a tracked
+    // queued job from the list itself; the panel phase it sets
+    // is idempotent.
+    if (job.state === "Queued" && (jobTabById.has(job.id) || jobUrlById.has(job.id))) {
+      handleEngineEvent({ event: "download.queued", jobId: job.id });
+    }
   }
   for (const jobId of Array.from(linkJobsById.keys())) {
     if (!seen.has(jobId)) { linkJobsById.delete(jobId); linkJobSamples.delete(jobId); }
@@ -537,7 +545,7 @@ function handleLinkEvent(event) {
     if (event.event !== "download.progress") updated.speedBps = null;
     linkJobsById.set(event.jobId, updated);
     broadcastLinkJobs();
-  } else if (event.event === "download.progress") {
+  } else if (event.event === "download.progress" || event.event === "download.queued") {
     // A job this worker has not listed yet (started in the app,
     // or before a worker restart): read the list to name it.
     scheduleLinkJobsRefresh();

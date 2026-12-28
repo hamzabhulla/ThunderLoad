@@ -4,11 +4,11 @@
 // Windows opens a black console titled with the exe path next to the app
 // window — and closing that console kills the app process. Debug builds
 // keep the console so eprintln! logs stay visible during development.
-use std::{collections::HashMap, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, verify_tool, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool, inspect_page_with, start_link_server, DownloadRequest, InspectRequest, JobAction, LinkError, LinkFuture, LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, SubtitlesRequest, ToolRequest, LINK_PORT, DEFAULT_RESUMABLE_CONNECTIONS};
+use thunderload_engine::{check_ytdlp_update as engine_check_ytdlp_update, finish_action, FinishAction, JobControls, PauseOutcome, crawl_site_media as engine_crawl_site_media, dash_output_extension, dash_work_dir, default_download_dir, download_dash_resumable, download_hls_live, download_hls_resumable, download_hls_subtitles, download_page, download_url_resumable_with_connections, ensure_tool_report, error_text, grab_page_media as engine_grab_page_media, hls_output_extension, hls_work_dir, inspect_page, inspect_video, partial_download_metadata_path, partial_download_path, reserve_download_path, safe_filename, store_file_name, tool_status, tools_dir, update_deno as engine_update_deno, verify_tool, with_extension, CrawlOptions, DownloadControl, DownloadOutcome, DownloadProgress, GlobalRateLimiter, HlsSelection, JobKind, JobOrigin, JobRecord, JobState, JobStore, PageMediaList, Recurrence, SessionHeaders, ToolDownloadProgress, ToolStatus, ToolsMissing, YtDlpTool, inspect_page_with, start_link_server, DownloadRequest, InspectRequest, JobAction, LinkError, LinkFuture, LinkHandle, LinkHost, LinkServerConfig, PairedBrowserView, PairingRequest, SubtitlesRequest, ToolRequest, LINK_PORT, DEFAULT_RESUMABLE_CONNECTIONS};
 use tokio::{process::Command as TokioCommand, sync::{mpsc, oneshot, watch}};
 use uuid::Uuid;
 
@@ -72,51 +72,165 @@ async fn crawl_site_media(page_url: String, options: Option<CrawlOptions>) -> Re
 }
 
 
-static JOB_CONTROLS: OnceLock<Mutex<HashMap<String, watch::Sender<DownloadControl>>>> = OnceLock::new();
+/// The job control registry: live control channels, starts in
+/// flight, queued pause and cancel intent, and removed job ids,
+/// all behind one lock (engine jobcontrols.rs). Every decision
+/// that depends on more than one of those, or on the durable row
+/// beside them, is made while holding this lock, reading or
+/// writing the job store inside it. The lock order is always
+/// registry first, store second; nothing takes them the other
+/// way round.
+static JOB_CONTROLS: OnceLock<Mutex<JobControls>> = OnceLock::new();
 static RATE_LIMITER: OnceLock<Arc<GlobalRateLimiter>> = OnceLock::new();
 
-fn job_controls() -> &'static Mutex<HashMap<String, watch::Sender<DownloadControl>>> {
-    JOB_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Registers a job's control channel, refusing
-/// when the job already has a LIVE one. A stale sender whose task ended
-/// (receivers dropped — e.g. a Paused job waiting for resume) does not
-/// count as live, so a resume re-registers cleanly; a second start
-/// while the first task is still running is rejected instead of
-/// spawning a duplicate transfer on the same target.
-fn register_job_control(job_id: &str, control_tx: watch::Sender<DownloadControl>) -> Result<(), String> {
-    let mut controls = match job_controls().lock() {
+fn lock_job_controls() -> std::sync::MutexGuard<'static, JobControls> {
+    // The lock guards maps, not the downloads themselves; recovering
+    // a poisoned guard keeps pause and cancel working instead of
+    // stranding the UI on Pausing or Cancelling.
+    match JOB_CONTROLS.get_or_init(|| Mutex::new(JobControls::default())).lock() {
         Ok(controls) => controls,
         Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(existing) = controls.get(job_id) {
-        if !existing.is_closed() {
-            return Err("This download is already running.".into());
-        }
     }
-    controls.insert(job_id.to_string(), control_tx);
-    Ok(())
 }
 
-/// Whether a live DESKTOP download task still owns this job: its control
-/// channel is registered and at least one receiver (the task) is
-/// still listening. A stale sender whose task ended does not count.
-/// `remove_job` consults this before deleting resume files, so
-/// dropping a row can never delete the target of a running desktop
-/// download. Browser-started jobs run here too (they arrive over
-/// ThunderLink), so they carry the same control channel.
-fn job_has_live_task(job_id: &str) -> bool {
-    let has_live = |controls: &HashMap<String, watch::Sender<DownloadControl>>| {
-        controls
-            .get(job_id)
-            .map(|sender| !sender.is_closed())
-            .unwrap_or(false)
-    };
-    match job_controls().lock() {
-        Ok(controls) => has_live(&controls),
-        Err(poisoned) => has_live(&poisoned.into_inner()),
+fn clear_pending_cancel(job_id: &str) {
+    lock_job_controls().clear_pending_cancel(job_id);
+}
+
+fn job_has_pending_cancel(job_id: &str) -> bool {
+    lock_job_controls().has_pending_cancel(job_id)
+}
+
+/// The simultaneous-download limit from Settings. The frontend owns
+/// the setting (localStorage) and syncs it here on load and on every
+/// change; the value is also persisted next to the speed limit so a
+/// browser start that lands before the webview loads still sees the
+/// user's choice. None means not known yet (first run after an
+/// upgrade, before the frontend syncs): browser jobs queue instead
+/// of guessing a limit the user may not have chosen, and the
+/// frontend dispatcher starts them once it knows the setting. The
+/// starts counted against the limit live in the registry, so a
+/// slot claim and a remove or pause decision cannot overtake each
+/// other.
+static PARALLEL_LIMIT: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+
+fn lock_parallel_limit() -> std::sync::MutexGuard<'static, Option<usize>> {
+    match PARALLEL_LIMIT.get_or_init(|| Mutex::new(None)).lock() {
+        Ok(limit) => limit,
+        Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+/// Ends one holder of a start when its command returns, however it
+/// returns. By then a spawned task holds a live control channel
+/// and counts through that instead; a failed start frees the slot
+/// it was on its way into, and a pause still queued for that start
+/// expires with it instead of pausing a later start.
+struct StartingSlot {
+    job_id: String,
+    generation: u64,
+}
+
+impl Drop for StartingSlot {
+    fn drop(&mut self) {
+        lock_job_controls().end_starting(&self.job_id, self.generation);
+    }
+}
+
+/// The refusal a start command returns once a close has been
+/// decided. The frontend dispatcher matches this exact text and
+/// leaves the durable row Queued for the next launch instead of
+/// flipping it to Failed: the start was refused before anything
+/// was recorded, so the queue entry is still the truth.
+const CLOSING_START_ERROR: &str =
+    "ThunderLoad is closing, so this download was not started.";
+
+/// Marks a start command in flight. Every start command calls this
+/// first, desktop and browser alike; only browser starts are gated
+/// on the limit, desktop starts just become visible to the gate. A
+/// browser start that already claimed its slot nests inside that
+/// claim and holds the same registry entry. None once a close has
+/// been decided: the registry refuses a new start under the same
+/// lock the close decision snapshot under, and the caller returns
+/// CLOSING_START_ERROR instead of starting a transfer the exit
+/// would kill unwarned.
+fn note_starting(job_id: &str) -> Option<StartingSlot> {
+    let generation = lock_job_controls().note_starting(job_id)?;
+    Some(StartingSlot { job_id: job_id.to_string(), generation })
+}
+
+/// Ends one task's ownership of a job when the task drops it,
+/// after the finish report. The finish path clears the registry
+/// entry itself under the lock it flips with; this guard is the
+/// backstop for a task that ends without reporting, and its
+/// generation keeps a late drop from clearing a later task.
+struct FinishingSlot {
+    job_id: String,
+    generation: u64,
+}
+
+impl Drop for FinishingSlot {
+    fn drop(&mut self) {
+        lock_job_controls().end_finishing(&self.job_id, self.generation);
+    }
+}
+
+/// Marks a job owned by its transfer task until the outcome is
+/// reported. Every start command calls this just before spawning,
+/// while its starting entry still holds, and moves the guard into
+/// the task beside a cloned control receiver: the engine receiver
+/// drops when the transfer returns, before the finish path takes
+/// the registry lock, and either hold alone keeps a cancel, claim,
+/// remove or resume in that window from treating the job as done.
+fn note_finishing(job_id: &str) -> FinishingSlot {
+    let generation = lock_job_controls().note_finishing(job_id);
+    FinishingSlot { job_id: job_id.to_string(), generation }
+}
+
+/// Queued rows due to start as soon as a slot frees: the jobs the
+/// frontend dispatcher will start into free slots. A future
+/// schedule is not waiting for a slot and does not count, unless
+/// the row carries the due-now marker (a queued resume, or an
+/// occurrence whose schedule already advanced), which is exactly
+/// the case the future armed time would otherwise hide.
+fn due_queued_job_ids() -> HashSet<String> {
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else {
+        return HashSet::new();
+    };
+    let now = thunderload_engine::now_ms();
+    store
+        .all()
+        .iter()
+        .filter(|record| record.is_due_queued(now))
+        .map(|record| record.id.clone())
+        .collect()
+}
+
+/// Claims a parallel slot for a browser start or resume, or None
+/// when every slot is taken (or the limit is not known yet, or a
+/// close has been decided): the caller queues the job instead of
+/// starting it, so a browser job arriving while the app closes
+/// waits for the next launch rather than being killed
+/// unwarned. The due queued snapshot is read under the
+/// registry lock, not before it: a
+/// queue_resume flips its row due under that lock, so a snapshot
+/// taken first could miss a job that queued while this claim
+/// waited for the lock and hand its slot to the browser start,
+/// over the limit once the dispatcher starts the queued job too.
+/// The lock order is limit first, registry second, store third,
+/// and nothing takes them the other way round. A resume clears a
+/// pause queued while the job waited, inside the claim itself.
+fn claim_browser_slot(job_id: &str, clear_pending_pause: bool) -> Option<StartingSlot> {
+    let limit = lock_parallel_limit();
+    let mut controls = lock_job_controls();
+    let due_queued = due_queued_job_ids();
+    let generation =
+        controls.claim_browser_slot(job_id, *limit, &due_queued, clear_pending_pause)?;
+    Some(StartingSlot { job_id: job_id.to_string(), generation })
+}
+
+fn job_is_starting_or_live(job_id: &str) -> bool {
+    lock_job_controls().starting_or_live(job_id)
 }
 
 /// Jobs that already finished successfully, with the time they completed.
@@ -153,8 +267,7 @@ fn job_completed(job_id: &str) -> bool {
 /// Completed in the store while the map is empty, so `cancel_download`
 /// must consult the store too before deleting anything.
 fn job_store_completed(job_id: &str) -> bool {
-    let Some(store) = JOB_STORE.get() else { return false };
-    let Ok(store) = store.lock() else { return false };
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else { return false };
     store.get(job_id).map(|record| matches!(record.state, JobState::Completed)).unwrap_or(false)
 }
 
@@ -167,11 +280,12 @@ fn job_store_completed(job_id: &str) -> bool {
 static JOB_STORE: OnceLock<Mutex<JobStore>> = OnceLock::new();
 
 /// Runs `f` with the job store when it exists. A failed write must
-/// never break a download, so errors stay non-fatal — but they are no
+/// never break a download, so errors stay non-fatal, but they are no
 /// longer silent: every store call reports its result through
-/// `note_job_store`, and a missing store or a poisoned lock is logged
-/// once here. The checkpoint files on disk remain the resume mechanism
-/// either way.
+/// `note_job_store` or `note_job_store_saved`, and a missing store
+/// or a poisoned lock is logged once and recorded for the frontend.
+/// The checkpoint files on disk remain the resume mechanism either
+/// way.
 fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
     let Some(store) = JOB_STORE.get() else {
         if !JOB_STORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
@@ -179,32 +293,133 @@ fn with_job_store<F: FnOnce(&mut JobStore)>(f: F) {
         }
         return;
     };
-    let Ok(mut store) = store.lock() else {
-        if !JOB_STORE_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
-            eprintln!("ThunderLoad job store: lock poisoned; job history will not be saved for this run");
-        }
-        return;
-    };
+    let Some(mut store) = lock_job_store(store) else { return };
     f(&mut store);
 }
 
-/// The last job-store write failure, if any. A failed write never
-/// breaks a download, but it must not be silent either: `note_job_store`
-/// records it here so the frontend can surface it (see
-/// `get_job_store_error`). The stderr line for the same failure comes
-/// from the engine's `persist` funnel (one line per failed persist),
-/// not from here, so a single failed write is logged exactly once.
+/// Locks the job store, recording a poisoned lock for the frontend
+/// instead of letting the caller fail silently. Every direct store
+/// lock goes through here: a poisoned lock means history will not
+/// be saved for this run, and that must reach the banner whichever
+/// command or read path trips over it first, not only the writes
+/// that happen to run through `with_job_store`.
+fn lock_job_store(store: &Mutex<JobStore>) -> Option<std::sync::MutexGuard<'_, JobStore>> {
+    match store.lock() {
+        Ok(store) => Some(store),
+        Err(_) => {
+            if !JOB_STORE_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("ThunderLoad job store: lock poisoned; job history will not be saved for this run");
+            }
+            record_job_store_error(
+                "lock",
+                "the job history lock is poisoned, so history will not be saved for this run",
+            );
+            None
+        }
+    }
+}
+
+/// The current job-store failure, if any. A failed write never
+/// breaks a download, but it must not be silent either: the note
+/// helpers record it here so the frontend can surface it (see
+/// `get_job_store_error`), and a later save that reaches disk
+/// clears it, so the warning tracks the store's health instead of
+/// latching on the first failure. `recovered` marks a failure a
+/// proven save already fixed before the frontend's first poll, the
+/// startup load failure above all: it is still shown on that first
+/// poll, worded as recovered, and clears right after, so the user
+/// learns history was lost at startup without the banner claiming
+/// saves are still failing or staying up for the whole session
+/// when the first sync writes nothing. The stderr line for the
+/// same failure comes from the engine's `persist` funnel (one line
+/// per failed persist), not from here, so a single failed write is
+/// logged exactly once.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct JobStoreError {
     operation: String,
     message: String,
     at_ms: u64,
+    recovered: bool,
 }
 
-static LAST_JOB_STORE_ERROR: OnceLock<Mutex<Option<JobStoreError>>> = OnceLock::new();
+/// The recorded failure plus the first-poll bookkeeping: `polled`
+/// turns true on the frontend's first `get_job_store_error`, and
+/// `clear_after_poll` holds a recovered failure for that one poll
+/// before it clears.
+#[derive(Default)]
+struct JobStoreErrorState {
+    current: Option<JobStoreError>,
+    polled: bool,
+    clear_after_poll: bool,
+}
 
-fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
-    LAST_JOB_STORE_ERROR.get_or_init(|| Mutex::new(None))
+static JOB_STORE_ERROR: OnceLock<Mutex<JobStoreErrorState>> = OnceLock::new();
+
+fn job_store_error() -> &'static Mutex<JobStoreErrorState> {
+    JOB_STORE_ERROR.get_or_init(|| Mutex::new(JobStoreErrorState::default()))
+}
+
+/// Records one job-store failure for the frontend. The same
+/// operation failing with the same message again keeps the first
+/// record, timestamp included: a persistently broken store fails
+/// on every progress save, and each repeat must not look like a
+/// new problem. A different failure replaces the record, so a new
+/// problem is never hidden behind the old one, and so does the
+/// same failure landing again after a recovery: that is a new
+/// problem, not a repeat of the recovered one.
+fn record_job_store_error(operation: &str, message: &str) {
+    if let Ok(mut state) = job_store_error().lock() {
+        let repeat = state.current.as_ref().is_some_and(|error| {
+            !error.recovered && error.operation == operation && error.message == message
+        });
+        if !repeat {
+            state.current = Some(JobStoreError {
+                operation: operation.to_string(),
+                message: message.to_string(),
+                at_ms: thunderload_engine::now_ms(),
+                recovered: false,
+            });
+            state.clear_after_poll = false;
+        }
+    }
+}
+
+/// Clears the recorded failure after a save reached disk. Before
+/// the frontend's first poll the failure is only marked recovered
+/// and held for that poll: a startup load failure fixed by a
+/// startup recovery write must still be seen once, then go. After
+/// the first poll it clears at once, as the banner has had its
+/// chance to show it.
+fn clear_job_store_error_on_save() {
+    if let Ok(mut state) = job_store_error().lock() {
+        if state.current.is_some() {
+            if state.polled {
+                state.current = None;
+                state.clear_after_poll = false;
+            } else {
+                if let Some(error) = state.current.as_mut() {
+                    error.recovered = true;
+                }
+                state.clear_after_poll = true;
+            }
+        }
+    }
+}
+
+/// The recorded failure for one frontend poll. The first poll
+/// returns a recovered startup failure and clears it behind the
+/// return, so the next poll reads clean even when nothing has
+/// written since, the sync that skips every known row included.
+fn take_job_store_error_for_poll() -> Option<JobStoreError> {
+    let mut state = job_store_error().lock().ok()?;
+    state.polled = true;
+    let current = state.current.clone();
+    if state.clear_after_poll {
+        state.current = None;
+        state.clear_after_poll = false;
+    }
+    current
 }
 
 // One line per failure mode, not one per call: a persistently broken
@@ -212,26 +427,47 @@ fn last_job_store_error() -> &'static Mutex<Option<JobStoreError>> {
 static JOB_STORE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 static JOB_STORE_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Records the result of one job-store write. On failure it remembers
-/// the last failure for `get_job_store_error`, so a persistently
-/// failing `jobs.json` (disk full, permissions, locked file) is
-/// diagnosable instead of invisible. It deliberately does NOT log:
-/// the engine's `persist` funnel already writes the one stderr line
-/// for the failed write, and a second line here would log every
-/// failure twice. The result is returned unchanged, so call sites keep
-/// their existing control flow and a failed write still never breaks a
-/// download.
-fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Result<T> {
-    if let Err(error) = &result {
-        if let Ok(mut last) = last_job_store_error().lock() {
-            *last = Some(JobStoreError {
-                operation: operation.to_string(),
-                message: error.to_string(),
-                at_ms: thunderload_engine::now_ms(),
-            });
+/// Records the result of one job-store call, given how its value
+/// proves a save reached disk. The three outcomes are exact: an
+/// error records the failure for `get_job_store_error`, a value
+/// `saved` accepts clears any recorded failure (the store just
+/// proved it can save again), and a value it rejects, a call that
+/// changed nothing, proves nothing either way and leaves the
+/// record alone. The schedule and startup calls need this form:
+/// their next run time or count alone cannot tell a save from a
+/// no-op, so the engine returns the saved flag beside it, and the
+/// startup counts and imported rows only count as proof when they
+/// are non-empty, which is exactly when those calls persist. It
+/// deliberately does NOT log: the engine's `persist` funnel
+/// already writes the one stderr line for the failed write, and a
+/// second line here would log every failure twice. The result is
+/// returned unchanged, so call sites keep their existing control
+/// flow and a failed write still never breaks a download.
+fn note_job_store_saved<T>(
+    operation: &str,
+    result: std::io::Result<T>,
+    saved: impl FnOnce(&T) -> bool,
+) -> std::io::Result<T> {
+    match result {
+        Ok(value) => {
+            if saved(&value) {
+                clear_job_store_error_on_save();
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            record_job_store_error(operation, &error.to_string());
+            Err(error)
         }
     }
-    result
+}
+
+/// `note_job_store_saved` for the mutating store methods that
+/// return true only when their save reached disk: a throttled
+/// progress report or an unchanged row returns false and leaves
+/// the record alone.
+fn note_job_store(operation: &str, result: std::io::Result<bool>) -> std::io::Result<bool> {
+    note_job_store_saved(operation, result, |saved| *saved)
 }
 
 /// The stored browser session for one job, if it handed one off.
@@ -240,8 +476,7 @@ fn note_job_store<T>(operation: &str, result: std::io::Result<T>) -> std::io::Re
 /// Rust side: `get_jobs` strips it before returning rows to the
 /// frontend, and it is never logged.
 fn job_session(job_id: &str) -> Option<SessionHeaders> {
-    let store = JOB_STORE.get()?;
-    let store = store.lock().ok()?;
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
     store.get(job_id).and_then(|record| record.session.clone())
 }
 
@@ -250,8 +485,7 @@ fn job_session(job_id: &str) -> Option<SessionHeaders> {
 /// it is never deleted by a cancel and never re-recorded over. Unknown
 /// jobs (no row yet) report false, which is the safe VOD behaviour.
 fn job_is_live(job_id: &str) -> bool {
-    let Some(store) = JOB_STORE.get() else { return false };
-    let Ok(store) = store.lock() else { return false };
+    let Some(store) = JOB_STORE.get().and_then(lock_job_store) else { return false };
     store.get(job_id).map(|record| record.live).unwrap_or(false)
 }
 
@@ -268,8 +502,7 @@ fn cancel_may_delete_target(is_live: bool, completed: bool) -> bool {
 /// target the backend itself reserved: the frontend must never be
 /// able to point a delete at an arbitrary path.
 fn job_target_path(job_id: &str) -> Option<PathBuf> {
-    let store = JOB_STORE.get()?;
-    let store = store.lock().ok()?;
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
     store.get(job_id).and_then(|record| record.target_path.clone()).map(PathBuf::from)
 }
 
@@ -340,93 +573,359 @@ async fn delete_desktop_resume_files(target: &Path) {
     }
 }
 
-/// Reports the final outcome of a desktop download task.
-/// `cancelled_while_finishing` is the control channel's value read after
-/// the engine call returned: a cancel that arrived while the download was
-/// finishing must not delete a completed file, but it does turn a
-/// Paused/Error finish into Cancelled so no checkpoint is left behind.
-/// Completed always wins — the file is whole, so a racing cancel is
-/// ignored and the completion event is what the UI sees.
+/// The exact start-abort errors the frontend dispatcher matches on:
+/// the backend already flipped the row and emitted the event, so the
+/// dispatcher must not mark the row Failed for either one.
+const CANCELLED_BEFORE_START: &str = "Download cancelled before it started.";
+const PAUSED_BEFORE_START: &str = "Download paused before it started.";
+
+fn job_store_record(job_id: &str) -> Option<JobRecord> {
+    let store = JOB_STORE.get().and_then(lock_job_store)?;
+    store.get(job_id).cloned()
+}
+
+fn job_store_state(job_id: &str) -> Option<JobState> {
+    job_store_record(job_id).map(|record| record.state)
+}
+
+/// Removes a reserved target that is still empty. Only yt-dlp
+/// starts ask for this: their engine removes the empty reservation
+/// before spawning, so a pause or failure before the spawn must
+/// not leave it behind either. A target with bytes in it is a
+/// real file and is never deleted here.
+async fn remove_empty_reserved_target(target: &Path) {
+    if let Ok(metadata) = tokio::fs::metadata(target).await {
+        if metadata.len() == 0 {
+            let _ = tokio::fs::remove_file(target).await;
+        }
+    }
+}
+
+/// Aborts a start whose cancel landed before anything spawned. The
+/// checkpoint goes now, while no transfer can be reusing it, under
+/// the same guards as every other delete: never a live recording,
+/// never a finished file, never outside the download directory. The
+/// channel is marked Cancelled before the delete and the sender is
+/// dropped only after the row flips, both under the registry lock,
+/// so a pause during the delete is refused as already cancelling
+/// and a second cancel routes here instead of taking the cleanup
+/// branch that would delete the same files a second time.
+async fn abort_cancelled_start(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    target: Option<&Path>,
+    live: bool,
+) -> String {
+    lock_job_controls().mark_cancelled(job_id);
+    if let Some(target) = target {
+        if !live && finish_may_delete_target(job_id, target) {
+            delete_desktop_resume_files(target).await;
+        }
+    }
+    let detail = if live || job_is_live(job_id) {
+        "Recording stopped · partial file kept"
+    } else {
+        "Cancelled"
+    };
+    let mut controls = lock_job_controls();
+    with_job_store(|store| {
+        let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some(detail), None));
+    });
+    emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
+    // The delete is done and the row has flipped under this lock,
+    // so a pending cancel recorded while the channel was closed
+    // has no work left and must not block a later start.
+    controls.clear_pending_cancel(job_id);
+    controls.remove(job_id);
+    CANCELLED_BEFORE_START.to_string()
+}
+
+/// Aborts a start whose pause landed before anything spawned. The
+/// checkpoint and target stay exactly as they are, so the resume
+/// reuses them; no bytes were written by this start. The channel
+/// is re-read under the registry lock and the row flips under the
+/// same lock, so a cancel landing while the pause abort was on its
+/// way here wins instead of being overwritten by the Paused flip:
+/// a cancel either lands before the lock and is seen, or after the
+/// sender is dropped and takes the cleanup branch itself.
+async fn abort_paused_start(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    target: &Path,
+    live: bool,
+    remove_empty_target: bool,
+) -> String {
+    if remove_empty_target
+        && lock_job_controls().control_value(job_id) != Some(DownloadControl::Cancelled)
+    {
+        // Outside the lock, then the flip below re-reads the
+        // channel under it, so a cancel landing during the delete
+        // still wins.
+        remove_empty_reserved_target(target).await;
+    }
+    {
+        let mut controls = lock_job_controls();
+        if controls.control_value(job_id) != Some(DownloadControl::Cancelled) {
+            let detail = if live {
+                "Paused · partial recording kept"
+            } else {
+                "Paused · partial file saved"
+            };
+            with_job_store(|store| {
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some(detail), None));
+                if !live {
+                    let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
+                }
+            });
+            emit_job_event(app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
+            controls.remove(job_id);
+            return PAUSED_BEFORE_START.to_string();
+        }
+    }
+    abort_cancelled_start(app, job_id, Some(target), live).await
+}
+
+/// The stop check every start runs after its probe or reservation,
+/// before spawning. The durable row is consulted beside the control
+/// channel: a cancel that landed before the start command ran
+/// flipped the row to Cancelled without ever seeing a sender, and
+/// that flip must not be overwritten by this start.
+async fn abort_start_if_stopped(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    target: &Path,
+    live: bool,
+    remove_empty_target: bool,
+    control_rx: &watch::Receiver<DownloadControl>,
+) -> Option<String> {
+    if *control_rx.borrow() == DownloadControl::Cancelled
+        || job_store_state(job_id) == Some(JobState::Cancelled)
+    {
+        Some(abort_cancelled_start(app, job_id, Some(target), live).await)
+    } else if *control_rx.borrow() == DownloadControl::Paused {
+        Some(abort_paused_start(app, job_id, target, live, remove_empty_target).await)
+    } else {
+        None
+    }
+}
+
+/// Reports a start that failed before spawning. A cancel that landed
+/// during the failed probe or reservation still wins: the row ends
+/// Cancelled with its checkpoint deleted, not Failed with the probe
+/// error. A pause does not hide a real start failure; the row ends
+/// Failed with the error named and its checkpoint kept. The channel
+/// and the row are re-read under the registry lock and the Failed
+/// flip happens under the same lock, so a cancel arriving while
+/// the failure was being reported is either seen here or lands
+/// after the sender is dropped and takes the cleanup branch.
+async fn fail_start(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    target: Option<&Path>,
+    live: bool,
+    remove_empty_target: bool,
+    error: String,
+) -> String {
+    if remove_empty_target {
+        if let Some(target) = target {
+            // Outside the lock; the flip below re-reads the
+            // channel and the row under it, so a cancel landing
+            // during the delete still wins.
+            remove_empty_reserved_target(target).await;
+        }
+    }
+    {
+        let mut controls = lock_job_controls();
+        let cancelled = controls.control_value(job_id)
+            == Some(DownloadControl::Cancelled)
+            || job_store_state(job_id) == Some(JobState::Cancelled);
+        if !cancelled {
+            with_job_store(|store| {
+                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Failed, Some("Could not start"), Some(&error)));
+            });
+            controls.remove(job_id);
+            return error;
+        }
+        controls.mark_cancelled(job_id);
+    }
+    abort_cancelled_start(app, job_id, target, live).await
+}
+
+/// Claims one start before its first await, atomically against a
+/// queued cancel and a remove: the control channel is registered
+/// (applying any queued pause or cancel) and the durable record
+/// is written, all under the registry lock, unless a cancel or a
+/// removal already landed, in which case no record is written and
+/// the start aborts. A cancel of the queued job decided under the
+/// same lock either lands before this claim, and is honoured
+/// here, or after it, when the row already reads Downloading and
+/// the queued cancel is refused. Every start command runs this
+/// first, desktop, browser and queued dispatcher starts alike,
+/// because they all funnel through them.
+async fn claim_start(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    record: JobRecord,
+    target_hint: Option<PathBuf>,
+    live: bool,
+) -> Result<watch::Receiver<DownloadControl>, String> {
+    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
+    let cancelled_target = {
+        let mut controls = lock_job_controls();
+        controls.claim(job_id, control_tx)?;
+        if *control_rx.borrow() == DownloadControl::Cancelled
+            || job_store_state(job_id) == Some(JobState::Cancelled)
+        {
+            controls.mark_cancelled(job_id);
+            Some(job_target_path(job_id).or(target_hint))
+        } else {
+            with_job_store(|store| {
+                let _ = note_job_store("start_job", store.start_job(record));
+            });
+            None
+        }
+    };
+    if let Some(target) = cancelled_target {
+        return Err(abort_cancelled_start(app, job_id, target.as_deref(), live).await);
+    }
+    Ok(control_rx)
+}
+
+/// Corrects the record a start wrote before its target was reserved
+/// or probed, so a resume finds the checkpoint under the real
+/// target. Runs before the stop check: a pause abort then leaves a
+/// Paused row pointing at the target it will resume from.
+fn correct_start_record(job_id: &str, target: &Path, name: Option<&str>) {
+    with_job_store(|store| {
+        if let Some(mut stored) = store.get(job_id).cloned() {
+            stored.target_path = Some(target.to_string_lossy().to_string());
+            stored.checkpoint_path = Some(
+                partial_download_metadata_path(target).to_string_lossy().to_string(),
+            );
+            if let Some(name) = name {
+                stored.name = name.to_string();
+            }
+            let _ = note_job_store("upsert", store.upsert(stored));
+        }
+    });
+}
+
+/// Reports the final outcome of a download task. The channel is
+/// re-read under the registry lock and every arm that does not
+/// delete files flips the row, emits and drops the sender under
+/// the same lock, so a cancel arriving while the finish was being
+/// reported is either seen here or lands after the sender is
+/// dropped and takes the cleanup branch itself. The deleting arm
+/// marks the channel Cancelled before releasing the lock for the
+/// delete, so a pause during the delete is refused and a second
+/// cancel is satisfied by the flip that follows. Every arm ends
+/// the task's registry ownership in the same critical section,
+/// clearing a pending cancel the finish honoured or superseded.
+/// Completed always wins over a racing cancel: the file is whole, so the completion
+/// event is what the UI sees. A live recording keeps its partial
+/// file on every arm.
 async fn finish_desktop_download(
     app: &tauri::AppHandle,
     job_id: &str,
     target: &Path,
     result: Result<DownloadOutcome, String>,
-    cancelled_while_finishing: bool,
+    live: bool,
 ) {
-    match result {
-        Ok(DownloadOutcome::Completed) => {
-            mark_job_completed(job_id, target);
-            let final_path = target.to_string_lossy().to_string();
-            with_job_store(|store| {
-                if let Some(mut record) = store.get(job_id).cloned() {
-                    if record.target_path.as_deref() != Some(final_path.as_str()) {
-                        record.target_path = Some(final_path.clone());
-                        let _ = note_job_store("upsert", store.upsert(record));
+    let deleting = {
+        let mut controls = lock_job_controls();
+        // A cancel that landed after the transfer returned may
+        // only exist as the pending cancel: every receiver can
+        // have dropped before this lock was taken.
+        let cancelled = controls.control_value(job_id)
+            == Some(DownloadControl::Cancelled)
+            || controls.has_pending_cancel(job_id);
+        match finish_action(result.as_ref().ok().copied(), cancelled, live) {
+            FinishAction::Completed => {
+                mark_job_completed(job_id, target);
+                let final_path = target.to_string_lossy().to_string();
+                with_job_store(|store| {
+                    if let Some(mut record) = store.get(job_id).cloned() {
+                        if record.target_path.as_deref() != Some(final_path.as_str()) {
+                            record.target_path = Some(final_path.clone());
+                            let _ = note_job_store("upsert", store.upsert(record));
+                        }
                     }
-                }
-                let _ = note_job_store("update_state", store.update_state(
-                    job_id,
-                    JobState::Completed,
-                    Some(&format!("Saved · {final_path}")),
-                    None,
-                ));
-            });
-            emit_job_event(app, "download-complete", json!({ "jobId": job_id, "path": final_path }));
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
-        }
-        Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
-            // MC5: same guard as cancel_download — the target is the
-            // task's own, but a live recording or a finished file must
-            // still never be deleted from a finish path.
-            if finish_may_delete_target(job_id, target) {
-                delete_desktop_resume_files(target).await;
+                    let _ = note_job_store("update_state", store.update_state(
+                        job_id,
+                        JobState::Completed,
+                        Some(&format!("Saved · {final_path}")),
+                        None,
+                    ));
+                });
+                emit_job_event(app, "download-complete", json!({ "jobId": job_id, "path": final_path }));
+                controls.finish_task(job_id);
+                false
             }
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
-            });
-            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
-        }
-        Ok(DownloadOutcome::Paused) => {
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some("Paused · partial file saved"), None));
-                let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
-            });
-            emit_job_event(app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
-        }
-        Ok(DownloadOutcome::Cancelled) => {
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
-            });
-            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
-        }
-        Err(_error) if cancelled_while_finishing => {
-            // MC5: same guard as the Paused arm above.
-            if finish_may_delete_target(job_id, target) {
-                delete_desktop_resume_files(target).await;
+            FinishAction::Paused => {
+                let detail = if live {
+                    "Paused · partial recording kept"
+                } else {
+                    "Paused · partial file saved"
+                };
+                with_job_store(|store| {
+                    let _ = note_job_store("update_state", store.update_state(job_id, JobState::Paused, Some(detail), None));
+                    if !live {
+                        let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
+                    }
+                });
+                emit_job_event(app, "download-paused", json!({ "jobId": job_id, "targetPath": target.to_string_lossy() }));
+                controls.finish_task(job_id);
+                false
             }
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
-            });
-            emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
+            FinishAction::Cancelled => {
+                let detail = if live {
+                    "Recording stopped · partial file kept"
+                } else {
+                    "Cancelled"
+                };
+                with_job_store(|store| {
+                    let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some(detail), None));
+                });
+                emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
+                controls.finish_task(job_id);
+                false
+            }
+            FinishAction::Failed => {
+                let error = result.err().unwrap_or_default();
+                with_job_store(|store| {
+                    let _ = note_job_store("update_state", store.update_state(
+                        job_id,
+                        JobState::Failed,
+                        Some("Transfer interrupted · partial data kept"),
+                        Some(&error),
+                    ));
+                    if !live {
+                        let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
+                    }
+                });
+                emit_job_event(app, "download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
+                controls.finish_task(job_id);
+                false
+            }
+            FinishAction::CancelledDeleting => {
+                controls.mark_cancelled(job_id);
+                true
+            }
         }
-        Err(error) => {
-            let error_text = error.clone();
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(
-                    job_id,
-                    JobState::Failed,
-                    Some("Transfer interrupted · partial data kept"),
-                    Some(&error_text),
-                ));
-                let _ = note_job_store("refresh_segments", store.refresh_segments(job_id));
-            });
-            emit_job_event(app, "download-error", json!({ "jobId": job_id, "error": error, "targetPath": target.to_string_lossy() }));
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(job_id); }
+    };
+    if deleting {
+        // The target is the task's own, but the same guards as a
+        // cancel cleanup apply: never a live recording, never a
+        // finished file, never outside the download directory.
+        if finish_may_delete_target(job_id, target) {
+            delete_desktop_resume_files(target).await;
         }
+        let mut controls = lock_job_controls();
+        with_job_store(|store| {
+            let _ = note_job_store("update_state", store.update_state(job_id, JobState::Cancelled, Some("Cancelled"), None));
+        });
+        emit_job_event(app, "download-cancelled", json!({ "jobId": job_id }));
+        controls.finish_task(job_id);
     }
 }
 
@@ -441,6 +940,26 @@ async fn set_speed_limit(bytes_per_second: u64, app: tauri::AppHandle) -> Result
     let config_dir = app.path().app_config_dir().map_err(|error| error.to_string())?;
     tokio::fs::create_dir_all(&config_dir).await.map_err(|error| error.to_string())?;
     tokio::fs::write(config_dir.join("speed-limit.bytes"), limit.to_string()).await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The frontend syncs the Simultaneous downloads setting here on
+/// load and on every change, so the backend can hold browser
+/// starts and resumes to the same limit the dispatcher uses. The
+/// value is persisted like the speed limit, so the next launch
+/// knows it before the webview loads. Settings only offers 1 to 4;
+/// anything else is refused rather than clamped into a limit the
+/// user never chose.
+#[tauri::command]
+async fn set_parallel_limit(parallel: usize, app: tauri::AppHandle) -> Result<(), String> {
+    if !(1..=4).contains(&parallel) {
+        return Err("Simultaneous downloads must be between 1 and 4.".into());
+    }
+    *lock_parallel_limit() = Some(parallel);
+    let config_dir = app.path().app_config_dir().map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&config_dir).await.map_err(|error| error.to_string())?;
+    tokio::fs::write(config_dir.join("parallel-limit.count"), parallel.to_string()).await
         .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -811,9 +1330,13 @@ async fn advance_schedule(job_id: String, fired_at_ms: u64) -> Result<Option<u64
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .advance_schedule(&job_id, fired_at_ms)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("advance_schedule", store.advance_schedule(&job_id, fired_at_ms), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
@@ -830,9 +1353,13 @@ async fn note_schedule_failure(job_id: String) -> Result<Option<u64>, String> {
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .note_schedule_failure(&job_id)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("note_schedule_failure", store.note_schedule_failure(&job_id), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
@@ -848,17 +1375,55 @@ async fn requeue_recurring_job(job_id: String) -> Result<Option<u64>, String> {
     let Some(store) = JOB_STORE.get() else {
         return Ok(None);
     };
-    let mut store = store.lock().map_err(|error| error.to_string())?;
-    store
-        .requeue_recurring(&job_id)
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store_saved("requeue_recurring", store.requeue_recurring(&job_id), |(_, saved)| *saved)
+        .map(|(next, _)| next)
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn pause_download(job_id: String) -> Result<(), String> {
-    let controls = job_controls().lock().map_err(|_| "Download control lock is unavailable")?;
-    let sender = controls.get(&job_id).ok_or_else(|| "This download is not active. Resume it from the queue.".to_string())?;
-    sender.send(DownloadControl::Paused).map_err(|_| "The download has already stopped. Resume it from the queue.".to_string())
+    // A pause during a start must take effect, not error: with a
+    // live channel it sends straight through, and before the start
+    // claims one (the dispatcher is still preparing it, or a due
+    // job waits for a slot) the intent queues and the start applies
+    // it at claim time. The row is read and the intent queued
+    // under the same registry lock, so the decision cannot go
+    // stale in between: a start that finished before the lock was
+    // taken is seen finished, and no intent is left behind to
+    // pause a later start. A queued intent is tied to the start
+    // generation it belongs to and expires with it, which is what
+    // makes queueing during a start that already aborted safe.
+    // A job that is not on its way anywhere gets an answer that
+    // names its actual state instead.
+    let (outcome, record) = {
+        let mut controls = lock_job_controls();
+        let record = job_store_record(&job_id);
+        let due_queued = record
+            .as_ref()
+            .map(|record| record.is_due_queued(thunderload_engine::now_ms()))
+            .unwrap_or(false);
+        let queue_if_inactive = controls.is_starting(&job_id) || due_queued;
+        (controls.pause(&job_id, queue_if_inactive), record)
+    };
+    match outcome {
+        PauseOutcome::Sent | PauseOutcome::Queued => Ok(()),
+        PauseOutcome::AlreadyCancelling => {
+            Err("This download is already cancelling.".into())
+        }
+        PauseOutcome::NotActive => Err(match record.map(|record| record.state) {
+            Some(JobState::Paused) => "This download is already paused.".into(),
+            Some(JobState::Completed) | Some(JobState::Cancelled) => {
+                "This download has already finished.".into()
+            }
+            Some(JobState::Queued) => "This download has not started yet.".into(),
+            _ => "This download is not active. Resume it from the queue.".into(),
+        }),
+    }
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -928,16 +1493,16 @@ fn validated_resume_target(target_path: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
+#[allow(unused_variables)]
 async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHandle) -> Result<(), String> {
-    // MC5: a poisoned control lock must not abort the cancel before the
-    // state flip — recover the guard and carry on. The lock guards a
-    // map, not the download itself; losing it must never strand the UI
-    // on "Cancelling".
-    let sender = match job_controls().lock() {
-        Ok(mut controls) => controls.remove(&job_id),
-        Err(poisoned) => poisoned.into_inner().remove(&job_id),
-    };
-    let actively_running = sender.map(|sender| sender.send(DownloadControl::Cancelled).is_ok()).unwrap_or(false);
+    // A starting or running job takes the cancel through its
+    // control channel; the sender stays registered until the start
+    // or task reports the outcome, so a second cancel routes the
+    // same way instead of deleting the checkpoint being reused.
+    // Only a job with no live channel takes the cleanup branch
+    // below, and a start that runs after it sees the Cancelled row
+    // and aborts instead of overwriting it.
+    let actively_running = lock_job_controls().cancel(&job_id);
     if !actively_running {
         // The task already finished. If it completed, the target is a
         // finished file and must not be deleted — the completion event
@@ -948,6 +1513,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
         // durable row may already be Completed after a restart, so
         // consult the store too.
         if job_completed(&job_id) || job_store_completed(&job_id) {
+            clear_pending_cancel(&job_id);
             return Ok(());
         }
         // The delete target is the row's stored target, the
@@ -986,6 +1552,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
                     // cancel for it. (the durable row counts
                     // here too, not just the in-memory map.)
                     if job_completed(&job_id) || job_store_completed(&job_id) {
+                        clear_pending_cancel(&job_id);
                         return Ok(());
                     }
                     delete_desktop_resume_files(&target).await;
@@ -1001,6 +1568,7 @@ async fn cancel_download(job_id: String, target_path: String, app: tauri::AppHan
         // the UI would stay on "Cancelling" forever. When the task is
         // alive it emits the event itself, so this never double-emits.
         emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
+        clear_pending_cancel(&job_id);
     }
     Ok(())
 }
@@ -1015,27 +1583,21 @@ async fn start_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS download URLs are supported".into());
     }
     let name = safe_filename(&filename, "download.bin");
-    let target = match target_path {
-        // A resume target comes from the frontend, refuse it
-        // when it points outside the download directory.
-        Some(path) => validated_resume_target(&path)?,
-        None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
-    };
-    // The queue passes the user's choice in and the engine segments
-    // the file at that count (1..=16 clamped inside).
-    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // Refuse a second live task for the same job, the
-    // frontend dispatcher guards this too, but the backend is the
-    // last line of defence against a double start.
-    register_job_control(&job_id, control_tx)?;
-    // Record the job in the durable store so a restart
-    // restores it — Downloading rows are flipped to Interrupted on the
-    // next startup and resumed from the checkpoint.
-    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Direct, Some(&target));
+    // Claim the control channel and record the job before reserving
+    // the target: a pause or cancel during the reservation then
+    // lands on a live channel instead of finding nothing, flipping
+    // the durable row, and being overwritten by this start. The
+    // record carries the resume target when there is one and is
+    // corrected below once a fresh target is reserved.
+    let resume_target = target_path.as_ref().map(PathBuf::from);
+    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Direct, resume_target.as_deref());
     record.scheduled_at_ms = scheduled_at;
     // The connections this job started with, recorded in the durable
     // row so a resume after an app restart keeps the original count
@@ -1044,17 +1606,37 @@ async fn start_download(
     // for a job with none recorded yet), so this is refreshed on
     // every (re)start.
     record.connections = Some(connections);
-    with_job_store(|store| {
-        let _ = note_job_store("start_job", store.start_job(record));
-    });
+    let control_rx = claim_start(&app, &job_id, record, resume_target.clone(), false).await?;
     // A desktop resume of a browser-started job reuses the stored
     // handoff; a desktop-started job has none (None).
     let session = job_session(&job_id);
-    // Keep a second receiver alive in the task until the outcome is
-    // reported: a cancel that arrives while the download is finishing
-    // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed.
+    let target = match target_path {
+        // A resume target comes from the frontend, refuse it
+        // when it points outside the download directory.
+        Some(path) => match validated_resume_target(&path) {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, false, error).await);
+            }
+        },
+        None => match reserve_download_path(&default_download_dir().join(&name)).await {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, None, false, false, error.to_string()).await);
+            }
+        },
+    };
+    correct_start_record(&job_id, &target, None);
+    if let Some(error) = abort_start_if_stopped(&app, &job_id, &target, false, false, &control_rx).await {
+        return Err(error);
+    }
+    // Keep a second receiver and the finishing entry alive in the
+    // task until the outcome is reported: the engine receiver
+    // drops when the transfer returns, and a cancel, claim, remove
+    // or resume in that window must still see the job as owned,
+    // never fall into cleanup for a job that just completed.
     let transition_rx = control_rx.clone();
+    let finishing = note_finishing(&job_id);
 
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
@@ -1088,8 +1670,9 @@ async fn start_download(
         });
         let result = download_url_resumable_with_connections(&url, &task_target, session.as_ref(), connections, control_rx, limit, progress_tx).await;
         progress_done.store(true, Ordering::SeqCst);
-        let cancelled_while_finishing = *transition_rx.borrow() == DownloadControl::Cancelled;
-        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), cancelled_while_finishing).await;
+        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), false).await;
+        drop(transition_rx);
+        drop(finishing);
     });
     Ok(target.to_string_lossy().to_string())
 }
@@ -1106,6 +1689,9 @@ async fn start_hls_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1128,22 +1714,20 @@ async fn start_hls_download(
     // and the link download path. The session is loaded
     // up front because the fresh-job extension probe needs it.
     //
-    // The control channel is registered and the job recorded
-    // BEFORE the probe below. A Cancel during the probe then finds a
-    // live control (so cancel_download routes through it instead of
-    // flipping a row this start overwrites), and the start aborts
-    // after the probe instead of writing to disk. The record carries
-    // no target yet — the probe decides the name — and is corrected
-    // below once the target is reserved.
-    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    register_job_control(&job_id, control_tx)?;
-    let mut record = JobRecord::new_desktop(&job_id, &safe_filename(&filename, "video.mp4"), &url, JobKind::Hls, None);
+    // The control channel is claimed and the job recorded BEFORE
+    // the probe below. A pause or cancel during the probe then
+    // finds a live control instead of flipping a row this start
+    // overwrites, and the start aborts after the probe instead of
+    // writing to disk. The record carries the resume target when
+    // there is one and is corrected below once a fresh target is
+    // reserved under its probed name.
+    let resume_target = target_path.as_ref().map(PathBuf::from);
+    let mut record = JobRecord::new_desktop(&job_id, &safe_filename(&filename, "video.mp4"), &url, JobKind::Hls, resume_target.as_deref());
+    record.connections = Some(connections);
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = representation_id.clone();
     record.audio_representation_id = audio_representation_id.clone();
-    with_job_store(|store| {
-        let _ = note_job_store("start_job", store.start_job(record));
-    });
+    let control_rx = claim_start(&app, &job_id, record, resume_target.clone(), false).await?;
     let session = job_session(&job_id);
     let name = match target_path {
         Some(_) => safe_filename(&filename, "video.mp4"),
@@ -1151,15 +1735,7 @@ async fn start_hls_download(
             match hls_output_extension(&url, &selection, session.as_ref(), &rate_limiter()).await {
                 Ok(extension) => with_extension(&safe_filename(&filename, "video.mp4"), &extension),
                 Err(error) => {
-                    // The probe failed: no task exists, so drop the
-                    // pre-probe control and record instead of leaving
-                    // a Downloading row behind.
-                    let error_text = error.to_string();
-                    if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-                    with_job_store(|store| {
-                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
-                    });
-                    return Err(error_text);
+                    return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, false, error.to_string()).await);
                 }
             }
         }
@@ -1172,44 +1748,24 @@ async fn start_hls_download(
     };
     let target = match target_res {
         Ok(target) => target,
-        Err(error_text) => {
-            if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-            with_job_store(|store| {
-                let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
-            });
-            return Err(error_text);
+        Err(error) => {
+            return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, false, error).await);
         }
     };
-    // A Cancel that landed during the probe already flipped
-    // the control to Cancelled — abort before spawning anything, so
-    // no bytes are written. The row flips to Cancelled and the event
-    // fires here; the frontend's dispatcher ignores this exact error
-    // instead of marking the row Failed.
-    if *control_rx.borrow() == DownloadControl::Cancelled {
-        if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-        with_job_store(|store| {
-            let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
-        });
-        emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
-        return Err("Download cancelled before it started.".into());
+    correct_start_record(&job_id, &target, Some(&name));
+    if let Some(error) = abort_start_if_stopped(&app, &job_id, &target, false, false, &control_rx).await {
+        return Err(error);
     }
-    // Correct the pre-probe record with the reserved target and the
-    // probed name, so a resume finds the checkpoint under this target.
-    with_job_store(|store| {
-        if let Some(mut stored) = store.get(&job_id).cloned() {
-            stored.target_path = Some(target.to_string_lossy().to_string());
-            stored.name = name.clone();
-            let _ = note_job_store("upsert", store.upsert(stored));
-        }
-    });
     // The session was loaded up front for the extension probe above;
     // it is the stored browser handoff for a desktop resume (None for
     // desktop jobs).
-    // Keep a second receiver alive in the task until the outcome is
-    // reported: a cancel that arrives while the download is finishing
-    // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed.
+    // Keep a second receiver and the finishing entry alive in the
+    // task until the outcome is reported: the engine receiver
+    // drops when the transfer returns, and a cancel, claim, remove
+    // or resume in that window must still see the job as owned,
+    // never fall into cleanup for a job that just completed.
     let transition_rx = control_rx.clone();
+    let finishing = note_finishing(&job_id);
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
@@ -1239,8 +1795,9 @@ async fn start_hls_download(
         });
         let result = download_hls_resumable(&url, &selection, &task_target, session.as_ref(), control_rx, progress_tx, rate_limiter(), connections).await;
         progress_done.store(true, Ordering::SeqCst);
-        let cancelled_while_finishing = *transition_rx.borrow() == DownloadControl::Cancelled;
-        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), cancelled_while_finishing).await;
+        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), false).await;
+        drop(transition_rx);
+        drop(finishing);
     });
     Ok(target.to_string_lossy().to_string())
 }
@@ -1263,6 +1820,9 @@ async fn start_hls_live_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS playlist URLs are supported".into());
     }
@@ -1274,18 +1834,11 @@ async fn start_hls_live_download(
         media_url: representation_id.clone().filter(|value| !value.trim().is_empty()),
         audio_group: audio_representation_id.clone().filter(|value| !value.trim().is_empty()),
     };
-    let target = match target_path {
-        // A resume target comes from the frontend, refuse it
-        // when it points outside the download directory.
-        Some(path) => validated_resume_target(&path)?,
-        None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
-    };
-    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // Refuse a second live task for the same job, the
-    // frontend dispatcher guards this too, but the backend is the
-    // last line of defence against a double start.
-    register_job_control(&job_id, control_tx)?;
-    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Hls, Some(&target));
+    // Claim the control channel and record the job before reserving
+    // the target, so a pause or cancel during the reservation stops
+    // this start instead of being lost while the recording runs.
+    let resume_target = target_path.as_ref().map(PathBuf::from);
+    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Hls, resume_target.as_deref());
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = representation_id.clone();
     record.audio_representation_id = audio_representation_id.clone();
@@ -1293,11 +1846,33 @@ async fn start_hls_live_download(
     // live flag, so cancel_download can tell it apart from a VOD job
     // and get_jobs can return it to the frontend.
     record.live = true;
-    with_job_store(|store| {
-        let _ = note_job_store("start_job", store.start_job(record));
-    });
+    let control_rx = claim_start(&app, &job_id, record, resume_target.clone(), true).await?;
     let session = job_session(&job_id);
+    let target = match target_path {
+        // A resume target comes from the frontend, refuse it
+        // when it points outside the download directory.
+        Some(path) => match validated_resume_target(&path) {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, resume_target.as_deref(), true, false, error).await);
+            }
+        },
+        None => match reserve_download_path(&default_download_dir().join(&name)).await {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, None, true, false, error.to_string()).await);
+            }
+        },
+    };
+    correct_start_record(&job_id, &target, None);
+    if let Some(error) = abort_start_if_stopped(&app, &job_id, &target, true, false, &control_rx).await {
+        return Err(error);
+    }
+    // Same finish-window holds as the other start commands: the
+    // cloned receiver and the finishing entry move into the task
+    // and drop only after the outcome is reported.
     let transition_rx = control_rx.clone();
+    let finishing = note_finishing(&job_id);
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
@@ -1324,49 +1899,11 @@ async fn start_hls_live_download(
         });
         let result = download_hls_live(&url, &selection, &task_target, session.as_ref(), control_rx, progress_tx, rate_limiter()).await;
         progress_done.store(true, Ordering::SeqCst);
-        let cancelled_while_finishing = *transition_rx.borrow() == DownloadControl::Cancelled;
-        // The shared finish helper deletes the target when a cancel
-        // lands while the job is finishing — for a live recording
-        // that would delete the recording itself, so the live finish
-        // is inline here: every terminal state keeps the partial file.
-        match result.map_err(|error| error_text(&error)) {
-            Ok(DownloadOutcome::Completed) => {
-                mark_job_completed(&job_for_task, &task_target);
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Completed, Some(&format!("Saved · {}", task_target.to_string_lossy())), None));
-                });
-                emit_job_event(&app_for_task, "download-complete", json!({ "jobId": job_for_task, "path": task_target.to_string_lossy() }));
-                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
-            }
-            Ok(DownloadOutcome::Paused) if cancelled_while_finishing => {
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
-                });
-                emit_job_event(&app_for_task, "download-cancelled", json!({ "jobId": job_for_task }));
-                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
-            }
-            Ok(DownloadOutcome::Paused) => {
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Paused, Some("Paused · partial recording kept"), None));
-                });
-                emit_job_event(&app_for_task, "download-paused", json!({ "jobId": job_for_task, "targetPath": task_target.to_string_lossy() }));
-            }
-            Ok(DownloadOutcome::Cancelled) => {
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Cancelled, Some("Recording stopped · partial file kept"), None));
-                });
-                emit_job_event(&app_for_task, "download-cancelled", json!({ "jobId": job_for_task }));
-                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
-            }
-            Err(error) => {
-                let error_text = error.clone();
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_for_task, JobState::Failed, Some("Transfer interrupted · partial data kept"), Some(&error_text)));
-                });
-                emit_job_event(&app_for_task, "download-error", json!({ "jobId": job_for_task, "error": error, "targetPath": task_target.to_string_lossy() }));
-                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_for_task); }
-            }
-        }
+        // The shared finish helper keeps a live recording's
+        // partial file on every arm: the recording is the file.
+        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), true).await;
+        drop(transition_rx);
+        drop(finishing);
     });
     Ok(target.to_string_lossy().to_string())
 }
@@ -1451,6 +1988,9 @@ async fn start_dash_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS DASH manifests are supported".into());
     }
@@ -1462,20 +2002,19 @@ async fn start_dash_download(
     // desktop job). Loaded up front because the fresh-job extension
     // probe below needs it before start_job runs.
     //
-    // The control channel is registered and the job recorded
-    // BEFORE the probe below — a Cancel during the probe then finds a
-    // live control, and the start aborts after the probe instead of
-    // writing to disk. The record carries no target yet and is
-    // corrected below once the target is reserved.
-    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    register_job_control(&job_id, control_tx)?;
-    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Dash, None);
+    // The control channel is claimed and the job recorded BEFORE
+    // the probe below. A pause or cancel during the probe then
+    // finds a live control, and the start aborts after the probe
+    // instead of writing to disk. The record carries the resume
+    // target when there is one and is corrected below once a fresh
+    // target is reserved.
+    let resume_target = target_path.as_ref().map(PathBuf::from);
+    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::Dash, resume_target.as_deref());
+    record.connections = Some(connections);
     record.scheduled_at_ms = scheduled_at;
     record.representation_id = Some(representation_id.clone());
     record.audio_representation_id = audio_representation_id.clone();
-    with_job_store(|store| {
-        let _ = note_job_store("start_job", store.start_job(record));
-    });
+    let control_rx = claim_start(&app, &job_id, record, resume_target.clone(), false).await?;
     let session = job_session(&job_id);
     // Resume reuses the paused job's target so the on-disk DASH checkpoint
     // is found; a fresh job resolves the manifest first so the reserved
@@ -1488,30 +2027,15 @@ async fn start_dash_download(
         // when it points outside the download directory.
         Some(path) => match validated_resume_target(&path) {
             Ok(target) => target,
-            Err(error_text) => {
-                // The resume target failed validation: no task exists,
-                // so drop the pre-probe control and mark the job Failed
-                // instead of leaving a stuck Downloading row behind.
-                if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-                with_job_store(|store| {
-                    let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
-                });
-                return Err(error_text);
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, false, error).await);
             }
         },
         None => {
             let extension = match dash_output_extension(&url, &representation_id, audio_representation_id.as_deref(), session.as_ref()).await {
                 Ok(extension) => extension,
                 Err(error) => {
-                    // The probe failed: no task exists, so drop the
-                    // pre-probe control and record instead of leaving
-                    // a Downloading row behind.
-                    let error_text = error.to_string();
-                    if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-                    with_job_store(|store| {
-                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
-                    });
-                    return Err(error_text);
+                    return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, false, error.to_string()).await);
                 }
             };
             // Same with_extension rule as HLS (main.rs:1039): only a
@@ -1522,44 +2046,23 @@ async fn start_dash_download(
             match reserve_download_path(&default_download_dir().join(&dash_name)).await {
                 Ok(path) => path,
                 Err(error) => {
-                    let error_text = error.to_string();
-                    if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-                    with_job_store(|store| {
-                        let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Failed, Some("Could not start"), Some(&error_text)));
-                    });
-                    return Err(error_text);
+                    return Err(fail_start(&app, &job_id, None, false, false, error.to_string()).await);
                 }
             }
         }
     };
-    // A Cancel that landed during the probe already flipped
-    // the control to Cancelled — abort before spawning anything, so
-    // no bytes are written. The row flips to Cancelled and the event
-    // fires here; the frontend's dispatcher ignores this exact error
-    // instead of marking the row Failed.
-    if *control_rx.borrow() == DownloadControl::Cancelled {
-        if let Ok(mut controls) = job_controls().lock() { controls.remove(&job_id); }
-        with_job_store(|store| {
-            let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
-        });
-        emit_job_event(&app, "download-cancelled", json!({ "jobId": job_id }));
-        return Err("Download cancelled before it started.".into());
+    let target_name = target.file_name().and_then(|value| value.to_str()).unwrap_or(&name).to_string();
+    correct_start_record(&job_id, &target, Some(&target_name));
+    if let Some(error) = abort_start_if_stopped(&app, &job_id, &target, false, false, &control_rx).await {
+        return Err(error);
     }
-    // Correct the pre-probe record with the reserved target (and, for
-    // a fresh job, the probed extension in the name), so a resume
-    // finds the checkpoint under this target.
-    with_job_store(|store| {
-        if let Some(mut stored) = store.get(&job_id).cloned() {
-            stored.target_path = Some(target.to_string_lossy().to_string());
-            stored.name = target.file_name().and_then(|value| value.to_str()).unwrap_or(&name).to_string();
-            let _ = note_job_store("upsert", store.upsert(stored));
-        }
-    });
-    // Keep a second receiver alive in the task until the outcome is
-    // reported: a cancel that arrives while the download is finishing
-    // still reaches a live receiver, so `cancel_download` never falls into
-    // its cleanup branch for a job that just completed.
+    // Keep a second receiver and the finishing entry alive in the
+    // task until the outcome is reported: the engine receiver
+    // drops when the transfer returns, and a cancel, claim, remove
+    // or resume in that window must still see the job as owned,
+    // never fall into cleanup for a job that just completed.
     let transition_rx = control_rx.clone();
+    let finishing = note_finishing(&job_id);
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
@@ -1592,8 +2095,9 @@ async fn start_dash_download(
             control_rx, progress_tx, rate_limiter(), connections,
         ).await;
         progress_done.store(true, Ordering::SeqCst);
-        let cancelled_while_finishing = *transition_rx.borrow() == DownloadControl::Cancelled;
-        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), cancelled_while_finishing).await;
+        finish_desktop_download(&app_for_task, &job_for_task, &task_target, result.map_err(|error| error_text(&error)), false).await;
+        drop(transition_rx);
+        drop(finishing);
     });
     Ok(target.to_string_lossy().to_string())
 }
@@ -1673,6 +2177,9 @@ async fn start_ytdlp_download(
     scheduled_at: Option<u64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let Some(_starting) = note_starting(&job_id) else {
+        return Err(CLOSING_START_ERROR.into());
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only HTTP and HTTPS page URLs are supported".into());
     }
@@ -1680,27 +2187,42 @@ async fn start_ytdlp_download(
         return Err("Pick a format first".into());
     }
     let name = safe_filename(&filename, "video.mp4");
-    // Resume reuses the paused job's target so yt-dlp finds its .part
+    // Claim the control channel and record the job before reserving
+    // the target, so a pause or cancel during the reservation stops
+    // this start instead of being lost while yt-dlp runs. Resume
+    // reuses the paused job's target so yt-dlp finds its .part
     // files; a fresh job reserves a new target, as before.
+    let resume_target = target_path.as_ref().map(PathBuf::from);
+    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::YtDlp, resume_target.as_deref());
+    record.scheduled_at_ms = scheduled_at;
+    record.representation_id = Some(format_selector.clone());
+    let control_rx = claim_start(&app, &job_id, record, resume_target.clone(), false).await?;
+    let session = job_session(&job_id);
     let target = match target_path {
         // A resume target comes from the frontend, refuse it
         // when it points outside the download directory.
-        Some(path) => validated_resume_target(&path)?,
-        None => reserve_download_path(&default_download_dir().join(&name)).await.map_err(|error| error.to_string())?,
+        Some(path) => match validated_resume_target(&path) {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, resume_target.as_deref(), false, true, error).await);
+            }
+        },
+        None => match reserve_download_path(&default_download_dir().join(&name)).await {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(fail_start(&app, &job_id, None, false, true, error.to_string()).await);
+            }
+        },
     };
-    let (control_tx, control_rx) = watch::channel(DownloadControl::Running);
-    // Refuse a second live task for the same job, the
-    // frontend dispatcher guards this too, but the backend is the
-    // last line of defence against a double start.
-    register_job_control(&job_id, control_tx)?;
-    let mut record = JobRecord::new_desktop(&job_id, &name, &url, JobKind::YtDlp, Some(&target));
-    record.scheduled_at_ms = scheduled_at;
-    record.representation_id = Some(format_selector.clone());
-    with_job_store(|store| {
-        let _ = note_job_store("start_job", store.start_job(record));
-    });
-    let session = job_session(&job_id);
+    correct_start_record(&job_id, &target, None);
+    if let Some(error) = abort_start_if_stopped(&app, &job_id, &target, false, true, &control_rx).await {
+        return Err(error);
+    }
+    // Same finish-window holds as the other start commands: the
+    // cloned receiver and the finishing entry move into the task
+    // and drop only after the outcome is reported.
     let transition_rx = control_rx.clone();
+    let finishing = note_finishing(&job_id);
     let job_for_task = job_id.clone();
     let app_for_task = app.clone();
     let task_target = target.clone();
@@ -1727,19 +2249,20 @@ async fn start_ytdlp_download(
         });
         let result = download_page(&url, &format_selector, &task_target, session.as_ref(), control_rx, progress_tx).await;
         progress_done.store(true, Ordering::SeqCst);
-        let cancelled_while_finishing = *transition_rx.borrow() == DownloadControl::Cancelled;
         match result {
             Ok((outcome, produced)) => {
                 // On completion report the produced path; on pause/cancel
                 // there is none and the reserved target (whose stem names
                 // the .part files) is the right path.
                 let report_target = produced.unwrap_or_else(|| task_target.clone());
-                finish_desktop_download(&app_for_task, &job_for_task, &report_target, Ok(outcome), cancelled_while_finishing).await;
+                finish_desktop_download(&app_for_task, &job_for_task, &report_target, Ok(outcome), false).await;
             }
             Err(error) => {
-                finish_desktop_download(&app_for_task, &job_for_task, &task_target, Err(error.to_string()), cancelled_while_finishing).await;
+                finish_desktop_download(&app_for_task, &job_for_task, &task_target, Err(error.to_string()), false).await;
             }
         }
+        drop(transition_rx);
+        drop(finishing);
     });
     Ok(target.to_string_lossy().to_string())
 }
@@ -1765,9 +2288,10 @@ async fn get_ytdlp_tools_status() -> Result<YtDlpToolsStatusView, String> {
 /// Settings download button — the tap is the consent. Progress is
 /// emitted as "ytdlp-tool-progress" events carrying the tool's display
 /// name so the UI can say "yt-dlp download ho raha hai — 45%".
-/// Routed through ensure_tool, not download_tool: a second tap when
-/// the tool is already present no-ops instead of re-downloading 23 MB
-/// / 41 MB (and on Windows renaming over a running binary fails).
+/// Routed through ensure_tool_report: a second tap when the tool is
+/// already present no-ops instead of re-downloading 23 MB / 41 MB,
+/// and the returned message says which happened, so the UI never
+/// claims a download that did not occur.
 #[tauri::command]
 async fn ensure_ytdlp_tool(tool: String, app: tauri::AppHandle) -> Result<String, String> {
     let tool = match tool.as_str() {
@@ -1790,8 +2314,35 @@ async fn ensure_ytdlp_tool(tool: String, app: tauri::AppHandle) -> Result<String
             }));
         }
     });
-    let path = ensure_tool(tool, Some(progress_tx)).await.map_err(|error| error.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+    let result = ensure_tool_report(tool, Some(progress_tx))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(result.message(tool))
+}
+
+/// Update Deno to the latest stable release. The engine verifies
+/// the download against the checksum published with that release
+/// and keeps the installed copy until the new one checks out; the
+/// returned message says updated, already up to date, or why not.
+#[tauri::command]
+async fn update_deno(app: tauri::AppHandle) -> Result<String, String> {
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ToolDownloadProgress>();
+    let progress_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(progress) = progress_rx.recv().await {
+            let _ = progress_app.emit("ytdlp-tool-progress", json!({
+                "tool": "Deno",
+                "downloaded": progress.downloaded,
+                "total": progress.total,
+                "percent": progress.percent,
+                "speedBps": progress.speed_bps,
+                "etaSecs": progress.eta_secs,
+            }));
+        }
+    });
+    engine_update_deno(Some(progress_tx))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1878,33 +2429,59 @@ async fn set_ffmpeg_path(path: String, app: tauri::AppHandle) -> Result<String, 
     Ok(format!("{version} · saved in ThunderLoad settings"))
 }
 
+/// One durable job as the frontend reads it: the stored row plus
+/// whether a task in this session owns it right now. The link
+/// server starts before the webview, so a browser job can already
+/// be downloading when the frontend first asks; without the flag
+/// that row reads like one left Downloading by a closed app and
+/// the startup recovery mapping would queue it for a second start
+/// beside the running transfer. A Downloading row with no owner
+/// is the closed-app case and still recovers as before.
+#[derive(Serialize)]
+struct JobRecordView {
+    #[serde(flatten)]
+    record: JobRecord,
+    active: bool,
+}
+
 /// All durable jobs (desktop-started and browser-started), newest
-/// first. The frontend seeds its queue from this on startup.
+/// first. The frontend seeds its queue from this on startup and
+/// reconciles against it afterwards, so a browser job whose
+/// started event fired before the frontend was listening still
+/// gets its row, counts against the parallel limit, and, when it
+/// queued for a slot, reaches the dispatcher in this session.
 #[tauri::command]
-async fn get_jobs() -> Vec<JobRecord> {
+async fn get_jobs() -> Vec<JobRecordView> {
     // The session (browser cookies) is stripped here: it lives only in
     // jobs.json on the user's machine and in Rust memory, never in the
-    // JS runtime.
-    match JOB_STORE.get() {
-        Some(store) => store.lock().map(|store| {
-            store.all().iter().map(|row| {
-                let mut row = row.clone();
-                row.session = None;
-                row
-            }).collect()
-        }).unwrap_or_default(),
+    // JS runtime. The registry lock is held across the store read,
+    // the same order every start and finish takes, so a row and its
+    // active flag describe the same moment: a task cannot finish
+    // and flip its row between the two reads.
+    let controls = lock_job_controls();
+    let active = controls.active_job_ids();
+    match JOB_STORE.get().and_then(lock_job_store) {
+        Some(store) => store.all().iter().map(|row| {
+            let mut row = row.clone();
+            row.session = None;
+            let active = active.contains(&row.id);
+            JobRecordView { record: row, active }
+        }).collect(),
         None => Vec::new(),
     }
 }
 
-/// The last job-store write failure, if any — the read path for the
-/// in-memory record `note_job_store` keeps. The frontend can poll this
-/// after a download (or on startup) and warn that history is not being
-/// saved, instead of the failure staying invisible. `None` means no
-/// write has failed since launch.
+/// The current job-store failure, if any: the read path for the
+/// in-memory record the note helpers keep. The frontend polls this
+/// on startup, on its schedule tick and after download state
+/// changes, and warns while it is set that history is not being
+/// saved. A startup failure a proven save already fixed comes
+/// back once, marked recovered, on the first poll and clears
+/// behind it. `None` means the last save that was attempted
+/// reached disk (or none has failed yet).
 #[tauri::command]
 async fn get_job_store_error() -> Option<JobStoreError> {
-    last_job_store_error().lock().ok().and_then(|last| last.clone())
+    take_job_store_error_for_poll()
 }
 
 /// Read-only durability check: whether the store holds a row for this
@@ -1957,6 +2534,11 @@ struct SyncJob {
     created_at: u64,
     #[serde(default)]
     scheduled_at: Option<u64>,
+    /// Due-now marker for a queued resume the store does not know
+    /// yet, carried so the inserted row is dispatchable and counts
+    /// against the parallel limit like any other queued resume.
+    #[serde(default)]
+    queued_due_at: Option<u64>,
     #[serde(default)]
     representation_id: Option<String>,
     #[serde(default)]
@@ -2056,6 +2638,7 @@ fn sync_job_to_record(job: SyncJob) -> JobRecord {
         representation_id: job.representation_id,
         audio_representation_id: job.audio_representation_id,
         scheduled_at_ms: job.scheduled_at,
+        queued_due_at_ms: if state == JobState::Queued { job.queued_due_at } else { None },
         recurrence,
         recurrence_weekday,
         recurrence_end_ms,
@@ -2087,10 +2670,16 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
     let mut added = 0;
     let mut failed = Vec::new();
     let mut store_available = false;
+    // The registry lock is held across the inserts so a remove
+    // cannot land between the removed check and the insert and
+    // have its row resurrected by this sync. A removed id is
+    // skipped silently: the frontend already dropped the row, and
+    // reporting it failed would mark a gone job unsaved.
+    let controls = lock_job_controls();
     with_job_store(|store| {
         store_available = true;
         for job in jobs {
-            if store.get(&job.id).is_some() {
+            if controls.is_removed(&job.id) || store.get(&job.id).is_some() {
                 continue;
             }
             let id = job.id.clone();
@@ -2098,8 +2687,7 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
             // A failed write must reach the caller: the old Ok(added)
             // counted only successes, so a refused upsert looked like a
             // row the store already knew and the job lived only in
-            // memory. The write itself still never breaks a download —
-            // this only reports it.
+            // memory. The write itself still never breaks a download.
             if note_job_store("upsert", store.upsert(record)).is_ok() {
                 added += 1;
             } else {
@@ -2107,6 +2695,7 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
             }
         }
     });
+    drop(controls);
     if !store_available {
         return Err(
             "The job history is not available, so nothing was saved for the next startup.".into(),
@@ -2124,18 +2713,26 @@ async fn sync_jobs(jobs: Vec<SyncJob>) -> Result<SyncJobsResult, String> {
 /// same way a cancel's is: never a live recording's partial, never a
 /// finished file (clearing finished jobs must keep the download),
 /// never a path outside the download directory, and never while a
-/// live task still owns the job, so orphaned files cannot survive
-/// the row removal and be resurrected by the next startup's orphan
-/// import.
+/// start or live task still owns the job.
 #[tauri::command]
 async fn remove_job(job_id: String) -> Result<(), String> {
     if !valid_scheduler_job_id(&job_id) {
         return Err("Invalid job identifier.".into());
     }
+    // A starting or running job keeps its row and checkpoint: the
+    // start or task owns them until it reports an outcome, and
+    // deleting either here would leave an orphan transfer writing
+    // to a target no row points at. Cancel first, remove after.
+    // The check and the tombstone are one registry critical
+    // section, so a start cannot claim between them: a start that
+    // claims while the files below are deleted, or after the row
+    // is gone, sees the tombstone and aborts instead of spawning
+    // an orphan or resurrecting the row.
+    if lock_job_controls().begin_remove(&job_id).is_err() {
+        return Err("This download is still running. Cancel it and wait for it to stop before removing it.".into());
+    }
     let completed = job_completed(&job_id) || job_store_completed(&job_id);
-    if cancel_may_delete_target(job_is_live(&job_id), completed)
-        && !job_has_live_task(&job_id)
-    {
+    if cancel_may_delete_target(job_is_live(&job_id), completed) {
         if let Some(target) = job_target_path(&job_id) {
             if is_within_download_dir(&target) {
                 delete_desktop_resume_files(&target).await;
@@ -2149,45 +2746,172 @@ async fn remove_job(job_id: String) -> Result<(), String> {
         // A failed delete must reach the caller: the old Ok(()) hid
         // it, so the UI dropped a row the backend still holds and the
         // job came back on the next startup. A missing row is not a
-        // failure — remove() reports Ok(false) for an unknown id, and
+        // failure: remove() reports Ok(false) for an unknown id, and
         // there is nothing to resurrect then.
         if note_job_store("remove", store.remove(&job_id)).is_err() {
             remove_failed = true;
         }
     });
-    if !store_available {
-        return Err("The job history is not available, so the job could not be removed.".into());
+    if !store_available || remove_failed {
+        // The row stays, so the job may start again: roll the
+        // tombstone back instead of stranding it.
+        lock_job_controls().cancel_remove(&job_id);
+        return Err(if store_available {
+            "The job could not be removed from the job history.".into()
+        } else {
+            "The job history is not available, so the job could not be removed.".into()
+        });
     }
-    if remove_failed {
-        return Err("The job could not be removed from the job history.".into());
-    }
+    // The pending cancel has done its work; the tombstone stays
+    // for the session, because the row it replaces is gone and a
+    // dispatcher start already being prepared must still abort.
+    clear_pending_cancel(&job_id);
     Ok(())
 }
 
 /// Marks a queued job Cancelled in the store. Only queued rows change.
-/// Once `start_job` has run the row is Downloading, not Queued,
-/// cancelling it through here would leave a live task running while the
-/// row says Cancelled, so a started job is REFUSED (Err) and must go
-/// through `cancel_download` instead. A missing row is still Ok: the
-/// frontend already flipped locally and there is nothing to refuse.
+/// The row check, the pending cancel and the flip happen under the
+/// registry lock, the same lock a start claims and records under,
+/// so the two cannot interleave: either the start claimed first
+/// and the row reads Downloading, which is refused here and must go
+/// through `cancel_download`, or this cancel lands first and the
+/// start aborts on the pending cancel or the Cancelled row instead
+/// of overwriting the flip with its record. A missing row is still
+/// Ok: the frontend already flipped locally and there is nothing
+/// to refuse.
 #[tauri::command]
 async fn cancel_queued_job(job_id: String) -> Result<(), String> {
     if !valid_scheduler_job_id(&job_id) {
         return Err("Invalid job identifier.".into());
     }
-    let mut refused = false;
-    with_job_store(|store| {
-        match store.get(&job_id).map(|job| job.state) {
-            Some(JobState::Queued) => {
-                let _ = note_job_store("update_state", store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None));
+    let mut controls = lock_job_controls();
+    match job_store_state(&job_id) {
+        Some(JobState::Queued) => {
+            controls.cancel_queued(&job_id);
+            let mut flipped = None;
+            with_job_store(|store| {
+                flipped = Some(note_job_store(
+                    "update_state",
+                    store.update_state(&job_id, JobState::Cancelled, Some("Cancelled"), None),
+                ));
+            });
+            match flipped {
+                Some(Ok(_)) => {
+                    // The Cancelled row is the durable evidence a
+                    // later claim aborts on; the pending cancel
+                    // does not need to outlive the flip.
+                    controls.clear_pending_cancel(&job_id);
+                    Ok(())
+                }
+                // The flip did not land, so the pending cancel
+                // stays: a start claiming now still aborts, and
+                // the caller hears the cancel failed instead of
+                // flipping its row on a lie.
+                _ => Err(
+                    "The job history is not available, so the download could not be cancelled."
+                        .into(),
+                ),
             }
-            Some(_) => refused = true,
-            None => {}
         }
-    });
-    if refused {
-        return Err("This download has already started — cancel it from the queue instead.".into());
+        Some(_) => Err("This download has already started, cancel it from the queue instead.".into()),
+        None => {
+            // No durable row means no Cancelled flip for a start
+            // already being prepared to abort on, so the pending
+            // cancel is the only evidence it can see. Record it
+            // unless the job already completed, where a pending
+            // cancel would only block a later start of a finished
+            // job. Removing the row clears it again.
+            if job_completed(&job_id) {
+                controls.clear_pending_pause(&job_id);
+            } else {
+                controls.cancel_queued(&job_id);
+            }
+            Ok(())
+        }
     }
+}
+
+/// Queues a desktop resume in the durable store before the
+/// frontend flips its row to Queued. The row carries the due-now
+/// marker, so the parallel-slot gate counts it while it waits and
+/// a restart still dispatches it, including a recurring series
+/// whose armed next run is in the future. Returns false when the
+/// store does not know the job yet: the frontend then syncs its
+/// queued row in through `sync_jobs`, marker included. A live
+/// recording, a running job and a finished job are refused, and a
+/// failed write is an error, never a queued row only the frontend
+/// can see. The checks, the flip and clearing a queued pause all
+/// happen under the registry lock, so a pause or cancel cannot
+/// land between them and be overwritten or lost.
+#[tauri::command]
+async fn queue_resume(job_id: String) -> Result<bool, String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let mut controls = lock_job_controls();
+    if controls.starting_or_live(&job_id) {
+        return Err("This download is already running.".into());
+    }
+    if controls.is_removed(&job_id) {
+        return Err("This download is no longer in the queue.".into());
+    }
+    if controls.has_pending_cancel(&job_id) {
+        return Err("This download is already cancelling.".into());
+    }
+    let mut store = JOB_STORE
+        .get()
+        .and_then(lock_job_store)
+        .ok_or_else(|| "The job history is not available, so the resume could not be queued.".to_string())?;
+    let Some(record) = store.get(&job_id) else {
+        // The frontend syncs its queued row in and the dispatcher
+        // starts that: a pause queued while the job waited must
+        // not pause the resume the user just asked for.
+        controls.clear_pending_pause(&job_id);
+        return Ok(false);
+    };
+    if record.live {
+        return Err("A live recording cannot be resumed".into());
+    }
+    if matches!(
+        record.state,
+        JobState::Downloading | JobState::Completed | JobState::Cancelled
+    ) {
+        return Err("This download cannot be resumed.".into());
+    }
+    let queued = note_job_store(
+        "queue_resume",
+        store.queue_resume(&job_id, "Resume queued from saved checkpoint"),
+    )
+    .map_err(|error| format!("The resume could not be saved to the job history: {error}"))?;
+    // The explicit resume overrides a pause queued while the
+    // job waited; it must not pause the start it asked for,
+    // whether the flip landed here or the frontend syncs the
+    // queued row in itself.
+    controls.clear_pending_pause(&job_id);
+    Ok(queued)
+}
+
+/// Records that a due-now queued job could not start, so its
+/// marker clears instead of dispatching it again on the next
+/// startup. The frontend dispatcher calls this on the start
+/// failure path for a queued resume; a scheduled occurrence
+/// failure goes through `note_schedule_failure` instead, which
+/// counts against the series retry cap.
+#[tauri::command]
+async fn note_queued_start_failure(job_id: String, error: String) -> Result<(), String> {
+    if !valid_scheduler_job_id(&job_id) {
+        return Err("Invalid job identifier.".into());
+    }
+    let Some(store) = JOB_STORE.get() else {
+        return Ok(());
+    };
+    let Some(mut store) = lock_job_store(store) else {
+        return Err(
+            "the job history lock is poisoned, so history will not be saved for this run".into(),
+        );
+    };
+    note_job_store("fail_queued_due", store.fail_queued_due(&job_id, &error))
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -2212,11 +2936,68 @@ async fn open_download_folder() -> Result<(), String> {
 
 static LINK_HANDLE: OnceLock<LinkHandle> = OnceLock::new();
 static LINK_ERROR: OnceLock<String> = OnceLock::new();
-static PENDING_PAIRINGS: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+static PENDING_PAIRINGS: OnceLock<Mutex<HashMap<String, PendingPairing>>> =
     OnceLock::new();
+static PAIRING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn pending_pairings() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
+/// One pairing prompt waiting for the user's answer. The labels
+/// ride beside the answer channel so the frontend can pull the
+/// prompts it missed: the link server starts before the webview,
+/// Tauri events are not queued for absent listeners, and a prompt
+/// emitted into that gap used to sit unseen until it timed out.
+/// The sequence keeps prompts in arrival order when several wait
+/// at once, so each is answered in turn instead of a later one
+/// overwriting an earlier one.
+struct PendingPairing {
+    sender: oneshot::Sender<bool>,
+    browser: String,
+    extension_version: String,
+    sequence: u64,
+}
+
+/// One waiting pairing prompt as the frontend reads it. The id is
+/// the answer handle for link_pairing_decision, nothing more: it
+/// carries no token and approves nothing by itself.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingPromptView {
+    id: String,
+    browser: String,
+    extension_version: String,
+}
+
+fn pending_pairings() -> &'static Mutex<HashMap<String, PendingPairing>> {
     PENDING_PAIRINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The waiting prompts in arrival order, labels included.
+fn pairing_prompt_views(
+    pending: &HashMap<String, PendingPairing>,
+) -> Vec<PairingPromptView> {
+    let mut prompts: Vec<(&String, &PendingPairing)> = pending.iter().collect();
+    prompts.sort_by_key(|(_, prompt)| prompt.sequence);
+    prompts
+        .into_iter()
+        .map(|(id, prompt)| PairingPromptView {
+            id: id.clone(),
+            browser: prompt.browser.clone(),
+            extension_version: prompt.extension_version.clone(),
+        })
+        .collect()
+}
+
+/// Every pairing prompt still waiting for an answer. The frontend
+/// pulls this once its listeners are registered and on its
+/// schedule tick, so a prompt whose event fired before it was
+/// listening is shown from here instead, well inside the pairing
+/// timeout. An answered or expired prompt leaves the registry at
+/// once, so it never comes back from a later pull.
+#[tauri::command]
+async fn get_pending_pairings() -> Vec<PairingPromptView> {
+    match pending_pairings().lock() {
+        Ok(pending) => pairing_prompt_views(&pending),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Emit one job event to the frontend and, when the link server is
@@ -2301,6 +3082,35 @@ impl Drop for PairingPromptGuard {
     }
 }
 
+/// What a link-job-started echo should carry: the row's status,
+/// its recorded error and its target. The start command returns
+/// as soon as its task is spawned, and the task can pause, fail,
+/// complete or be cancelled before this echo is emitted: echoing
+/// Downloading then would resurrect a row the terminal event
+/// already settled, or strand a fresh row on Downloading with
+/// nothing behind it. A Failed echo without the error would wipe
+/// the one the terminal event just set, and a resume echo with
+/// the pre-start target would point the row at a stale path (or
+/// none, when the job paused before reserving one) instead of
+/// the target this start reserved or produced. The durable row
+/// is the truth for all three. Callers read it and emit under
+/// the registry lock, the same lock the finish path flips and
+/// emits with, so the echo and the terminal event cannot
+/// interleave out of order.
+fn link_started_echo(job_id: &str) -> (&'static str, Option<String>, Option<String>) {
+    let record = job_store_record(job_id);
+    let status = match record.as_ref().map(|record| record.state) {
+        Some(JobState::Paused) => "Paused",
+        Some(JobState::Failed) => "Failed",
+        Some(JobState::Completed) => "Completed",
+        Some(JobState::Cancelled) => "Cancelled",
+        _ => "Downloading",
+    };
+    let error = record.as_ref().and_then(|record| record.error.clone());
+    let target_path = record.and_then(|record| record.target_path);
+    (status, error, target_path)
+}
+
 struct DesktopLinkHost {
     app: tauri::AppHandle,
 }
@@ -2313,11 +3123,24 @@ impl LinkHost for DesktopLinkHost {
             let (sender, receiver) = oneshot::channel::<bool>();
             match pending_pairings().lock() {
                 Ok(mut pending) => {
-                    pending.insert(id.clone(), sender);
+                    pending.insert(
+                        id.clone(),
+                        PendingPairing {
+                            sender,
+                            browser: request.browser.clone(),
+                            extension_version: request.extension_version.clone(),
+                            sequence: PAIRING_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                        },
+                    );
                 }
                 Err(_) => return false,
             }
             let _guard = PairingPromptGuard { id: id.clone(), app: app.clone() };
+            // The event is only the fast path. When it fires
+            // before the frontend is listening it is gone, and the
+            // prompt is recovered from get_pending_pairings
+            // instead; the registry above is the durable copy for
+            // as long as the prompt waits.
             let _ = app.emit(
                 "link-pairing-request",
                 json!({
@@ -2328,10 +3151,7 @@ impl LinkHost for DesktopLinkHost {
             );
             // Bring the window forward: a pairing prompt nobody
             // sees would just time out in the extension.
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            bring_main_window_forward(&app);
             receiver.await.unwrap_or(false)
         })
     }
@@ -2409,18 +3229,134 @@ impl LinkHost for DesktopLinkHost {
                 .clone()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| default_name.to_string());
+            // Computed before the start so the frontend row can
+            // carry it as its representationId: a UI resume re-runs
+            // the identical selector chain. A yt-dlp row carries the
+            // whole selector there and no audio id beside it, or the
+            // dispatcher would append the audio id a second time.
+            let selector = link_format_selector(
+                request.format_selector.clone(),
+                request.representation_id.clone(),
+                request.audio_representation_id.clone(),
+            );
+            let job_kind = match kind.as_str() {
+                "hls" => JobKind::Hls,
+                "dash" => JobKind::Dash,
+                "ytdlp" => JobKind::YtDlp,
+                _ => JobKind::Direct,
+            };
+            let row_representation_id = if kind == "ytdlp" {
+                Some(selector.clone())
+            } else {
+                representation_id.clone()
+            };
+            let row_audio_representation_id = if kind == "ytdlp" {
+                None
+            } else {
+                request.audio_representation_id.clone()
+            };
+            // The simultaneous limit holds for browser starts too.
+            // With no slot free the job is queued, never refused:
+            // the durable row and the frontend row both say Queued,
+            // the extension sees Waiting, and the frontend
+            // dispatcher starts it when a slot frees, through the
+            // same start commands a desktop job uses. The row
+            // carries everything that start needs, session included.
+            let Some(_slot) = claim_browser_slot(&job_id, false) else {
+                let mut record = JobRecord::new_desktop(
+                    &job_id,
+                    &safe_filename(&filename, default_name),
+                    &url,
+                    job_kind,
+                    None,
+                );
+                record.state = JobState::Queued;
+                record.origin = JobOrigin::Browser;
+                record.live = live;
+                record.connections = Some(connections);
+                record.representation_id = row_representation_id.clone();
+                record.audio_representation_id = row_audio_representation_id.clone();
+                record.session = session;
+                // The claim also refuses once a close has been
+                // decided; the row then waits for the next
+                // launch, and the detail says so instead of
+                // promising a slot in a closing app.
+                record.detail = if lock_job_controls().is_closing() {
+                    "Waiting for next launch".to_string()
+                } else {
+                    "Waiting for a free slot".to_string()
+                };
+                // A queued job the store refused is not queued at
+                // all: no durable row means the gate cannot count
+                // it and a restart loses it, so say so instead of
+                // reporting Waiting.
+                let mut saved = None;
+                with_job_store(|store| {
+                    saved = Some(note_job_store("upsert", store.upsert(record)));
+                });
+                match saved {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        return Err(LinkError::new(format!(
+                            "The download could not be queued: {error}"
+                        )));
+                    }
+                    None => {
+                        return Err(LinkError::new(
+                            "The download could not be queued: the job history is not available",
+                        ));
+                    }
+                }
+                // A remove or cancel that landed while the row was
+                // being stored owns the job now; a Queued echo
+                // would resurrect it in the frontend. The row can
+                // still read Queued while that cleanup deletes its
+                // files, so the tombstone and pending cancel are
+                // checked beside the state, all under the registry
+                // lock those decisions flip under, and the reply
+                // says the job is gone instead of reporting a
+                // queueing that no longer exists. A row the
+                // dispatcher already moved on is the opposite: the
+                // job exists and its own events settle the row.
+                let controls = lock_job_controls();
+                if controls.is_removed_or_cancelling(&job_id) {
+                    return Err(LinkError::new(
+                        "The download was cancelled before it could be queued",
+                    ));
+                }
+                match job_store_state(&job_id) {
+                    Some(JobState::Queued) => {}
+                    Some(JobState::Cancelled) | None => {
+                        return Err(LinkError::new(
+                            "The download was cancelled before it could be queued",
+                        ));
+                    }
+                    Some(_) => return Ok(job_id),
+                }
+                let _ = app.emit(
+                    "link-job-started",
+                    json!({
+                        "jobId": job_id,
+                        "name": safe_filename(&filename, default_name),
+                        "url": url,
+                        "kind": kind,
+                        "status": "Queued",
+                        "targetPath": null,
+                        "representationId": row_representation_id,
+                        "audioRepresentationId": row_audio_representation_id,
+                        "connections": connections,
+                        "live": live,
+                    }),
+                );
+                emit_job_event(&app, "download-queued", json!({ "jobId": job_id }));
+                return Ok(job_id);
+            };
             // Store the browser session on the row before starting:
             // start_job preserves an existing row's session and the
             // start commands load it back through job_session, the
             // same handoff a desktop resume of a browser job uses.
             let stored_session_row = session.is_some();
             if let Some(session) = session {
-                let job_kind = match kind.as_str() {
-                    "hls" => JobKind::Hls,
-                    "dash" => JobKind::Dash,
-                    "ytdlp" => JobKind::YtDlp,
-                    _ => JobKind::Direct,
-                };
                 let mut record = JobRecord::new_desktop(
                     &job_id,
                     &safe_filename(&filename, default_name),
@@ -2433,14 +3369,6 @@ impl LinkHost for DesktopLinkHost {
                     let _ = note_job_store("upsert", store.upsert(record));
                 });
             }
-            // Computed before the start so the frontend row can
-            // carry it as its representationId: a UI resume re-runs
-            // the identical selector chain.
-            let selector = link_format_selector(
-                request.format_selector.clone(),
-                request.representation_id.clone(),
-                request.audio_representation_id.clone(),
-            );
             let started = match kind.as_str() {
                 "hls" if live => {
                     start_hls_live_download(
@@ -2513,8 +3441,34 @@ impl LinkHost for DesktopLinkHost {
                 Err(error) => {
                     // The pre-stored session row must not linger as
                     // a stuck Downloading job holding cookies: mark
-                    // it Failed, which also clears the session.
-                    if stored_session_row {
+                    // it Failed, which also clears the session. An
+                    // early validation failure inside the start
+                    // command lands here with the row untouched, and
+                    // this flip is the only thing that settles it.
+                    // A start that aborted Paused or Cancelled
+                    // already reported its outcome; never overwrite
+                    // it, and never flip a row a spawned task still
+                    // owns. The slot claim above holds this start's
+                    // own starting entry until the reply returns, so
+                    // the ownership check is live-or-finishing only:
+                    // counting the starting entry made it always
+                    // true and the flip never ran. The job id is
+                    // fresh, so a live channel or finishing entry
+                    // can only be a task this start spawned. The
+                    // check and the flip hold the registry lock the
+                    // finish path flips under, and the error itself
+                    // rides back to the extension unchanged; no echo
+                    // is emitted for a job that never started.
+                    let controls = lock_job_controls();
+                    if stored_session_row
+                        && !controls.live_or_finishing(&job_id)
+                        && !matches!(
+                            job_store_state(&job_id),
+                            Some(JobState::Paused)
+                                | Some(JobState::Cancelled)
+                                | Some(JobState::Completed)
+                        )
+                    {
                         with_job_store(|store| {
                             let _ = note_job_store(
                                 "update_state",
@@ -2533,7 +3487,13 @@ impl LinkHost for DesktopLinkHost {
             // Mark the durable row browser-started. The start
             // commands record every row as desktop-origin; the
             // origin only labels where the job came from, control
-            // and resume behave the same either way.
+            // and resume behave the same either way. The registry
+            // lock is held across the read, the write and the echo
+            // below so a task finishing in between cannot have
+            // its terminal flip overwritten by the cloned row, and
+            // the echo status cannot be read before that flip and
+            // emitted after it.
+            let _controls = lock_job_controls();
             with_job_store(|store| {
                 if let Some(mut record) = store.get(&job_id).cloned() {
                     record.origin = JobOrigin::Browser;
@@ -2544,12 +3504,12 @@ impl LinkHost for DesktopLinkHost {
             // did not start itself now exists so progress events
             // have a row to land on. The row carries the target and
             // representation ids so a later UI pause/resume/cancel
-            // behaves exactly like a desktop-started job.
-            let representation_id = if kind == "ytdlp" {
-                Some(selector)
-            } else {
-                representation_id.clone()
-            };
+            // behaves exactly like a desktop-started job. The
+            // status is the row's actual state: the task may
+            // already have paused, failed, completed or been
+            // cancelled, and a Failed echo carries the recorded
+            // error instead of wiping it.
+            let (status, error, row_target_path) = link_started_echo(&job_id);
             let _ = app.emit(
                 "link-job-started",
                 json!({
@@ -2557,9 +3517,11 @@ impl LinkHost for DesktopLinkHost {
                     "name": safe_filename(&filename, default_name),
                     "url": url,
                     "kind": kind,
-                    "targetPath": target_path,
-                    "representationId": representation_id,
-                    "audioRepresentationId": request.audio_representation_id.clone(),
+                    "status": status,
+                    "error": error,
+                    "targetPath": row_target_path.unwrap_or(target_path),
+                    "representationId": row_representation_id,
+                    "audioRepresentationId": row_audio_representation_id,
                     "connections": connections,
                     "live": live,
                 }),
@@ -2627,10 +3589,15 @@ impl LinkHost for DesktopLinkHost {
                     }
                 }
             });
-            let path = ensure_tool(tool, Some(progress_tx))
+            let result = ensure_tool_report(tool, Some(progress_tx))
                 .await
                 .map_err(|error| LinkError::new(error.to_string()))?;
-            Ok(json!({ "tool": tool.id(), "path": path.to_string_lossy().to_string() }))
+            Ok(json!({
+                "tool": tool.id(),
+                "path": result.path.to_string_lossy().to_string(),
+                "downloaded": result.downloaded,
+                "message": result.message(tool),
+            }))
         })
     }
 
@@ -2648,21 +3615,16 @@ impl LinkHost for DesktopLinkHost {
             // Same rows get_jobs returns, session stripped: cookies
             // never leave the Rust side, not even to a paired
             // extension.
-            let rows = match JOB_STORE.get() {
+            let rows = match JOB_STORE.get().and_then(lock_job_store) {
                 Some(store) => store
-                    .lock()
-                    .map(|store| {
-                        store
-                            .all()
-                            .iter()
-                            .map(|row| {
-                                let mut row = row.clone();
-                                row.session = None;
-                                row
-                            })
-                            .collect::<Vec<_>>()
+                    .all()
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        row.session = None;
+                        row
                     })
-                    .unwrap_or_default(),
+                    .collect::<Vec<_>>(),
                 None => Vec::new(),
             };
             serde_json::to_value(rows).unwrap_or_else(|_| json!([]))
@@ -2699,10 +3661,8 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
     let record = {
         let store = JOB_STORE
             .get()
+            .and_then(lock_job_store)
             .ok_or_else(|| "Job history is unavailable".to_string())?;
-        let store = store
-            .lock()
-            .map_err(|_| "Job history is unavailable".to_string())?;
         store
             .get(job_id)
             .cloned()
@@ -2714,12 +3674,124 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
     if record.live {
         return Err("A live recording cannot be resumed".to_string());
     }
+    if job_is_starting_or_live(job_id) {
+        return Err("This download is already running.".to_string());
+    }
+    if job_has_pending_cancel(job_id) {
+        return Err("This download is already cancelling.".to_string());
+    }
+    if lock_job_controls().is_removed(job_id) {
+        return Err("This download is no longer in the queue".to_string());
+    }
+    // A resume that can never start says so now, queued or not,
+    // instead of waiting for a slot and failing then.
+    match record.kind {
+        JobKind::Dash
+            if record
+                .representation_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("This DASH download has no saved quality".to_string());
+        }
+        JobKind::YtDlp
+            if record
+                .representation_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("This download has no saved format".to_string());
+        }
+        _ => {}
+    }
+    let kind = match record.kind {
+        JobKind::Direct => "direct",
+        JobKind::Hls => "hls",
+        JobKind::Dash => "dash",
+        JobKind::YtDlp => "ytdlp",
+    };
+    // The simultaneous limit holds for browser resumes too. With
+    // no slot free the job goes back to Queued with the due-now
+    // marker, checkpoint and session kept, and the frontend
+    // dispatcher restarts it when a slot frees. The marker is
+    // what makes the resume due despite a recurring series armed
+    // next run in the future, in the gate and after a restart.
+    // The frontend row flips with it, or it would keep saying
+    // Paused and never be dispatched. The claim clears a pause
+    // queued while the job waited, inside its own critical
+    // section; the queued fallback below clears it only once the
+    // flip has landed, under the same lock.
+    let Some(_slot) = claim_browser_slot(job_id, true) else {
+        // The checks, the flip, the pause clear and the emits all
+        // hold the registry lock, the lock a remove tombstone and
+        // a pending cancel flip under. Checking the state alone
+        // was not enough: a remove or cancel cleanup still
+        // deleting files leaves the row reading Queued, and the
+        // echo resurrected a job the user had already removed,
+        // for the dispatcher to start into a deleted row. A
+        // suppressed echo answers with the reason instead of
+        // reporting a resume that is not happening.
+        let mut controls = lock_job_controls();
+        if controls.is_removed(job_id) {
+            return Err("This download is no longer in the queue".to_string());
+        }
+        if controls.has_pending_cancel(job_id) {
+            return Err("This download is already cancelling.".to_string());
+        }
+        let queued = {
+            let mut store = JOB_STORE
+                .get()
+                .and_then(lock_job_store)
+                .ok_or_else(|| "Job history is unavailable".to_string())?;
+            note_job_store(
+                "queue_resume",
+                store.queue_resume(
+                    job_id,
+                    if controls.is_closing() {
+                        "Waiting for next launch"
+                    } else {
+                        "Waiting for a free slot"
+                    },
+                ),
+            )
+            .map_err(|error| format!("The resume could not be queued: {error}"))?
+        };
+        if !queued {
+            return Err("This download cannot be resumed.".to_string());
+        }
+        // The flip landed, so the explicit resume overrides a
+        // pause queued while the job waited; clearing it before
+        // the claim instead wiped pauses that landed after the
+        // clear and lost the intent when queueing then failed.
+        controls.clear_pending_pause(job_id);
+        let queued_due_at = job_store_record(job_id)
+            .and_then(|record| record.queued_due_at_ms)
+            .unwrap_or_else(thunderload_engine::now_ms);
+        let _ = app.emit(
+            "link-job-started",
+            json!({
+                "jobId": job_id,
+                "name": record.name,
+                "url": record.url,
+                "kind": kind,
+                "status": "Queued",
+                "resumed": true,
+                "queuedDueAt": queued_due_at,
+                "targetPath": record.target_path,
+                "representationId": record.representation_id,
+                "audioRepresentationId": record.audio_representation_id,
+                "connections": record.connections,
+            }),
+        );
+        emit_job_event(&app, "download-queued", json!({ "jobId": job_id }));
+        return Ok(());
+    };
     let connections = record
         .connections
         .unwrap_or(DEFAULT_RESUMABLE_CONNECTIONS)
         .clamp(1, 16);
     let target_path = record.target_path.clone();
-    match record.kind {
+    let started = match record.kind {
         JobKind::Direct => {
             start_download(
                 job_id.to_string(),
@@ -2730,7 +3802,7 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
                 None,
                 app.clone(),
             )
-            .await?;
+            .await
         }
         JobKind::Hls => {
             start_hls_download(
@@ -2744,7 +3816,7 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
                 None,
                 app.clone(),
             )
-            .await?;
+            .await
         }
         JobKind::Dash => {
             let representation = record
@@ -2763,7 +3835,7 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
                 None,
                 app.clone(),
             )
-            .await?;
+            .await
         }
         JobKind::YtDlp => {
             let selector = record
@@ -2780,18 +3852,54 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
                 None,
                 app.clone(),
             )
-            .await?;
+            .await
         }
-    }
+    };
+    let started_target = match started {
+        Ok(target) => target,
+        Err(error) => {
+            // No dispatcher is watching this start, so a failure
+            // the backend recorded as Failed must reach the
+            // frontend as an event or its row keeps saying Paused.
+            // A pause or cancel abort already emitted its own
+            // event, and an already-running refusal belongs to the
+            // other start, so only a Failed row speaks here. The
+            // check and the emit hold the registry lock, so a
+            // finish landing between them cannot be overwritten by
+            // this error event. The target is the row's current
+            // one: the start may have reserved a fresh path
+            // before failing, and the pre-start target can be
+            // stale or missing.
+            let _controls = lock_job_controls();
+            if job_store_state(job_id) == Some(JobState::Failed) {
+                let target_path = job_store_record(job_id)
+                    .and_then(|record| record.target_path)
+                    .or_else(|| record.target_path.clone());
+                emit_job_event(
+                    &app,
+                    "download-error",
+                    json!({ "jobId": job_id, "error": error.clone(), "targetPath": target_path }),
+                );
+            }
+            return Err(error);
+        }
+    };
     // Tell the frontend the job is running again: without this the
     // row keeps saying Paused while the backend downloads, and a UI
-    // resume would queue a second start the backend refuses.
-    let kind = match record.kind {
-        JobKind::Direct => "direct",
-        JobKind::Hls => "hls",
-        JobKind::Dash => "dash",
-        JobKind::YtDlp => "ytdlp",
-    };
+    // resume would queue a second start the backend refuses. The
+    // status is the row's actual state: the task may already have
+    // paused, failed, completed or been cancelled before this
+    // echo, a Failed echo carries the recorded error instead of
+    // wiping it, and the target is the one this start reserved
+    // (or the produced path the row now points at), never the
+    // pre-start target the resume was read from. The row read and
+    // the emit hold the registry lock the finish path flips and
+    // emits with, so the two cannot interleave out of order. The
+    // resumed marker tells the frontend this echo may flip a
+    // Paused or Failed row back to Downloading, which a
+    // fresh-start echo never may.
+    let _controls = lock_job_controls();
+    let (status, error, row_target_path) = link_started_echo(job_id);
     let _ = app.emit(
         "link-job-started",
         json!({
@@ -2799,7 +3907,10 @@ async fn resume_link_job(job_id: &str, app: tauri::AppHandle) -> Result<(), Stri
             "name": record.name,
             "url": record.url,
             "kind": kind,
-            "targetPath": record.target_path,
+            "status": status,
+            "error": error,
+            "resumed": true,
+            "targetPath": row_target_path.unwrap_or(started_target),
             "representationId": record.representation_id,
             "audioRepresentationId": record.audio_representation_id,
             "connections": record.connections,
@@ -2855,7 +3966,8 @@ async fn link_pairing_decision(id: String, allow: bool) -> Result<(), String> {
     let sender = pending_pairings()
         .lock()
         .map_err(|_| "Pairing is unavailable".to_string())?
-        .remove(&id);
+        .remove(&id)
+        .map(|prompt| prompt.sender);
     match sender {
         Some(sender) => sender
             .send(allow)
@@ -2913,8 +4025,332 @@ fn bring_main_window_forward(app: &tauri::AppHandle) {
     }
 }
 
+/// Closing the window used to kill running downloads and live
+/// recordings with no warning. Now closing the window (X,
+/// Alt+F4, taskbar close, Cmd+W) and quitting from the macOS
+/// app menu (Cmd+Q) ask first, but only while a transfer is
+/// actually active: starting, running, pausing or cancelling,
+/// or reporting its outcome. Browser-started jobs count too,
+/// since every start holds a registry entry. Queued, scheduled
+/// and paused jobs hold none and never block a close; a
+/// scheduled job fires on the next launch or OS wake, as
+/// before. There is no tray and no minimise-to-background:
+/// confirming closes exactly as before, declining leaves
+/// everything running untouched.
+///
+/// The macOS menu Quit item is a custom item routed here, not
+/// the predefined one from the default menu: the predefined
+/// item sends terminate: to NSApp, which exits without any
+/// Tauri event a warning could hold back. RunEvent::ExitRequested
+/// cannot warn either, since in the pinned runtime it only
+/// fires after the last window is already destroyed, or with
+/// the code app.exit was given. What still bypasses the
+/// warning on macOS is every other terminate: path: Quit from
+/// the Dock, logout and shutdown. Covering those needs an
+/// applicationShouldTerminate: delegate hook, which the pinned
+/// tao delegate does not implement and Tauri does not expose;
+/// it would take new platform dependencies and delegate
+/// surgery, so it is a known gap, not a covered path.
+///
+/// A start that lands while the warning dialog is up is not
+/// refused: the re-check after a confirm compares incarnations
+/// and asks again about any run that was not warned about,
+/// including the same job restarted under its old id. The
+/// decision itself is atomic with the registry: confirming, or
+/// finding nothing running, sets the closing flag under the
+/// registry lock in the same critical section as the snapshot,
+/// and note_starting and the browser slot claim check it under
+/// that lock, so a start after the decision is refused or
+/// queued instead of being killed unwarned. Declining clears
+/// the flag and starts work exactly as before.
+static CLOSE_CONFIRMED: AtomicBool = AtomicBool::new(false);
+static CLOSE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The custom macOS Quit menu item. The default menu keeps
+/// every other item exactly as Tauri builds it; only the
+/// predefined Quit item is swapped for this one, in place,
+/// with the same label and the same Cmd+Q accelerator.
+const QUIT_MENU_ID: &str = "thunderload-quit";
+
+/// Builds the app menu from Tauri's default and swaps the
+/// predefined Quit item for the custom one. Only installed on
+/// macOS, the one platform where Tauri installs a default menu
+/// at all; the function itself is compiled everywhere so a
+/// broken identifier fails the Windows and Linux builds too,
+/// not only the macOS one. If no Quit item is found the
+/// default menu is returned unchanged and the bypass stays,
+/// loudly in the log rather than silently.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(handle)?;
+    for item in menu.items()? {
+        let MenuItemKind::Submenu(submenu) = item else {
+            continue;
+        };
+        for (position, sub_item) in submenu.items()?.into_iter().enumerate() {
+            let MenuItemKind::Predefined(predefined) = sub_item else {
+                continue;
+            };
+            let text = predefined.text().unwrap_or_default();
+            if text == "Quit" || text == "&Quit" || text.starts_with("Quit ") {
+                submenu.remove_at(position)?;
+                let quit = MenuItem::with_id(
+                    handle,
+                    QUIT_MENU_ID,
+                    text,
+                    true,
+                    Some("CmdOrCtrl+Q"),
+                )?;
+                submenu.insert(&quit, position)?;
+                return Ok(menu);
+            }
+        }
+    }
+    eprintln!(
+        "ThunderLoad menu: no Quit item found in the default menu, \
+         Cmd+Q will close without the running-download warning"
+    );
+    Ok(menu)
+}
+
+/// Active runs split for the warning text, keyed by job id with
+/// the incarnation of each run. The caller holds the registry
+/// lock and the store is read inside it, the usual lock order.
+/// A job with no durable row yet (a start still claiming its
+/// channel) counts as a download, and so does every job when
+/// the store cannot be read: the warning still shows, only the
+/// wording is generic.
+fn active_jobs_for_close(
+    controls: &JobControls,
+) -> (HashMap<String, u64>, usize, usize) {
+    let runs = controls.active_incarnations();
+    let recordings = JOB_STORE
+        .get()
+        .and_then(lock_job_store)
+        .map(|store| {
+            runs.keys()
+                .filter(|id| store.get(id).map(|record| record.live).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0);
+    let downloads = runs.len() - recordings;
+    (runs, downloads, recordings)
+}
+
+fn close_warning_message(downloads: usize, recordings: usize) -> String {
+    fn counted(count: usize, singular: &str, plural: &str) -> String {
+        if count == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{count} {plural}")
+        }
+    }
+    let running = match (downloads, recordings) {
+        (0, _) => counted(recordings, "live recording is", "live recordings are"),
+        (_, 0) => counted(downloads, "download is", "downloads are"),
+        _ => format!(
+            "{} and {} are",
+            counted(downloads, "download", "downloads"),
+            counted(recordings, "live recording", "live recordings")
+        ),
+    };
+    let kept = match (downloads, recordings) {
+        (0, _) => "The part recorded so far is kept.",
+        (_, 0) => {
+            "Saved progress is kept, and downloads can be resumed when you reopen the app."
+        }
+        _ => {
+            "Saved download progress is kept for resume, and the part of each recording captured so far is kept."
+        }
+    };
+    let stopped = if downloads + recordings == 1 { "it" } else { "them" };
+    format!("{running} still running. Closing ThunderLoad will stop {stopped}. {kept}")
+}
+
+const CLOSE_ANYWAY_LABEL: &str = "Close anyway";
+const KEEP_RUNNING_LABEL: &str = "Keep running";
+
+fn show_close_dialog(app: &tauri::AppHandle, downloads: usize, recordings: usize) -> bool {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+    let mut builder = app
+        .dialog()
+        .message(close_warning_message(downloads, recordings))
+        .title("Close ThunderLoad?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            CLOSE_ANYWAY_LABEL.to_string(),
+            KEEP_RUNNING_LABEL.to_string(),
+        ));
+    if let Some(window) = app.get_webview_window("main") {
+        builder = builder.parent(&window);
+    }
+    // Only the explicit Close anyway button confirms. Keep
+    // running, Esc and closing the dialog itself all report as
+    // the cancel side and decline, which is the safe reading:
+    // nothing closes on an ambiguous answer.
+    matches!(
+        builder.blocking_show_with_result(),
+        MessageDialogResult::Custom(label) if label == CLOSE_ANYWAY_LABEL
+    )
+}
+
+fn confirm_close(app: &tauri::AppHandle) {
+    CLOSE_CONFIRMED.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+    app.exit(0);
+}
+
+/// Resets the dialog-open flag however the dialog thread ends,
+/// including a panic outside the dialog call itself: a stuck
+/// flag would hold back every later close behind a dialog that
+/// no longer exists.
+struct CloseDialogGuard;
+
+impl Drop for CloseDialogGuard {
+    fn drop(&mut self) {
+        CLOSE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The dialog loop, on its own thread because the blocking
+/// dialog must not run on the main thread. A panic in the
+/// dialog machinery fails open and closes: the user asked to
+/// close, and a warning that can never be shown must not trap
+/// them in the app. The closing flag is set before that close
+/// too, so starts racing it are refused, not killed unwarned.
+fn run_close_dialog(
+    app: tauri::AppHandle,
+    mut warned: HashMap<String, u64>,
+    mut downloads: usize,
+    mut recordings: usize,
+) {
+    let _guard = CloseDialogGuard;
+    loop {
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            show_close_dialog(&app, downloads, recordings)
+        }));
+        match answer {
+            Err(_) => {
+                lock_job_controls().begin_closing();
+                confirm_close(&app);
+                return;
+            }
+            Ok(false) => {
+                // Declined: starts are allowed again exactly as
+                // before the warning was asked.
+                lock_job_controls().cancel_closing();
+                return;
+            }
+            Ok(true) => {}
+        }
+        // Runs may have finished, started or restarted while
+        // the dialog was up. A finished run needs no new
+        // warning, but a run that was never warned about must
+        // not be killed silently, so ask again with the fresh
+        // count. Incarnations decide, not ids alone: the same
+        // job restarted under its old id is a new run. When
+        // every fresh run was warned about, the decision and
+        // the closing flag land in the same critical section
+        // as this snapshot, and the lock is released before
+        // closing because the flag, checked under the lock by
+        // every start, is the barrier from here on.
+        let fresh = {
+            let mut controls = lock_job_controls();
+            let (runs, fresh_downloads, fresh_recordings) =
+                active_jobs_for_close(&controls);
+            let all_warned = runs
+                .iter()
+                .all(|(id, incarnation)| warned.get(id) == Some(incarnation));
+            if all_warned {
+                controls.begin_closing();
+                None
+            } else {
+                Some((runs, fresh_downloads, fresh_recordings))
+            }
+        };
+        match fresh {
+            None => {
+                confirm_close(&app);
+                return;
+            }
+            Some((runs, fresh_downloads, fresh_recordings)) => {
+                warned = runs;
+                downloads = fresh_downloads;
+                recordings = fresh_recordings;
+            }
+        }
+    }
+}
+
+/// True when this close or quit must be held back for the
+/// warning. The window close handler and the macOS Quit menu
+/// item both ask through here, so they ask the same question.
+/// False means the close may proceed: nothing was running, a
+/// close was already decided, or the warning was already
+/// confirmed. The nothing-running decision sets the closing
+/// flag under the registry lock in the same critical section
+/// as the snapshot, so a start racing the exit is refused or
+/// queued instead of slipping in unwarned after the check.
+fn warn_before_close(app: &tauri::AppHandle) -> bool {
+    if CLOSE_CONFIRMED.load(Ordering::SeqCst) {
+        return false;
+    }
+    if CLOSE_DIALOG_OPEN.load(Ordering::SeqCst) {
+        // A second close attempt while the dialog is up neither
+        // stacks another dialog nor forces the close: an
+        // accidental double click on the X must not defeat the
+        // warning. Bring the window forward so the dialog that
+        // is already asking is the one the user sees.
+        bring_main_window_forward(app);
+        return true;
+    }
+    let (warned, downloads, recordings) = {
+        let mut controls = lock_job_controls();
+        if controls.is_closing() {
+            // A close is already decided and under way; there
+            // is nothing left to warn about.
+            return false;
+        }
+        let snapshot = active_jobs_for_close(&controls);
+        if snapshot.0.is_empty() {
+            controls.begin_closing();
+        }
+        snapshot
+    };
+    if warned.is_empty() {
+        return false;
+    }
+    if CLOSE_DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    // The quit may come from a hidden or minimised app (Cmd+Q
+    // after Hide); the warning must be seen, not parented to a
+    // window nobody can see.
+    bring_main_window_forward(app);
+    let dialog_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("thunderload-close-dialog".to_string())
+        .spawn(move || run_close_dialog(dialog_app, warned, downloads, recordings));
+    if spawned.is_err() {
+        // Same fail-open as a dialog panic: never trap the user,
+        // and refuse starts racing the close.
+        CLOSE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+        lock_job_controls().begin_closing();
+        confirm_close(app);
+    }
+    true
+}
+
 fn main() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         // One running instance. A second launch (scheduled wake,
@@ -2930,7 +4366,27 @@ fn main() {
             if protocol_launch_focuses(&argv) {
                 bring_main_window_forward(app);
             }
-        }))
+        }));
+    // macOS gets Tauri's default menu with the Quit item
+    // swapped for the custom one that asks before closing;
+    // other platforms keep having no menu bar, as before.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(|handle| app_menu(handle));
+    let app = builder
+        .on_menu_event(|app, event| {
+            if event.id() == QUIT_MENU_ID && !warn_before_close(app) {
+                confirm_close(app);
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if warn_before_close(window.app_handle()) {
+                        api.prevent_close();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             if let Ok(config_dir) = app.path().app_config_dir() {
                 if let Ok(value) = std::fs::read_to_string(config_dir.join("ffmpeg.path")) {
@@ -2939,6 +4395,11 @@ fn main() {
                 }
                 if let Ok(value) = std::fs::read_to_string(config_dir.join("speed-limit.bytes")) {
                     if let Ok(limit) = value.trim().parse::<u64>() { rate_limiter().set_limit(limit); }
+                }
+                if let Ok(value) = std::fs::read_to_string(config_dir.join("parallel-limit.count")) {
+                    if let Ok(limit) = value.trim().parse::<usize>() {
+                        if (1..=4).contains(&limit) { *lock_parallel_limit() = Some(limit); }
+                    }
                 }
             }
             // Open the durable job database in the app-data
@@ -2953,12 +4414,33 @@ fn main() {
             // instead of on every call.
             match app.path().app_data_dir() {
                 Ok(data_dir) => {
-                    let _ = std::fs::create_dir_all(&data_dir);
+                    if let Err(error) = std::fs::create_dir_all(&data_dir) {
+                        record_job_store_error(
+                            "open",
+                            &format!("the job history folder could not be created: {error}"),
+                        );
+                    }
                     let (mut store, note) = JobStore::load(&data_dir.join(store_file_name()), Duration::from_secs(5));
                     if let Some(note) = note {
                         eprintln!("ThunderLoad job store: {note}");
+                        record_job_store_error("load", &note);
                     }
-                    match store.mark_interrupted_on_startup() {
+                    // Startup recovery writes record their failures
+                    // the same way transfer writes do, so a store
+                    // that cannot save is visible from the first
+                    // poll instead of only on stderr. A recovery
+                    // save that reaches disk proves the store can
+                    // save again, so it clears a load or open
+                    // failure recorded above, but only behind the
+                    // first poll: the record is marked recovered
+                    // and held for that poll, then clears, even
+                    // when the first sync writes nothing because
+                    // it already knows every row.
+                    match note_job_store_saved(
+                        "mark_interrupted_on_startup",
+                        store.mark_interrupted_on_startup(),
+                        |count| *count > 0,
+                    ) {
                         Ok(0) => {}
                         Ok(count) => eprintln!("ThunderLoad job store: {count} interrupted download(s) recovered"),
                         Err(error) => eprintln!("ThunderLoad job store: could not mark interrupted jobs: {error}"),
@@ -2969,12 +4451,20 @@ fn main() {
                     // lose their schedule). Heals the gap where the app
                     // closed between an occurrence finishing and the
                     // frontend re-queueing it.
-                    match store.requeue_finished_recurring() {
-                        Ok(0) => {}
-                        Ok(count) => eprintln!("ThunderLoad job store: {count} recurring download(s) re-queued for their next run"),
+                    match note_job_store_saved(
+                        "requeue_finished_recurring",
+                        store.requeue_finished_recurring(),
+                        |(_, saved)| *saved,
+                    ) {
+                        Ok((0, _)) => {}
+                        Ok((count, _)) => eprintln!("ThunderLoad job store: {count} recurring download(s) re-queued for their next run"),
                         Err(error) => eprintln!("ThunderLoad job store: could not re-queue recurring jobs: {error}"),
                     }
-                    match store.import_orphans(&default_download_dir()) {
+                    match note_job_store_saved(
+                        "import_orphans",
+                        store.import_orphans(&default_download_dir()),
+                        |imported| !imported.is_empty(),
+                    ) {
                         Ok(imported) if !imported.is_empty() => {
                             eprintln!("ThunderLoad job store: imported {} orphaned checkpoint(s)", imported.len())
                         }
@@ -2983,9 +4473,17 @@ fn main() {
                     }
                     let _ = JOB_STORE.set(Mutex::new(store));
                 }
-                Err(error) => eprintln!(
-                    "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "ThunderLoad job store: app data directory unavailable, running without durable job history: {error}"
+                    );
+                    record_job_store_error(
+                        "open",
+                        &format!(
+                            "the app data directory is unavailable, so job history cannot be saved this run: {error}"
+                        ),
+                    );
+                }
             }
             // ThunderLink: the local server the browser extension
             // connects to directly (127.0.0.1 only, pairing token).
@@ -3028,26 +4526,36 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, get_link_status, revoke_link_browser, link_pairing_decision])
+        .invoke_handler(tauri::generate_handler![inspect_video_url, grab_page_media, crawl_site_media, start_download, pause_download, cancel_download, set_speed_limit, set_parallel_limit, schedule_app_wake, cancel_app_wake, advance_schedule, note_schedule_failure, requeue_recurring_job, start_hls_download, start_hls_live_download, download_subtitles, start_dash_download, inspect_ytdlp_url, start_ytdlp_download, get_ytdlp_tools_status, ensure_ytdlp_tool, check_ytdlp_update, update_deno, open_ytdlp_release_page, open_tools_folder, get_ffmpeg_path, set_ffmpeg_path, open_download_folder, save_extension_file, get_jobs, get_job_store_error, job_is_saved, sync_jobs, remove_job, cancel_queued_job, queue_resume, note_queued_start_failure, get_link_status, revoke_link_browser, link_pairing_decision, get_pending_pairings])
         .build(tauri::generate_context!())
         .expect("error while running ThunderLoad desktop app");
-    app.run(|_app_handle, _event| {
-        // macOS: protocol URLs arrive as an Opened
-        // event, not as a launch argument. Only the bare and
-        // open URLs bring the window forward; anything else is
-        // ignored, exactly as on Windows and Linux.
+    // No ExitRequested handler: in the pinned runtime that
+    // event only fires after the last window is destroyed, or
+    // carrying the code app.exit was given, so it can never
+    // hold a close back for the warning. The window close
+    // handler and the macOS Quit menu item are the warning
+    // paths; the Dock Quit and logout gap is noted with them.
+    app.run(|app_handle, event| {
+        // macOS: protocol URLs arrive as an Opened event, not
+        // as a launch argument. Only the bare and open URLs
+        // bring the window forward; anything else is ignored,
+        // exactly as on Windows and Linux.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Opened { urls } = _event {
+        if let tauri::RunEvent::Opened { urls } = event {
             if urls.iter().any(|url| is_open_protocol_url(url.as_str())) {
-                bring_main_window_forward(_app_handle);
+                bring_main_window_forward(app_handle);
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
     });
 }
 
 #[cfg(test)]
 mod protocol_tests {
-    use super::{is_open_protocol_url, is_protocol_url, protocol_launch_focuses};
+    use super::{
+        close_warning_message, is_open_protocol_url, is_protocol_url, protocol_launch_focuses,
+    };
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
@@ -3110,6 +4618,22 @@ mod protocol_tests {
             "thunderload://download?url=x",
             "thunderload://open"
         ])));
+    }
+
+    #[test]
+    fn close_warning_names_what_is_running() {
+        assert_eq!(
+            close_warning_message(1, 0),
+            "1 download is still running. Closing ThunderLoad will stop it. Saved progress is kept, and downloads can be resumed when you reopen the app."
+        );
+        assert_eq!(
+            close_warning_message(0, 2),
+            "2 live recordings are still running. Closing ThunderLoad will stop them. The part recorded so far is kept."
+        );
+        assert_eq!(
+            close_warning_message(2, 1),
+            "2 downloads and 1 live recording are still running. Closing ThunderLoad will stop them. Saved download progress is kept for resume, and the part of each recording captured so far is kept."
+        );
     }
 }
 
@@ -3252,9 +4776,10 @@ mod scheduler_tests {
 mod live_job_tests {
     use super::{
         cancel_may_delete_target, default_download_dir, finish_may_delete_target, job_completed,
-        job_store_completed, last_job_store_error, mark_job_completed, note_job_store,
-        sync_job_to_record, with_job_store, JobKind, JobRecord, JobState, JobStore, SyncJob,
-        JOB_STORE, Mutex,
+        job_store_completed, job_store_error, lock_job_store, mark_job_completed, note_job_store,
+        note_job_store_saved, record_job_store_error, sync_job_to_record,
+        take_job_store_error_for_poll, with_job_store, JobKind, JobRecord, JobState, JobStore,
+        JobStoreErrorState, SyncJob, JOB_STORE, Mutex,
     };
     use serde_json::json;
 
@@ -3360,6 +4885,7 @@ mod live_job_tests {
             target_path: Some("/tmp/live.ts".to_string()),
             created_at: 1,
             scheduled_at: None,
+            queued_due_at: None,
             representation_id: None,
             audio_representation_id: None,
             detail: "Paused · partial recording kept".to_string(),
@@ -3388,6 +4914,7 @@ mod live_job_tests {
             target_path: Some("/tmp/video.mp4".to_string()),
             created_at: 1,
             scheduled_at: None,
+            queued_due_at: None,
             representation_id: None,
             audio_representation_id: None,
             detail: "Paused".to_string(),
@@ -3403,31 +4930,65 @@ mod live_job_tests {
             !sync_job_to_record(vod).live,
             "a VOD row must not come back live"
         );
+        // A queued resume the store does not know yet keeps its
+        // due-now marker through the sync insert; a paused row
+        // never carries one.
+        let queued_resume = SyncJob {
+            id: "resume-1".to_string(),
+            name: "file.zip".to_string(),
+            url: "https://example.test/file.zip".to_string(),
+            kind: "direct".to_string(),
+            status: "Queued".to_string(),
+            downloaded: 10,
+            total: None,
+            percent: None,
+            target_path: Some("/tmp/file.zip".to_string()),
+            created_at: 1,
+            scheduled_at: Some(9_999_999_999_999),
+            queued_due_at: Some(1_700_000_000_000),
+            representation_id: None,
+            audio_representation_id: None,
+            detail: "Resume queued from saved checkpoint".to_string(),
+            error: None,
+            live: false,
+            connections: Some(4),
+            recurrence: Some("daily".to_string()),
+            recurrence_weekday: None,
+            recurrence_end_ms: None,
+            recurrence_max_retries: None,
+        };
+        let record = sync_job_to_record(queued_resume);
+        assert_eq!(record.queued_due_at_ms, Some(1_700_000_000_000));
+        assert!(record.is_due_queued(1_700_000_000_000));
     }
 
     #[test]
     fn job_store_failures_are_recorded_not_swallowed() {
-        // No failure has been recorded yet: a successful write records nothing.
+        // The error record is process-wide, so this test owns it
+        // start to finish and resets it between scenarios instead
+        // of racing another test over the same state.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
         assert!(
-            last_job_store_error().lock().unwrap().is_none(),
+            job_store_error().lock().unwrap().current.is_none(),
             "no job-store write has run yet, so no failure can be recorded"
         );
-        let _ = note_job_store("upsert", Ok(()));
+        let _ = note_job_store("upsert", Ok(true));
         assert!(
-            last_job_store_error().lock().unwrap().is_none(),
+            job_store_error().lock().unwrap().current.is_none(),
             "a successful write must not record a failure"
         );
-        // A failed write is recorded with its operation and error...
+        // A failed write is recorded with its operation and error.
         let _ = note_job_store(
             "upsert",
-            Err::<(), std::io::Error>(std::io::Error::new(
+            Err::<bool, std::io::Error>(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "denied",
             )),
         );
-        let recorded = last_job_store_error()
+        let recorded = job_store_error()
             .lock()
             .unwrap()
+            .current
             .clone()
             .expect("a failed write must be recorded");
         assert_eq!(recorded.operation, "upsert");
@@ -3437,14 +4998,174 @@ mod live_job_tests {
             recorded.message
         );
         assert!(recorded.at_ms > 0, "the record must carry a timestamp");
-        // ...and a later success does not clear it: the last failure stays
-        // visible until a newer failure replaces it.
-        let _ = note_job_store("remove", Ok(true));
-        assert_eq!(
-            last_job_store_error().lock().unwrap().as_ref().unwrap().operation,
+        assert!(!recorded.recovered, "a fresh failure is not recovered");
+        // The same failure again is a repeat, not a new problem:
+        // the first record stands, timestamp included, so a store
+        // failing on every progress save cannot spam the warning.
+        job_store_error().lock().unwrap().current.as_mut().unwrap().at_ms = 1;
+        let _ = note_job_store(
             "upsert",
-            "a success must not clear the last recorded failure"
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
         );
+        assert_eq!(
+            job_store_error().lock().unwrap().current.as_ref().unwrap().at_ms,
+            1,
+            "a repeat of the same failure must keep the first record"
+        );
+        // A different failure is a new problem and replaces it.
+        let _ = note_job_store(
+            "note_progress",
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            )),
+        );
+        let recorded = job_store_error().lock().unwrap().current.clone().unwrap();
+        assert_eq!(recorded.operation, "note_progress");
+        assert!(recorded.message.contains("disk full"));
+        assert!(recorded.at_ms > 1, "a new failure carries its own timestamp");
+        // A call that saved nothing proves nothing: a throttled
+        // progress report or an unchanged row leaves the warning up.
+        let _ = note_job_store("note_progress", Ok(false));
+        assert!(
+            job_store_error().lock().unwrap().current.is_some(),
+            "a write that reached no disk must not clear the failure"
+        );
+        // A save that reaches disk before the first poll marks the
+        // failure recovered and holds it for that poll instead of
+        // clearing it unseen. The first poll returns it, the next
+        // reads clean with no write in between.
+        let _ = note_job_store("note_progress", Ok(true));
+        let first_poll = take_job_store_error_for_poll()
+            .expect("the first poll must still see the recovered failure");
+        assert_eq!(first_poll.operation, "note_progress");
+        assert!(first_poll.recovered, "a proven save marks the failure recovered");
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "the recovered failure clears behind the first poll"
+        );
+        // Startup order: a load failure, then recovery writes. A
+        // count of zero and an empty import saved nothing and prove
+        // nothing. A non-zero count proves a save and marks the
+        // load failure recovered, held for the first poll. A
+        // schedule no-op after that changes nothing, and a schedule
+        // save keeps it held. The first poll sees the load failure
+        // as recovered, and the second reads clean even though the
+        // first sync may write nothing at all.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let _ = note_job_store_saved(
+            "mark_interrupted_on_startup",
+            Ok::<usize, std::io::Error>(0),
+            |count| *count > 0,
+        );
+        let _ = note_job_store_saved(
+            "import_orphans",
+            Ok::<Vec<JobRecord>, std::io::Error>(Vec::new()),
+            |imported| !imported.is_empty(),
+        );
+        assert!(
+            !job_store_error().lock().unwrap().current.as_ref().unwrap().recovered,
+            "startup calls that saved nothing must not mark the load failure recovered"
+        );
+        let _ = note_job_store_saved(
+            "mark_interrupted_on_startup",
+            Ok::<usize, std::io::Error>(2),
+            |count| *count > 0,
+        );
+        let _ = note_job_store_saved(
+            "advance_schedule",
+            Ok::<(Option<u64>, bool), std::io::Error>((Some(123), false)),
+            |(_, saved)| *saved,
+        );
+        let _ = note_job_store_saved(
+            "requeue_finished_recurring",
+            Ok::<(usize, bool), std::io::Error>((0, true)),
+            |(_, saved)| *saved,
+        );
+        let first_poll = take_job_store_error_for_poll()
+            .expect("the first poll must see the startup load failure");
+        assert_eq!(first_poll.operation, "load");
+        assert!(
+            first_poll.recovered,
+            "a startup recovery save marks the load failure recovered"
+        );
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "no further write is needed for the recovered banner to clear"
+        );
+        // After the first poll, a schedule save clears a failure at
+        // once, and a schedule no-op leaves one standing: success
+        // alone is not proof, only the saved flag is.
+        let _ = note_job_store(
+            "upsert",
+            Err::<bool, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied again",
+            )),
+        );
+        let _ = note_job_store_saved(
+            "note_schedule_failure",
+            Ok::<(Option<u64>, bool), std::io::Error>((None, false)),
+            |(_, saved)| *saved,
+        );
+        assert!(
+            take_job_store_error_for_poll().is_some(),
+            "a schedule call that saved nothing must not clear the failure"
+        );
+        let _ = note_job_store_saved(
+            "requeue_recurring",
+            Ok::<(Option<u64>, bool), std::io::Error>((None, true)),
+            |(_, saved)| *saved,
+        );
+        assert!(
+            take_job_store_error_for_poll().is_none(),
+            "a schedule save that reached disk clears the failure"
+        );
+        // The same failure landing again after a recovery is a new
+        // problem: it replaces the recovered record and is not
+        // cleared behind the next poll.
+        *job_store_error().lock().unwrap() = JobStoreErrorState::default();
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let _ = note_job_store("upsert", Ok(true));
+        record_job_store_error("load", "job store was corrupt and started empty");
+        let first_poll = take_job_store_error_for_poll().expect("the new failure must show");
+        assert!(!first_poll.recovered, "a failure after recovery is not recovered");
+        assert!(
+            take_job_store_error_for_poll().is_some(),
+            "a fresh failure must not clear behind the poll"
+        );
+        let _ = note_job_store("upsert", Ok(true));
+        assert!(take_job_store_error_for_poll().is_none());
+        // A poisoned store lock is recorded by the shared helper,
+        // whichever site trips over it, instead of failing silent.
+        let poison_dir = std::env::temp_dir().join(format!(
+            "thunderload-jobstore-poison-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&poison_dir);
+        std::fs::create_dir_all(&poison_dir).unwrap();
+        let (poison_store, _note) = JobStore::load(
+            &poison_dir.join("jobs.json"),
+            std::time::Duration::from_secs(0),
+        );
+        let poisoned = Mutex::new(poison_store);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the job store lock for the test");
+        }));
+        assert!(
+            lock_job_store(&poisoned).is_none(),
+            "a poisoned lock hands out no guard"
+        );
+        let recorded = take_job_store_error_for_poll()
+            .expect("a poisoned lock must be recorded for the frontend");
+        assert_eq!(recorded.operation, "lock");
+        assert!(!recorded.recovered);
+        let _ = std::fs::remove_dir_all(&poison_dir);
         // A real failing store, driven through `with_job_store` the way the
         // download paths drive it: `jobs.json` under a path whose parent is
         // a file, so every save fails and the error used to die in `let _ =`.
@@ -3470,9 +5191,10 @@ mod live_job_tests {
                 )),
             );
         });
-        let recorded = last_job_store_error()
+        let recorded = job_store_error()
             .lock()
             .unwrap()
+            .current
             .clone()
             .expect("a failing store write through with_job_store must be recorded");
         assert_eq!(recorded.operation, "start_job");
@@ -3483,4 +5205,90 @@ mod live_job_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+}
+
+#[cfg(test)]
+mod pairing_prompt_tests {
+    use super::{
+        pairing_prompt_views, JobKind, JobRecord, JobRecordView, PendingPairing,
+    };
+    use std::collections::HashMap;
+    use tokio::sync::oneshot;
+
+    fn prompt(
+        browser: &str,
+        sequence: u64,
+    ) -> (PendingPairing, oneshot::Receiver<bool>) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            PendingPairing {
+                sender,
+                browser: browser.to_string(),
+                extension_version: "1.2.3".to_string(),
+                sequence,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn waiting_prompts_pull_in_arrival_order_with_labels() {
+        // Two prompts waiting at once both survive the pull, the
+        // earlier one first, so neither overwrites the other.
+        let (second, _second_rx) = prompt("Firefox", 7);
+        let (first, _first_rx) = prompt("Chrome", 3);
+        let mut pending = HashMap::new();
+        pending.insert("prompt-b".to_string(), second);
+        pending.insert("prompt-a".to_string(), first);
+        let views = pairing_prompt_views(&pending);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].id, "prompt-a");
+        assert_eq!(views[0].browser, "Chrome");
+        assert_eq!(views[0].extension_version, "1.2.3");
+        assert_eq!(views[1].id, "prompt-b");
+        assert_eq!(views[1].browser, "Firefox");
+    }
+
+    #[test]
+    fn answered_or_expired_prompts_leave_the_pull() {
+        // Answering takes the sender out of the registry, and the
+        // guard removes an expired prompt the same way; either
+        // way a later pull must not offer it again, and the other
+        // waiting prompt is untouched.
+        let (answered, mut answered_rx) = prompt("Chrome", 0);
+        let (waiting, _waiting_rx) = prompt("Firefox", 1);
+        let mut pending = HashMap::new();
+        pending.insert("prompt-a".to_string(), answered);
+        pending.insert("prompt-b".to_string(), waiting);
+        let sender = pending
+            .remove("prompt-a")
+            .map(|prompt| prompt.sender)
+            .expect("prompt-a is waiting");
+        sender.send(true).expect("receiver still waiting");
+        assert_eq!(answered_rx.try_recv(), Ok(true));
+        let views = pairing_prompt_views(&pending);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, "prompt-b");
+        pending.remove("prompt-b");
+        assert!(pairing_prompt_views(&pending).is_empty());
+    }
+
+    #[test]
+    fn job_view_carries_the_active_flag_beside_the_row() {
+        // The frontend reads the row fields and the flag from one
+        // flat object, and the stripped session stays stripped.
+        let record = JobRecord::new_desktop(
+            "job-1",
+            "file.zip",
+            "https://example.com/file.zip",
+            JobKind::Direct,
+            None,
+        );
+        let view = JobRecordView { record, active: true };
+        let json = serde_json::to_value(&view).expect("view serializes");
+        assert_eq!(json["id"], "job-1");
+        assert_eq!(json["state"], "Downloading");
+        assert_eq!(json["active"], true);
+        assert!(json.get("session").is_none());
+    }
 }

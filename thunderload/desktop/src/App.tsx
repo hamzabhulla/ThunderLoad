@@ -25,12 +25,56 @@ type Progress = { downloaded: number; total?: number; percent?: number; segments
 // starts; absent means the backend default (3).
 type RecurrenceKind = "daily" | "weekly";
 type ScheduleRecurrence = { kind: RecurrenceKind; weekday?: number; endMs?: number; maxRetries?: number };
-type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
-type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
+type Item = { id: string; name: string; url: string; kind: Kind; status: Status; percent: number; downloaded: number; total?: number; detail: string; error?: string; createdAt: number; targetPath?: string; scheduledAt?: number; queuedDueAt?: number; representationId?: string; audioRepresentationId?: string; segmentsDone?: number; segmentsTotal?: number; live?: boolean; connections?: number; recurrence?: RecurrenceKind; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number };
+type StoredJob = { id: string; name: string; url: string; kind: string; origin: string; state: string; downloaded: number; total?: number; percent?: number; segmentsDone?: number; segmentsTotal?: number; targetPath?: string; checkpointPath?: string; representationId?: string; audioRepresentationId?: string; scheduledAtMs?: number; queuedDueAtMs?: number; detail: string; error?: string; createdAtMs: number; updatedAtMs: number; live?: boolean; connections?: number; recurrence?: string; recurrenceWeekday?: number; recurrenceEndMs?: number; recurrenceMaxRetries?: number; recurrenceRetries?: number; active?: boolean };
 type SyncJobsResult = { added: number; failed: string[] };
+// The backend's current job-store failure (get_job_store_error):
+// set while saves are failing, cleared by the first save that
+// reaches disk again. A failure that save already fixed before
+// the first poll, a startup load failure above all, comes back
+// once with recovered set and clears behind that poll. Null
+// means history is being saved.
+type JobStoreError = { operation: string; message: string; atMs: number; recovered: boolean };
+// Plain words for the store operation that failed, so the warning
+// says what was being saved when it broke. Unknown operations
+// fall back to their backend name.
+const JOB_STORE_OPERATION_LABELS: Record<string, string> = {
+  open: "opening the job history",
+  load: "reading the job history at startup",
+  lock: "opening the job history",
+  upsert: "saving a job",
+  start_job: "saving a starting job",
+  update_state: "saving a download state change",
+  note_progress: "saving download progress",
+  refresh_segments: "saving segment progress",
+  remove: "removing a job from the history",
+  queue_resume: "saving a queued resume",
+  fail_queued_due: "saving a failed start",
+  advance_schedule: "saving the next scheduled run",
+  note_schedule_failure: "saving a failed scheduled start",
+  requeue_recurring: "saving the next scheduled run",
+  mark_interrupted_on_startup: "saving interrupted downloads at startup",
+  requeue_finished_recurring: "saving scheduled downloads at startup",
+  import_orphans: "saving recovered downloads at startup"
+};
+function jobStoreErrorText(error: JobStoreError): string {
+  const label = JOB_STORE_OPERATION_LABELS[error.operation] || error.operation;
+  if (error.recovered) {
+    return "Job history hit a problem at startup (" + label + " failed: " + error.message + "). "
+      + "Saving has recovered since, so new progress will be saved, but history from before "
+      + "the problem may be missing. This warning clears itself.";
+  }
+  return "Job history is not being saved (" + label + " failed: " + error.message + "). "
+    + "Downloads keep running, but their progress and state may not survive a restart "
+    + "until a save succeeds. A row marked not saved is a single job the history refused; "
+    + "this warning is the history itself.";
+}
 // ThunderLink: the local server the extension connects to directly.
 type PairedBrowser = { id: string; browser: string; extensionVersion: string; pairedAtMs: number; lastSeenMs: number };
 type LinkStatus = { listening: boolean; port: number; error?: string | null; pairedBrowsers: PairedBrowser[] };
+// One pairing prompt waiting for Allow or Deny. Several can wait
+// at once; the dialog answers them in arrival order.
+type LinkPairing = { id: string; browser: string; extensionVersion: string };
 
 const HISTORY_KEY = "thunderload.history.v2";
 // The v2 history key was never a user choice: the v1 control was
@@ -156,13 +200,27 @@ function storedJobToItem(row: StoredJob): Item {
   // mirrors readItems' mapping exactly, including the Queued case:
   // a live Queued row WITH a target is a resume-queued recording
   // from an older version; a live Queued row WITHOUT one is a schedule
-  // that never started, and stays Queued. "Pausing" is in the list
+  // that never started, and stays Queued. The one exception is a
+  // row a task in this session still owns (active, below): that
+  // download is running, not left over. "Pausing" is in the list
   // even though the durable JobState enum has no such variant
   // (sync maps it to Queued/Interrupted) — a row carrying it must
   // still recover like Downloading, never fall through to "Failed".
   let status = rawStatus;
   let detail = row.detail || "";
-  if (row.live && row.targetPath && (rawStatus === "Downloading" || rawStatus === "Pausing" || rawStatus === "Queued")) {
+  if (row.active && (rawStatus === "Downloading" || rawStatus === "Pausing" || rawStatus === "Queued")) {
+    // A task in this session owns the job: the link server starts
+    // before the webview, so a browser download can already be
+    // running when the frontend first reads the store. It is not
+    // a leftover from a closed app, and the recovery mapping
+    // below must not queue it beside the running transfer. A
+    // Queued row with an owner is a start the backend has claimed
+    // but not recorded yet, so it counts as downloading too.
+    status = "Downloading";
+    if (!detail || detail.startsWith("Waiting for")) {
+      detail = row.origin === "browser" ? "Downloading from browser" : "Downloading";
+    }
+  } else if (row.live && row.targetPath && (rawStatus === "Downloading" || rawStatus === "Pausing" || rawStatus === "Queued")) {
     status = "Paused";
     detail = "Paused · partial recording kept";
   } else if (rawStatus === "Downloading" || rawStatus === "Pausing") {
@@ -178,15 +236,23 @@ function storedJobToItem(row: StoredJob): Item {
   // percent saved by an older build round-trips through JSON as
   // null — treat a null/non-finite stored percent as unknown and fall
   // back to the downloaded/total ratio, or 0.
+  if (status === "Completed" && !detail && row.targetPath) detail = "Saved · " + row.targetPath;
+  if (status === "Queued" && !detail) detail = typeof row.queuedDueAtMs === "number" ? "Waiting for a free slot" : "Waiting in queue";
   const storedPercent = row.percent;
-  const percent = typeof storedPercent === "number" && Number.isFinite(storedPercent)
-    ? Math.max(0, Math.min(100, storedPercent))
-    : row.total ? Math.max(0, Math.min(100, Math.round(row.downloaded / row.total * 100))) : 0;
+  const percent = status === "Completed" ? 100
+    : typeof storedPercent === "number" && Number.isFinite(storedPercent)
+      ? Math.max(0, Math.min(100, storedPercent))
+      : row.total ? Math.max(0, Math.min(100, Math.round(row.downloaded / row.total * 100))) : 0;
   return {
     id: row.id, name: row.name || nameFromUrl(row.url), url: row.url, kind, status, percent,
     downloaded: row.downloaded, total: row.total, detail,
     error: row.error, createdAt: row.createdAtMs, targetPath: row.targetPath,
-    scheduledAt: row.scheduledAtMs, representationId: row.representationId,
+    scheduledAt: row.scheduledAtMs,
+    // The due-now marker only rides on a queued row: a resume
+    // waiting for a slot, or an occurrence whose schedule already
+    // advanced. Any other state has left the queue.
+    queuedDueAt: status === "Queued" && typeof row.queuedDueAtMs === "number" ? row.queuedDueAtMs : undefined,
+    representationId: row.representationId,
     audioRepresentationId: row.audioRepresentationId,
     segmentsDone: row.segmentsDone, segmentsTotal: row.segmentsTotal,
     // Restore the live flag, or a live row re-seeded from the durable
@@ -212,7 +278,7 @@ function itemToSyncJob(item: Item) {
     id: item.id, name: item.name, url: item.url, kind: item.kind, status: item.status,
     downloaded: item.downloaded, total: item.total ?? null, percent: item.percent,
     targetPath: item.targetPath ?? null, createdAt: item.createdAt,
-    scheduledAt: item.scheduledAt ?? null, representationId: item.representationId ?? null,
+    scheduledAt: item.scheduledAt ?? null, queuedDueAt: item.queuedDueAt ?? null, representationId: item.representationId ?? null,
     audioRepresentationId: item.audioRepresentationId ?? null, detail: item.detail,
     error: item.error ?? null,
     // Carry the live flag when syncing to the durable store, or a live
@@ -274,20 +340,257 @@ function fileTypeOf(item: Item): FileType {
   return "other";
 }
 
-// A schedule only means something while the job has not started yet: a
-// job with a checkpoint (targetPath) or any status other than Queued
-// already fired its schedule, so a stale scheduledAt — written before
-// this fix — must not bring it back onto the Scheduler page.
+// A one-shot schedule only means something while the job has not
+// started yet: a job with a checkpoint (targetPath) or any status
+// other than Queued already fired it, so a stale scheduledAt must
+// not bring it back onto the Scheduler page. A recurring series is
+// different: its scheduledAt is the armed next run, not the
+// occurrence that already fired.
 function forgetStaleSchedule(item: Item): Item {
   if (item.scheduledAt === undefined) return item;
-  // A recurring series keeps its next run while it is still
-  // waiting (Queued) or paused — the schedule belongs to the series,
-  // not to the occurrence that already fired. A paused series only
-  // fires again once the user resumes it; a Queued one with a
-  // checkpoint resumes that partial at the next run.
-  if (item.recurrence && (item.status === "Queued" || item.status === "Paused")) return item;
+  // A due-now queued resume bypasses a one-shot schedule, but a
+  // recurring series keeps its armed next run beside the marker.
+  if (item.queuedDueAt !== undefined && item.status === "Queued" && !item.recurrence) {
+    return { ...item, scheduledAt: undefined };
+  }
+  // The series keeps its next run while it is waiting (Queued),
+  // paused, or still downloading the current occurrence. The
+  // downloading case is the one a pre-listener browser start
+  // lands in: the row arrives already running with the next run
+  // armed, and the complete and error handlers need that armed
+  // time to re-queue the series, so stripping it here stalled
+  // the series for the rest of the session. Keeping it cannot
+  // double-fire: the dispatcher only starts Queued rows, and
+  // the Scheduler page and its badge already show a downloading
+  // series with its next run in a normal session, where the
+  // dispatcher arms that run before the occurrence starts. A
+  // paused series only fires again once the user resumes it; a
+  // Queued one with a checkpoint resumes that partial at the
+  // next run.
+  if (item.recurrence
+    && (item.status === "Queued" || item.status === "Paused"
+      || item.status === "Downloading" || item.status === "Pausing")) return item;
   if (item.status === "Queued" && !item.targetPath) return item;
   return { ...item, scheduledAt: undefined };
+}
+
+// A stored row that finished while still carrying an armed next
+// run: its occurrence ended before the frontend could re-queue
+// the series (the finish event fired before the listeners were
+// up, or the row was never in the table). The startup heal in
+// the backend only runs at launch, so a finish in that gap
+// needs the same re-queue from the seed and reconcile pulls.
+function finishedRecurringArmed(row: StoredJob): boolean {
+  return (row.state === "Completed" || row.state === "Failed")
+    && (row.recurrence === "daily" || row.recurrence === "weekly")
+    && typeof row.scheduledAtMs === "number";
+}
+
+// Apply the backend answer for a finished recurring row. A next
+// run sends the row back to the queue for it, mirroring the
+// complete and error handlers: a completed occurrence starts
+// fresh and drops its target, a failed one keeps its checkpoint
+// so the next run resumes the partial. No next run means the
+// series ended, so the row rests in its terminal state with the
+// schedule cleared. Anything else is left alone: a row already
+// queued, downloading again, or cancelled since the pull is
+// newer than the answer, and a duplicate answer for a row the
+// first one already re-queued must not clear its series.
+function applyRecurringRequeue(item: Item, next: number | null): Item {
+  if (!item.recurrence || (item.status !== "Completed" && item.status !== "Failed")) return item;
+  if (!next) {
+    return {
+      ...item, scheduledAt: undefined, queuedDueAt: undefined,
+      recurrence: undefined, recurrenceWeekday: undefined,
+      recurrenceEndMs: undefined, recurrenceMaxRetries: undefined,
+      recurrenceRetries: undefined
+    };
+  }
+  const failed = item.status === "Failed";
+  return {
+    ...item, status: "Queued", percent: 0, downloaded: 0,
+    targetPath: failed ? item.targetPath : undefined,
+    segmentsDone: undefined, segmentsTotal: undefined,
+    scheduledAt: next, queuedDueAt: undefined,
+    detail: failed
+      ? "Transfer failed · next run " + new Date(next).toLocaleString()
+      : "Next run " + new Date(next).toLocaleString(),
+    error: failed ? item.error : undefined
+  };
+}
+
+// A local row created from a link event carries no schedule
+// fields, so a finished series can rest in the table with its
+// recurrence only in the stored row. Adopt the stored schedule
+// fields before applying a re-queue answer, or the answer is
+// dropped and its wake is never registered. A row that already
+// knows its series is left as it is.
+function withStoredRecurrence(item: Item, row: StoredJob): Item {
+  if (item.recurrence || (row.recurrence !== "daily" && row.recurrence !== "weekly")) return item;
+  return {
+    ...item,
+    recurrence: row.recurrence,
+    recurrenceWeekday: typeof row.recurrenceWeekday === "number" && row.recurrenceWeekday >= 0 && row.recurrenceWeekday <= 6 ? row.recurrenceWeekday : undefined,
+    recurrenceEndMs: typeof row.recurrenceEndMs === "number" && Number.isFinite(row.recurrenceEndMs) ? row.recurrenceEndMs : undefined,
+    recurrenceMaxRetries: typeof row.recurrenceMaxRetries === "number" && row.recurrenceMaxRetries >= 1 ? row.recurrenceMaxRetries : undefined,
+    recurrenceRetries: typeof row.recurrenceRetries === "number" && row.recurrenceRetries >= 0 ? row.recurrenceRetries : undefined,
+    scheduledAt: typeof row.scheduledAtMs === "number" ? row.scheduledAtMs : item.scheduledAt
+  };
+}
+
+// Whether a row has moved since startup. The get_jobs snapshot is
+// taken when the seed effect runs, so it can predate a resume the
+// user queued, a cancel, or a browser job event that landed while
+// the seed was in flight. Those local rows are newer than the
+// snapshot and must win the seed merge: overwriting a queued resume
+// with the snapshot's Paused row would leave the durable due marker
+// holding a slot for a row the dispatcher never starts, and
+// overwriting a cancelled or finished row would resurrect it. A row
+// identical to its startup state is untouched, so the stored row
+// still wins for it, and a row with no startup state was created
+// this session, so it is newer by construction.
+function changedSinceStartup(local: Item, initial: Item | undefined): boolean {
+  if (!initial) return true;
+  const fields: Array<keyof Item> = ["name", "url", "kind", "status", "percent", "downloaded", "total", "detail", "error", "createdAt", "targetPath", "scheduledAt", "queuedDueAt", "representationId", "audioRepresentationId", "segmentsDone", "segmentsTotal", "live", "connections", "recurrence", "recurrenceWeekday", "recurrenceEndMs", "recurrenceMaxRetries", "recurrenceRetries"];
+  return fields.some((field) => local[field] !== initial[field]);
+}
+
+// Merge a get_pending_pairings pull into the prompt queue. The
+// pull is the recovery path for a prompt whose event fired before
+// the frontend was listening, so pulled prompts lead, in backend
+// arrival order. A prompt only the frontend knows arrived by
+// event while the pull was in flight and stays; one it has known
+// since before the pull started and the backend no longer lists
+// has ended (answered, or timed out with its dismissed event
+// lost the same way), so it leaves instead of being offered
+// again. Answered and dismissed ids never come back either way.
+function mergePairingPrompts(
+  current: LinkPairing[],
+  pulled: LinkPairing[],
+  dismissed: Set<string>,
+  seenSeq: Map<string, number>,
+  pullSeq: number
+): LinkPairing[] {
+  const merged = pulled.filter((prompt) => !dismissed.has(prompt.id));
+  const pulledIds = new Set(merged.map((prompt) => prompt.id));
+  for (const prompt of current) {
+    if (pulledIds.has(prompt.id) || dismissed.has(prompt.id)) continue;
+    if ((seenSeq.get(prompt.id) ?? 0) > pullSeq) merged.push(prompt);
+  }
+  return merged;
+}
+
+// Whether a stored row should replace the local row wholesale
+// during a reconcile. Only state changes the frontend can have
+// missed count: a browser start, queued resume or finish whose
+// event fired before the listeners were up. Same-status rows keep
+// the local copy, whose progress and detail are fresher than the
+// store. A finished local row only moves for a recurring series
+// already re-queued for a future run, and a downloading row only
+// queues again the same way, so a stale snapshot can never
+// resurrect or re-queue a settled job.
+function storedJobReplacesLocal(local: Item, stored: Item): boolean {
+  if (local.status === stored.status) return false;
+  if (local.status === "Completed" || local.status === "Cancelled") {
+    return stored.status === "Queued" && Boolean(stored.recurrence)
+      && stored.queuedDueAt === undefined
+      && stored.scheduledAt !== undefined && stored.scheduledAt > Date.now();
+  }
+  if (stored.status === "Downloading") {
+    return ["Queued", "Paused", "Failed", "Interrupted"].includes(local.status);
+  }
+  if (stored.status === "Queued") {
+    if (["Paused", "Failed", "Interrupted"].includes(local.status)) return true;
+    return local.status === "Downloading" && Boolean(stored.recurrence);
+  }
+  return ["Queued", "Downloading", "Pausing", "Cancelling", "Paused", "Failed", "Interrupted"].includes(local.status);
+}
+
+// Reconcile the queue table against the durable store. Rows the
+// frontend has never seen are added, which is how a browser job
+// started or queued before the listeners were up gets its row,
+// counts against the parallel limit, and reaches the dispatcher
+// in this session instead of waiting for a restart. Existing rows
+// only move on the missed-state changes above, plus same-status
+// repairs: a queued row adopts the due-now marker it missed,
+// without which a queued resume behind a future schedule would
+// never dispatch, a downloading row adopts a target it missed,
+// without which Cancel has no file to act on, and a waiting,
+// paused or downloading row adopts the recurring schedule it
+// missed, without which a queued series would fire at once
+// instead of at its armed run and a downloading one would rest
+// finished instead of re-queueing. A row that
+// changed locally while the pull was in flight (its object is no
+// longer the one the pull started from), or has a start, resume
+// or cancel in flight, is left alone and reported as skipped so
+// the caller pulls again once it settles; the local change is
+// newer than the snapshot. Local rows the store does not know
+// are kept, and rows removed this session never return.
+function reconcileStoredJobs(
+  current: Item[],
+  rows: StoredJob[],
+  options: {
+    removedIds: Set<string>;
+    rowsAtPullStart: Map<string, Item>;
+    busyIds: Set<string>;
+  }
+): { items: Item[]; skipped: boolean } {
+  const settled = (item: Item): Item => item.status === "Cancelled" && !item.live
+    ? { ...item, percent: 0, downloaded: 0, targetPath: undefined, queuedDueAt: undefined }
+    : item.status === "Completed" ? { ...item, queuedDueAt: undefined } : item;
+  const storedById = new Map(rows.map((row) => [row.id, forgetStaleSchedule(storedJobToItem(row))]));
+  let skipped = false;
+  const items = current.map((local) => {
+    const stored = storedById.get(local.id);
+    if (!stored) return local;
+    storedById.delete(local.id);
+    const replaces = storedJobReplacesLocal(local, stored);
+    const dueMarker = !replaces && local.status === "Queued" && stored.status === "Queued"
+      && local.queuedDueAt === undefined && stored.queuedDueAt !== undefined;
+    const targetFill = !replaces && local.status === "Downloading" && stored.status === "Downloading"
+      && !local.targetPath && Boolean(stored.targetPath);
+    // A row the link event created carries no schedule fields, so
+    // a recurring series can sit in the table with its armed run
+    // only in the store. Adopt it while the row still waits,
+    // pauses or downloads; the busy and changed-row guard below
+    // keeps a schedule the user just cancelled from coming back.
+    const scheduleFill = !replaces && local.status === stored.status
+      && (local.status === "Queued" || local.status === "Paused" || local.status === "Downloading")
+      && local.scheduledAt === undefined
+      && stored.recurrence !== undefined && stored.scheduledAt !== undefined;
+    if (!replaces && !dueMarker && !targetFill && !scheduleFill) return local;
+    if (options.busyIds.has(local.id)
+      || options.rowsAtPullStart.get(local.id) !== local) {
+      skipped = true;
+      return local;
+    }
+    if (replaces) return settled(stored);
+    return {
+      ...local,
+      queuedDueAt: dueMarker ? stored.queuedDueAt : local.queuedDueAt,
+      scheduledAt: dueMarker || scheduleFill ? stored.scheduledAt : local.scheduledAt,
+      recurrence: scheduleFill ? stored.recurrence : local.recurrence,
+      recurrenceWeekday: scheduleFill ? stored.recurrenceWeekday : local.recurrenceWeekday,
+      recurrenceEndMs: scheduleFill ? stored.recurrenceEndMs : local.recurrenceEndMs,
+      recurrenceMaxRetries: scheduleFill ? stored.recurrenceMaxRetries : local.recurrenceMaxRetries,
+      recurrenceRetries: scheduleFill ? stored.recurrenceRetries : local.recurrenceRetries,
+      detail: (dueMarker || (scheduleFill && local.status === "Queued" && local.queuedDueAt === undefined))
+        ? stored.detail || local.detail
+        : local.detail,
+      targetPath: stored.targetPath || local.targetPath,
+      representationId: local.representationId || stored.representationId,
+      audioRepresentationId: local.audioRepresentationId || stored.audioRepresentationId,
+      connections: local.connections ?? stored.connections,
+      live: local.live || stored.live
+    };
+  });
+  // Added rows go in oldest first, so queued browser jobs the
+  // frontend missed dispatch in the order they were queued.
+  const added = Array.from(storedById.values())
+    .filter((stored) => !options.removedIds.has(stored.id))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const stored of added) items.push(settled(stored));
+  return { items, skipped };
 }
 
 // "YYYY-MM-DDTHH:mm" in local time, for schedule_app_wake (the same
@@ -336,7 +639,12 @@ export default function App() {
   // — a yt-dlp format needs the inspected page URL, and an edited input
   // would send yt-dlp a wrong URL.
   const [inspectedUrl, setInspectedUrl] = useState("");
-  const [items, setItems] = useState<Item[]>(readItems);
+  // The startup rows, kept as the seed merge's baseline: a row that
+  // differs from this snapshot changed after the get_jobs snapshot
+  // was taken, so the local row is the newer one (see
+  // changedSinceStartup). The snapshot itself is never updated.
+  const [initialItems] = useState<Item[]>(readItems);
+  const [items, setItems] = useState<Item[]>(initialItems);
   const [variants, setVariants] = useState<Variant[]>([]);
   const [inspecting, setInspecting] = useState(false);
   const [notice, setNotice] = useState("Ready.");
@@ -407,6 +715,47 @@ export default function App() {
       // Store unreachable — nothing is confirmed, leave the mark.
     }
   }
+  // The store-wide counterpart of the unsaved mark: writes the
+  // frontend never invokes (progress saves and state flips during
+  // a transfer, the finish write) fail in the backend, which
+  // records the current failure for get_job_store_error and clears
+  // it on the first save that reaches disk. This polls that record
+  // into a banner of its own, never the global notice, so a later
+  // "Download completed." cannot overwrite the warning and the
+  // warning cannot overwrite a notice. Polls run on startup,
+  // after download state changes and on the 15 s schedule tick.
+  // Overlapping polls share the one in flight: the first poll is
+  // the one a recovered startup failure is held for, so a second
+  // startup poll must not consume it unseen or land after it and
+  // clear the banner before it was ever shown. An unchanged
+  // record keeps its identity so repeat polls do not re-render
+  // the banner. A failed poll keeps the last known state: no
+  // answer is not proof the store recovered.
+  const [jobStoreError, setJobStoreError] = useState<JobStoreError | null>(null);
+  const jobStoreErrorPoll = useRef<Promise<void> | null>(null);
+  function refreshJobStoreError(): Promise<void> {
+    if (jobStoreErrorPoll.current) return jobStoreErrorPoll.current;
+    const poll = (async () => {
+      try {
+        const current = await invoke<JobStoreError | null>("get_job_store_error");
+        setJobStoreError((previous) =>
+          previous && current
+            && previous.operation === current.operation
+            && previous.message === current.message
+            && previous.atMs === current.atMs
+            && previous.recovered === current.recovered
+            ? previous
+            : current);
+      } catch {
+        // Backend unreachable: keep the last known state.
+      }
+    })();
+    jobStoreErrorPoll.current = poll;
+    void poll.finally(() => {
+      if (jobStoreErrorPoll.current === poll) jobStoreErrorPoll.current = null;
+    });
+    return poll;
+  }
   const [videoNotice, setVideoNotice] = useState("");
   // Site grabber: paste-a-page-URL path. The desktop reads the page's
   // static HTML only, so `grabbed` may miss media that a login or
@@ -463,9 +812,23 @@ export default function App() {
   const [ytdlpToolProgress, setYtdlpToolProgress] = useState<{ tool: string; percent?: number; speedBps?: number; etaSecs?: number } | null>(null);
   const [ytdlpDownloading, setYtdlpDownloading] = useState<string | null>(null);
   const [ytdlpUpdateStatus, setYtdlpUpdateStatus] = useState("");
-  const [ytdlpCheckingUpdate, setYtdlpCheckingUpdate] = useState(false);
+  const [ytdlpUpdating, setYtdlpUpdating] = useState<string | null>(null);
   const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
-  const [linkPairing, setLinkPairing] = useState<{ id: string; browser: string; extensionVersion: string } | null>(null);
+  // Pairing prompts queue in arrival order and are answered one
+  // at a time; a second browser asking must not overwrite the
+  // first prompt. The head of the queue is the one on screen.
+  const [linkPairings, setLinkPairings] = useState<LinkPairing[]>([]);
+  const linkPairing = linkPairings[0] ?? null;
+  // Prompts already answered or dismissed this session, and the
+  // order each waiting prompt was first seen in. Together they let a
+  // get_pending_pairings pull tell a prompt that arrived during
+  // the pull from one that ended before it (see
+  // mergePairingPrompts), so an expired prompt is never offered
+  // again from a stale snapshot.
+  const [decidingPairing, setDecidingPairing] = useState(false);
+  const dismissedPairingIds = useRef(new Set<string>());
+  const pairingSeenSeq = useRef(new Map<string, number>());
+  const pairingSeq = useRef(0);
   const [revokingLinkBrowser, setRevokingLinkBrowser] = useState<string | null>(null);
   // Direction A ("The Task List") layout state: the status tab + search
   // filter the Downloads table; a row click opens the right inspector;
@@ -483,6 +846,10 @@ export default function App() {
   // store seed below needs the current list without re-running).
   const itemsRef = useRef(items);
   useEffect(() => { itemsRef.current = items; }, [items]);
+  // Rows removed this session. A reconcile snapshot taken before
+  // the remove landed still carries the row; without this it
+  // would be added straight back.
+  const removedJobIds = useRef(new Set<string>());
   // Motrix speed rule, computed from progress events: each
   // download-progress event records bytes + time; the table derives a
   // live rate from the last 10 s of samples (recordSpeedSample), not
@@ -519,6 +886,231 @@ export default function App() {
   // Schedule wake-ups tick every 15 s, not every second — the 1 s clock
   // below exists only for speed/ETA staleness.
   const [scheduleTick, setScheduleTick] = useState(() => Date.now());
+
+  // Pull the pairing prompts the backend is holding. Runs once
+  // the listeners are registered and on the schedule tick, so a
+  // prompt whose event fired before the frontend was listening
+  // is shown from the pull, well inside the pairing timeout, and
+  // one whose dismissed event was lost the same way leaves on
+  // the next pull. Overlapping pulls share the one in flight and
+  // run once more after it, so an older snapshot can never land
+  // after a newer one and resurrect an ended prompt.
+  const pairingPull = useRef<Promise<void> | null>(null);
+  const pairingPullAgain = useRef(false);
+  function refreshPairings(): Promise<void> {
+    if (pairingPull.current) {
+      pairingPullAgain.current = true;
+      return pairingPull.current;
+    }
+    const pull = (async () => {
+      do {
+        pairingPullAgain.current = false;
+        const pullSeq = pairingSeq.current;
+        try {
+          const pulled = await invoke<LinkPairing[]>("get_pending_pairings");
+          for (const prompt of pulled) {
+            if (!pairingSeenSeq.current.has(prompt.id)) {
+              pairingSeenSeq.current.set(prompt.id, pullSeq);
+            }
+          }
+          setLinkPairings((current) => mergePairingPrompts(
+            current, pulled, dismissedPairingIds.current,
+            pairingSeenSeq.current, pullSeq
+          ));
+        } catch {
+          // Backend unreachable: the event path and the next tick
+          // still cover the prompt, and the queue on screen is
+          // left as it is rather than cleared on a guess.
+        }
+      } while (pairingPullAgain.current);
+    })();
+    pairingPull.current = pull;
+    void pull.finally(() => {
+      if (pairingPull.current === pull) pairingPull.current = null;
+    });
+    return pull;
+  }
+
+  // Re-queue recurring rows a pull found finished with an armed
+  // next run (see finishedRecurringArmed): the occurrence ended
+  // before the frontend could re-queue it, and the backend
+  // startup heal already ran, so without this the series rests
+  // finished for the rest of the session. The backend call is
+  // the same one the complete and error handlers make and is
+  // idempotent: it only acts on a finished recurring row, returns
+  // the armed run (recomputed when stale, never advanced twice),
+  // and clears the schedule when the series ended. One call per
+  // row at a time; a failed call leaves the stored row finished
+  // and armed, so the next pull retries it. Rows removed this
+  // session, or with a start, resume or cancel in flight, are
+  // left for a later pull instead of being re-queued under the
+  // action the user is taking.
+  const recurringRequeueInFlight = useRef(new Set<string>());
+  // Apply one re-queue answer. Only a row still resting finished
+  // takes it: a row queued, downloading again or cancelled since
+  // the call is newer than the answer, and a duplicate answer
+  // must not clear a series the first one already re-queued. The
+  // wake is wider than the apply: a local row that never learned
+  // its recurrence, or has not landed in the table yet, still
+  // needs the wake for the next run the backend just armed, or
+  // a closed app sleeps through it. Registering the wake again
+  // for an unchanged next run is harmless, it replaces the same
+  // job wake, and it covers a wake the fired occurrence spent.
+  // No next run for a resting row means the series ended, so
+  // its wake goes too. A cancelled row takes neither.
+  function settleRecurringRequeue(jobId: string, next: number | null, row?: StoredJob): void {
+    if (removedJobIds.current.has(jobId)) return;
+    const local = itemsRef.current.find((entry) => entry.id === jobId);
+    const resting = Boolean(local
+      && (local.status === "Completed" || local.status === "Failed")
+      && (local.recurrence || (row && (row.recurrence === "daily" || row.recurrence === "weekly")))
+      && (!row || local.status === row.state));
+    if (next) {
+      if (!local || (local.status !== "Cancelled" && local.status !== "Cancelling")) {
+        void invoke<string>("schedule_app_wake", { jobId, localDateTime: toLocalDateTimeInput(next) }).catch(() => {});
+      }
+    } else if (resting || (!row && local && (local.status === "Downloading" || local.status === "Pausing"))) {
+      // The second case is a finish handler answer landing
+      // before its resting flip commits: the series ended, so
+      // the wake goes even though the snapshot still reads
+      // Downloading. A pull answer carries its stored row and
+      // never cancels a wake under a running occurrence.
+      void invoke("cancel_app_wake", { jobId }).catch(() => {});
+    }
+    // Apply in the updater, not on the snapshot above: a fast
+    // answer can land before the finish handler resting flip
+    // commits, and the snapshot would still read Downloading
+    // and drop the answer. The updater sees the row as it
+    // stands when the answer applies, and applyRecurringRequeue
+    // itself leaves a row that moved on untouched.
+    setItems((current) => current.map((entry) => {
+      if (entry.id !== jobId) return entry;
+      if (row && entry.status !== row.state) return entry;
+      return applyRecurringRequeue(row ? withStoredRecurrence(entry, row) : entry, next);
+    }));
+  }
+  // One re-queue call per row at a time, shared by the finish
+  // handlers and the pulls below, so a tick landing while a
+  // finish answer is still out cannot ask twice and race a
+  // duplicate no-next-run answer against the real one. A failed
+  // call leaves the row resting finished with its recurrence
+  // and armed run kept, and the stored row the same, so the
+  // next reconcile pull on the schedule tick retries it.
+  function requestRecurringRequeue(jobId: string, row?: StoredJob): void {
+    if (recurringRequeueInFlight.current.has(jobId)) return;
+    recurringRequeueInFlight.current.add(jobId);
+    void invoke<number | null>("requeue_recurring_job", { jobId }).then((next) => {
+      settleRecurringRequeue(jobId, next, row);
+    }).catch(() => {
+      // Backend unreachable: the row rests finished and armed,
+      // and the next reconcile pull retries the re-queue.
+    }).finally(() => {
+      recurringRequeueInFlight.current.delete(jobId);
+    });
+  }
+  function requeueFinishedRecurring(rows: StoredJob[]): void {
+    for (const row of rows) {
+      if (!finishedRecurringArmed(row)
+        || removedJobIds.current.has(row.id)
+        || startingIds.current.has(row.id)
+        || resumingIds.current.has(row.id)
+        || busyIdsRef.current.includes(row.id)) continue;
+      requestRecurringRequeue(row.id, row);
+    }
+  }
+
+  // Reconcile the queue table against the durable store (see
+  // reconcileStoredJobs). Runs once the listeners are registered,
+  // on the schedule tick, and whenever a job event names a row
+  // the frontend does not have, so a browser job whose started
+  // event was lost still gets its row, its parallel slot and,
+  // when it queued, its dispatch in this session. Overlapping
+  // pulls coalesce like the pairing pull; a pull that skipped a
+  // row still settling runs again after a short wait, a bounded
+  // number of times, and the tick heals anything left.
+  const jobReconcile = useRef<Promise<void> | null>(null);
+  const jobReconcileAgain = useRef(false);
+  function reconcileJobs(): Promise<void> {
+    if (jobReconcile.current) {
+      jobReconcileAgain.current = true;
+      return jobReconcile.current;
+    }
+    const pull = (async () => {
+      let skippedFollowUps = 0;
+      do {
+        jobReconcileAgain.current = false;
+        // The rows as the pull starts: a row whose object has
+        // been replaced by the time the snapshot lands changed
+        // locally in between, and the merge leaves it for the
+        // follow-up pull instead of overwriting it.
+        const rowsAtPullStart = new Map(itemsRef.current.map((item) => [item.id, item]));
+        let skipped = false;
+        try {
+          const rows = await invoke<Array<StoredJob>>("get_jobs");
+          const options = () => ({
+            removedIds: removedJobIds.current,
+            rowsAtPullStart,
+            busyIds: new Set([
+              ...startingIds.current,
+              ...resumingIds.current,
+              ...busyIdsRef.current
+            ])
+          });
+          // Predicted on the current list only to learn whether a
+          // settling row was skipped; the merge itself runs in
+          // the updater, on the list as it stands when it lands.
+          skipped = reconcileStoredJobs(itemsRef.current, rows, options()).skipped;
+          setItems((current) => reconcileStoredJobs(current, rows, options()).items);
+          // A series the backend already re-queued while the
+          // local row still rests finished, or has not landed in
+          // the table yet, takes its wake here: the re-queue
+          // answer that would have registered it may be the one
+          // that was lost, and the merge above only fixes the
+          // row, not the wake a closed app needs.
+          for (const row of rows) {
+            if (row.state !== "Queued" || (row.recurrence !== "daily" && row.recurrence !== "weekly")
+              || typeof row.scheduledAtMs !== "number" || row.scheduledAtMs <= Date.now()
+              || typeof row.queuedDueAtMs === "number"
+              || removedJobIds.current.has(row.id)) continue;
+            const local = itemsRef.current.find((entry) => entry.id === row.id);
+            if (!local || local.status === "Completed" || local.status === "Failed") {
+              void invoke<string>("schedule_app_wake", { jobId: row.id, localDateTime: toLocalDateTimeInput(row.scheduledAtMs) }).catch(() => {});
+            }
+          }
+          // A row that finished in the pre-listener gap rests
+          // finished in this pull; send its series back to the
+          // queue for the armed run instead of waiting for the
+          // next launch to heal it.
+          requeueFinishedRecurring(rows);
+        } catch {
+          // Backend unreachable: keep the table as it is. The
+          // next tick or unknown-row event pulls again.
+        }
+        if (skipped && skippedFollowUps < 4) {
+          skippedFollowUps += 1;
+          jobReconcileAgain.current = true;
+        }
+        // The wait keeps a stream of events for a row the store
+        // cannot produce yet from turning into a pull per event.
+        if (jobReconcileAgain.current) {
+          await new Promise((resolve) => window.setTimeout(resolve, 500));
+        }
+      } while (jobReconcileAgain.current);
+    })();
+    jobReconcile.current = pull;
+    void pull.finally(() => {
+      if (jobReconcile.current === pull) jobReconcile.current = null;
+    });
+    return pull;
+  }
+  // A job event for a row the frontend does not have means its
+  // started event was lost; pull the row in instead of dropping
+  // the event. Returns the pull when the row was unknown, so a
+  // completion notice can wait for the row to land.
+  function noteUnknownJob(jobId: string): Promise<void> | null {
+    if (itemsRef.current.some((item) => item.id === jobId)) return null;
+    return reconcileJobs();
+  }
 
   // Live transfer rate for one job: a number when a fresh rate is
   // known, null when the rate is unknown, undefined when the cell does
@@ -651,7 +1243,14 @@ export default function App() {
     };
   }, []);
   useEffect(() => { localStorage.setItem(CONNECTIONS_KEY, String(connections)); }, [connections]);
-  useEffect(() => { localStorage.setItem(PARALLEL_KEY, String(parallel)); }, [parallel]);
+  // The backend holds browser starts and resumes to this same
+  // limit, so sync it there on load and on every change. A failed
+  // sync leaves the dispatcher enforcing the limit for desktop
+  // jobs while browser jobs queue in the backend, so it surfaces.
+  useEffect(() => {
+    localStorage.setItem(PARALLEL_KEY, String(parallel));
+    void invoke("set_parallel_limit", { parallel }).catch((error) => setNotice("Could not apply the simultaneous download limit: " + String(error)));
+  }, [parallel]);
   useEffect(() => { localStorage.setItem(CLIPBOARD_WATCH_KEY, clipboardWatch ? "1" : "0"); }, [clipboardWatch]);
   // The Tauri clipboard-manager plugin, not the webview's
   // navigator.clipboard — polling the web clipboard every 2 s with
@@ -708,6 +1307,15 @@ export default function App() {
     const scheduleTimer = window.setInterval(() => setScheduleTick(Date.now()), 15000);
     return () => { window.clearInterval(timer); window.clearInterval(scheduleTimer); };
   }, []);
+  useEffect(() => {
+    void refreshJobStoreError();
+    // The tick is the backstop for every event lost before the
+    // listeners were up: waiting pairing prompts and browser
+    // jobs are pulled in within one tick, and a queued browser
+    // job then dispatches in this session.
+    void refreshPairings();
+    void reconcileJobs();
+  }, [scheduleTick]);
   // Direction A shortcuts: Ctrl/Cmd+N opens Add (never while typing);
   // Escape closes the topmost layer (context menu, dialog, inspector);
   // Delete removes and P pauses/resumes the selected row.
@@ -766,32 +1374,57 @@ export default function App() {
   useEffect(() => {
     if (seededRef.current) return;
     seededRef.current = true;
+    const storeErrorChecked = refreshJobStoreError();
     void invoke<Array<StoredJob>>("get_jobs").then(async (rows) => {
       const stored = rows.map(storedJobToItem);
       const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
+      const initialById = new Map(initialItems.map((item) => [item.id, item]));
       // Ids whose stored row the skip below dropped. The local row
       // wins in memory, but the stored row is authoritative — skipped ids
       // stay out of the sync_jobs payload below as belt-and-braces (the
       // backend already skips ids it knows, so the echo could not
-      // overwrite them; this guards a future sync_jobs change).
+      // overwrite them; this guards a future sync_jobs change). The
+      // exclusion also keeps a row removed this session out of the
+      // payload, so the sync cannot re-insert it after remove_job
+      // already dropped the durable row.
       const skipped = new Set<string>();
       for (const item of stored) {
-        // Never overwrite a row the dispatcher/engine already
-        // moved into an active or transitional state — the seed
-        // resolves once at startup and can land after the dispatcher
-        // flipped a local row to Downloading, Pausing or Cancelling;
-        // the stored row must not put it back in the queue (which
-        // would start the same job a second time) or resurrect a
-        // cancel in progress, whatever the stored status is.
+        // Never overwrite a row that moved since startup. The seed
+        // snapshot is taken before any of those moves, so it can
+        // hold Paused for a resume the user already queued (the
+        // durable due marker would hold a slot while the frontend
+        // row sits Paused and never dispatches), Queued for a row
+        // already cancelled or removed, or Downloading for a
+        // browser job that already finished. A row still identical
+        // to its startup state takes the stored row as before.
         const local = byId.get(item.id);
-        if (local && (local.status === "Downloading" || local.status === "Pausing" || local.status === "Cancelling")) { skipped.add(item.id); continue; }
+        if (!local && initialById.has(item.id)) { skipped.add(item.id); continue; }
+        if (local && changedSinceStartup(local, initialById.get(item.id))) { skipped.add(item.id); continue; }
         byId.set(item.id, item);
       }
-      // Drop stale schedules from stored rows too (a started/completed
-      // job whose row still carries its old start time), or the next
-      // startup would put it back on the Scheduler page.
+      // Drop stale one-shot schedules from stored rows too (a
+      // started or finished job whose row still carries its old
+      // start time), or the next startup would put it back on the
+      // Scheduler page. A recurring series keeps its armed run.
       const merged = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt).map(forgetStaleSchedule);
       setItems(merged);
+      // A waiting series takes its wake again at startup: the
+      // backend heal may have recomputed its next run while the
+      // app was closed, and the wake registered for the old run
+      // is in the past. Re-registering the same wake is harmless.
+      for (const item of merged) {
+        if (item.status === "Queued" && item.recurrence && item.scheduledAt
+          && item.scheduledAt > Date.now() && item.queuedDueAt === undefined) {
+          void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(item.scheduledAt) }).catch(() => {});
+        }
+      }
+      // Same finished-in-the-gap heal as the reconcile pull: a
+      // stored row that finished before the listeners were up
+      // goes back to the queue for its armed run now, not at the
+      // next launch. The shared in-flight guard keeps the two
+      // pulls from asking twice for the same row.
+      requeueFinishedRecurring(rows);
+      await storeErrorChecked;
       const desktop = merged.filter((item) => !skipped.has(item.id));
       // Awaited, not fire-and-forget: a refused save must surface, or
       // jobs from the last session live only in memory and local
@@ -826,11 +1459,19 @@ export default function App() {
           setYtdlpToolProgress({ tool: payload.tool, percent: payload.percent, speedBps: payload.speedBps, etaSecs: payload.etaSecs });
         }),
         listen<{ jobId: string; progress: Progress }>("download-progress", ({ payload }) => {
+          // Progress for a row the frontend does not have means
+          // its started event was lost; pull the row in so the
+          // transfer is visible and counts against the limit.
+          noteUnknownJob(payload.jobId);
           // Segment counts ride the same event and are kept when
           // the transfer reports them.
           recordSpeedSample(speedSamples.current, payload.jobId, payload.progress.downloaded, Date.now());
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
+            // A late tick must not move a settled row: a cancelled
+            // row creeping up in percent while nothing downloads is
+            // exactly the lie a lost cancel used to tell.
+            if (["Paused", "Completed", "Failed", "Interrupted", "Cancelled"].includes(item.status)) return item;
             // A tick may omit total, and may carry a non-finite
             // percent (NaN from a 0/0 division upstream) — keep the
             // row's total and percent in those cases, and store the
@@ -861,6 +1502,7 @@ export default function App() {
           }));
         }),
         listen<{ jobId: string; path: string }>("download-complete", ({ payload }) => {
+          const unknownPull = noteUnknownJob(payload.jobId);
           // Terminal state: the rate sample is done, and a schedule
           // that fired long ago must not linger on the Scheduler page.
           speedSamples.current.delete(payload.jobId);
@@ -870,63 +1512,57 @@ export default function App() {
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
-            if (item.recurrence && item.scheduledAt) {
-              // The series continues, back to the queue for
-              // the armed next run, as a fresh download (the finished
-              // file stays on disk, the row no longer points at it,
-              // so a later Cancel cannot delete it). The backend
-              // confirms the re-queue; if the series ended while
-              // this run was going, it comes back Completed instead.
-              // If the backend cannot be reached the optimistic
-              // queueing stands and the startup recovery heals the
-              // row — the series stalls rather than dying.
-              void invoke<number | null>("requeue_recurring_job", { jobId: payload.jobId }).then((next) => {
-                if (!next) {
-                  setItems((current) => current.map((entry) => entry.id === payload.jobId
-                    ? { ...entry, status: "Completed", percent: 100, targetPath: payload.path || entry.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
-                    : entry));
-                  return;
-                }
-                // The backend recomputes the next run
-                // when the armed time is stale (a run longer than the
-                // interval, or a failed advance), so apply the
-                // returned time — the armed time this row was queued
-                // with can be in the past, and the dispatcher would
-                // fire the series a full interval early. The OS wake
-                // registered for the armed time moves with it
-                // (schedule_app_wake replaces the same job's wake).
-                // Only while the row is still waiting: a row the user
-                // cancelled meanwhile must not come back to the queue.
-                if (next !== item.scheduledAt) {
-                  void invoke<string>("schedule_app_wake", { jobId: payload.jobId, localDateTime: toLocalDateTimeInput(next) }).catch(() => {});
-                }
-                setItems((current) => current.map((entry) => entry.id === payload.jobId && entry.status === "Queued"
-                  ? { ...entry, scheduledAt: next, detail: "Next run " + new Date(next).toLocaleString() }
-                  : entry));
-              }).catch(() => {});
-              return { ...item, status: "Queued", percent: 0, downloaded: 0, targetPath: undefined, detail: "Next run " + new Date(item.scheduledAt).toLocaleString(), error: undefined };
+            if (item.status === "Completed" || item.status === "Cancelled") return item;
+            // A duplicate finish for a series already waiting
+            // on its next run must not rest it finished again.
+            if (item.status === "Queued" && item.queuedDueAt === undefined && item.scheduledAt && item.scheduledAt > Date.now()) return item;
+            if (item.recurrence) {
+              // The row rests Completed with its recurrence and
+              // armed run kept until the backend answers. Queueing
+              // it here on the armed time is the double-fire: a run
+              // longer than the interval leaves that time in the
+              // past, the dispatcher fires the stale run before the
+              // answer lands, and the advance then arms the run
+              // after it beside the extra start. The answer sends
+              // the row back to the queue for the recomputed next
+              // run as a fresh download, or rests it Completed with
+              // the schedule cleared when the series ended. A call
+              // that fails leaves it resting finished and armed for
+              // the reconcile pull on the schedule tick to retry.
+              requestRecurringRequeue(payload.jobId);
+              return { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, queuedDueAt: undefined, detail: "Saved · " + payload.path, error: undefined };
             }
-            return { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined };
+            return { ...item, status: "Completed", percent: 100, targetPath: payload.path || item.targetPath, detail: "Saved · " + payload.path, error: undefined, scheduledAt: undefined, queuedDueAt: undefined };
           }));
-          setNotice("Download completed.");
+          // The notice waits for the row when the job was
+          // unknown, so it never announces a download the user
+          // cannot see; the reconcile above is already running.
+          if (unknownPull) void unknownPull.then(() => setNotice("Download completed."));
+          else setNotice("Download completed.");
+          void refreshJobStoreError();
         }),
         listen<{ jobId: string; targetPath: string }>("download-paused", ({ payload }) => {
+          noteUnknownJob(payload.jobId);
           // A paused job's rate sample is done, like complete, cancelled
           // or error — without this a paused row kept a stale sample that
           // skewed the status-bar aggregate.
           speedSamples.current.delete(payload.jobId);
           startingIds.current.delete(payload.jobId);
           setItems((current) => current.map((item) => item.id === payload.jobId
+            && !["Completed", "Failed", "Cancelled"].includes(item.status)
             // A live recording has no checkpoint, so "partial file saved"
             // is the wrong words for it — the partial IS the recording.
-            ? { ...item, status: "Paused", targetPath: payload.targetPath, detail: item.live ? "Paused · partial recording kept" : "Paused · partial file saved", error: undefined }
+            ? { ...item, status: "Paused", queuedDueAt: undefined, targetPath: payload.targetPath, detail: item.live ? "Paused · partial recording kept" : "Paused · partial file saved", error: undefined }
             : item));
+          void refreshJobStoreError();
         }),
         listen<{ jobId: string }>("download-cancelled", ({ payload }) => {
+          noteUnknownJob(payload.jobId);
           speedSamples.current.delete(payload.jobId);
           startingIds.current.delete(payload.jobId);
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
           setItems((current) => current.map((item) => item.id === payload.jobId
+            && item.status !== "Completed" && item.status !== "Cancelled"
             // The live finish arms emit this event too, and a live partial
             // file IS the recording — never wipe its target or claim it
             // was removed. No UI path cancels a live job today (every
@@ -934,72 +1570,135 @@ export default function App() {
             // race only, but the row must stay honest if it ever fires:
             // the recording stays on disk, with its size.
             ? item.live
-              ? { ...item, status: "Cancelled", detail: "Recording stopped · partial file kept", scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
-              : { ...item, status: "Cancelled", detail: "Cancelled · partial file removed", targetPath: undefined, downloaded: 0, percent: 0, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+              ? { ...item, status: "Cancelled", detail: "Recording stopped · partial file kept", scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+              : { ...item, status: "Cancelled", detail: "Cancelled · partial file removed", targetPath: undefined, downloaded: 0, percent: 0, scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
             : item));
+          void refreshJobStoreError();
         }),
 listen<{ jobId: string; error: string; targetPath?: string }>("download-error", ({ payload }) => {
+          const unknownPull = noteUnknownJob(payload.jobId);
           speedSamples.current.delete(payload.jobId);
           startingIds.current.delete(payload.jobId);
           setBusyIds((current) => current.filter((id) => id !== payload.jobId));
           setItems((current) => current.map((item) => {
             if (item.id !== payload.jobId) return item;
-            if (item.recurrence && item.scheduledAt) {
-              // A failed transfer still counts as an occurrence
-              // — the series re-queues for its next run (it does not
-              // consume a retry; the cap is for starts that never
-              // launched). Same confirm-and-correct as the complete
-              // handler above.
-              void invoke<number | null>("requeue_recurring_job", { jobId: payload.jobId }).then((next) => {
-                if (!next) {
-                  setItems((current) => current.map((entry) => entry.id === payload.jobId
-                    ? { ...entry, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || entry.targetPath, error: payload.error, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
-                    : entry));
-                  return;
-                }
-                // Same as the complete handler above,
-                // apply the returned next run, not the armed time,
-                // and move the OS wake with it when it differs.
-                // Only while the row is still waiting: a row the user
-                // cancelled meanwhile must not come back to the queue.
-                if (next !== item.scheduledAt) {
-                  void invoke<string>("schedule_app_wake", { jobId: payload.jobId, localDateTime: toLocalDateTimeInput(next) }).catch(() => {});
-                }
-                setItems((current) => current.map((entry) => entry.id === payload.jobId && entry.status === "Queued"
-                  ? { ...entry, scheduledAt: next, detail: "Transfer failed · next run " + new Date(next).toLocaleString() }
-                  : entry));
-              }).catch(() => {});
-              // The failed occurrence keeps its target: the backend
-              // preserves the checkpoint on re-queue, so the next run
-              // resumes the partial instead of starting over — and
-              // the row still owns the checkpoint, so no ghost
-              // Interrupted row is imported at the next startup.
-              return { ...item, status: "Queued", percent: 0, downloaded: 0, targetPath: payload.targetPath || item.targetPath, detail: "Transfer failed · next run " + new Date(item.scheduledAt).toLocaleString(), error: payload.error };
+            if (item.status === "Failed" || item.status === "Completed" || item.status === "Cancelled") return item;
+            if (item.status === "Queued" && item.queuedDueAt === undefined && item.scheduledAt && item.scheduledAt > Date.now()) return item;
+            if (item.recurrence) {
+              // A failed transfer still counts as an occurrence,
+              // so the series re-queues for its next run and does
+              // not consume a retry; the cap is for starts that
+              // never launched. Same resting rule as the complete
+              // handler above: the row rests Failed with its
+              // recurrence, armed run and checkpoint kept until
+              // the backend answer, never Queued on a possibly
+              // stale armed time the dispatcher would fire at
+              // once. The answer queues it for the recomputed
+              // next run, checkpoint kept so that run resumes the
+              // partial, or rests it Failed with the schedule
+              // cleared when the series ended.
+              requestRecurringRequeue(payload.jobId);
+              return { ...item, status: "Failed", targetPath: payload.targetPath || item.targetPath, queuedDueAt: undefined, detail: "Transfer interrupted · partial data kept", error: payload.error };
             }
-            return { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined };
+            return { ...item, status: "Failed", detail: "Transfer interrupted · partial data kept", targetPath: payload.targetPath || item.targetPath, error: payload.error, scheduledAt: undefined, queuedDueAt: undefined };
           }));
-          setNotice(payload.error);
+          if (unknownPull) void unknownPull.then(() => setNotice(payload.error));
+          else setNotice(payload.error);
+          void refreshJobStoreError();
         }),
-        listen<{ id: string; browser: string; extensionVersion: string }>("link-pairing-request", ({ payload }) => {
-          setLinkPairing(payload);
+        listen<LinkPairing>("link-pairing-request", ({ payload }) => {
+          // Queue behind any prompt already waiting instead of
+          // overwriting it; the pull may also deliver the same
+          // prompt, so an id already queued is not added twice.
+          if (dismissedPairingIds.current.has(payload.id)) return;
+          if (!pairingSeenSeq.current.has(payload.id)) {
+            pairingSeenSeq.current.set(payload.id, ++pairingSeq.current);
+          }
+          setLinkPairings((current) => current.some((prompt) => prompt.id === payload.id)
+            ? current
+            : [...current, payload]);
         }),
         listen<{ id: string }>("link-pairing-dismissed", ({ payload }) => {
-          setLinkPairing((current) => (current && current.id === payload.id ? null : current));
+          // Answered elsewhere or timed out: only that prompt
+          // leaves the queue, the next one takes its place.
+          dismissedPairingIds.current.add(payload.id);
+          pairingSeenSeq.current.delete(payload.id);
+          setLinkPairings((current) => current.filter((prompt) => prompt.id !== payload.id));
         }),
-        listen<{ jobId: string; name: string; url: string; kind: string; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null; live?: boolean | null }>("link-job-started", ({ payload }) => {
+        listen<{ jobId: string }>("download-queued", ({ payload }) => {
+          // A queued browser job the frontend does not have is
+          // stranded until its row is pulled in and the
+          // dispatcher can start it when a slot frees.
+          noteUnknownJob(payload.jobId);
+        }),
+        listen<{ jobId: string; name: string; url: string; kind: string; status?: string; error?: string | null; resumed?: boolean; queuedDueAt?: number; targetPath?: string | null; representationId?: string | null; audioRepresentationId?: string | null; connections?: number | null; live?: boolean | null }>("link-job-started", ({ payload }) => {
           // A paired extension started (or resumed) this job in the
           // backend. Add its row so progress events have somewhere
           // to land, or flip the existing row back to Downloading
           // on a resume; the durable row already exists either way.
+          // With every parallel slot taken the backend queues the
+          // job instead: the row says Queued and the dispatcher
+          // starts it when a slot frees, like any desktop job.
+          const queued = payload.status === "Queued";
+          // The backend echoes the row's actual state: a task that
+          // paused, failed, completed or was cancelled before the
+          // echo must not come back as Downloading with nothing
+          // behind it, stranding the row there.
+          const echoedStatus: Status = queued ? "Queued"
+            : payload.status === "Paused" ? "Paused"
+            : payload.status === "Failed" ? "Failed"
+            : payload.status === "Completed" ? "Completed"
+            : payload.status === "Cancelled" ? "Cancelled"
+            : "Downloading";
+          const echoedDetail = queued ? "Waiting for a free slot"
+            : echoedStatus === "Paused" ? "Paused · partial file saved"
+            : echoedStatus === "Failed" ? "Could not start"
+            : echoedStatus === "Completed" ? "Saved · " + (payload.targetPath || "")
+            : echoedStatus === "Cancelled" ? (payload.live ? "Recording stopped · partial file kept" : "Cancelled · partial file removed")
+            : "Downloading from browser";
           setItems((current) => current.some((item) => item.id === payload.jobId)
-            ? current.map((item) => item.id === payload.jobId ? {
+            ? current.map((item) => item.id === payload.jobId
+              // A resume the user cancelled while it was starting
+              // already flipped this row to Cancelled; the stale
+              // Downloading echo must not resurrect it with no task
+              // behind it. The backend refuses to resume a finished
+              // job, so a terminal row here is always that race. A
+              // Paused or Failed row is settled the same way for a
+              // fresh-start echo, which belongs to a new job and
+              // must never flip it back to Downloading; only a
+              // resume echo may do that, and the backend emits it
+              // atomically with the row state it carries, so a
+              // resume that already paused again echoes Paused.
+              && item.status !== "Cancelled" && item.status !== "Completed"
+              && !(echoedStatus === "Downloading" && !payload.resumed
+                && (item.status === "Paused" || item.status === "Failed")) ? {
                 ...item,
-                status: "Downloading",
-                detail: "Downloading from browser",
-                error: undefined,
-                targetPath: payload.targetPath || item.targetPath,
+                status: echoedStatus,
+                detail: echoedDetail,
+                // A task that failed before the echo already set
+                // its error from the terminal event; the echo
+                // carries the recorded error and must not wipe it
+                // back to a bare "Could not start".
+                error: echoedStatus === "Failed" ? (payload.error || item.error) : undefined,
+                percent: echoedStatus === "Completed" ? 100
+                  : echoedStatus === "Cancelled" && !item.live ? 0 : item.percent,
+                downloaded: echoedStatus === "Cancelled" && !item.live ? 0 : item.downloaded,
+                // A queued resume is due now by its marker, not
+                // by moving the schedule: a recurring series keeps
+                // its armed next run untouched and the dispatcher
+                // must not advance it for a resume. A queued
+                // one-shot resume drops its old schedule the same
+                // way an immediate resume bypasses it.
+                scheduledAt: queued ? (item.recurrence ? item.scheduledAt : undefined) : item.scheduledAt,
+                queuedDueAt: queued ? (payload.queuedDueAt ?? item.queuedDueAt) : undefined,
+                // A cancelled echo drops the target like the
+                // cancelled event does, so the row cannot point a
+                // later cancel at a file already deleted. A live
+                // recording keeps its partial file either way.
+                targetPath: echoedStatus === "Cancelled" && !item.live
+                  ? undefined : payload.targetPath || item.targetPath,
                 representationId: payload.representationId || item.representationId,
-                audioRepresentationId: payload.audioRepresentationId || item.audioRepresentationId,
+                audioRepresentationId: payload.kind === "ytdlp" ? undefined : payload.audioRepresentationId || item.audioRepresentationId,
                 connections: payload.connections || item.connections,
                 live: payload.live || item.live
               } : item)
@@ -1008,21 +1707,34 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             name: payload.name,
             url: payload.url,
             kind: (["direct", "hls", "dash", "ytdlp"].includes(payload.kind) ? payload.kind : "direct") as Kind,
-            status: "Downloading",
-            percent: 0,
+            status: echoedStatus,
+            percent: echoedStatus === "Completed" ? 100 : 0,
             downloaded: 0,
-            detail: "Downloading from browser",
-            targetPath: payload.targetPath || undefined,
+            detail: echoedDetail,
+            error: echoedStatus === "Failed" ? (payload.error || undefined) : undefined,
+            queuedDueAt: queued ? payload.queuedDueAt : undefined,
+            targetPath: echoedStatus === "Cancelled" && !payload.live
+              ? undefined : payload.targetPath || undefined,
             representationId: payload.representationId || undefined,
             audioRepresentationId: payload.audioRepresentationId || undefined,
             connections: payload.connections || undefined,
             live: payload.live || undefined,
             createdAt: Date.now()
           }]);
+          void refreshJobStoreError();
         })
       ]);
       if (!alive) listeners.forEach((fn) => fn());
-      else cleanup = listeners;
+      else {
+        cleanup = listeners;
+        // Listeners first, then pull: anything the backend
+        // emitted before this point is in the pull, anything
+        // after it arrives by event, and the merges drop the
+        // overlap by id. This is the gap a pairing prompt or a
+        // browser job used to fall into at startup.
+        void refreshPairings();
+        void reconcileJobs();
+      }
     })().catch((error) => setNotice(String(error)));
     return () => { alive = false; cleanup.forEach((fn) => fn()); };
   }, []);
@@ -1036,17 +1748,20 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // browser-started included: those jobs run in this app too,
     // so they consume a parallel slot like any other.
     const slots = Math.max(0, parallel - activeDesktop);
-    // Skip ids with a start already in flight. The optimistic flip
+    // Skip ids with a start, cancel or remove already in flight.
+    // A cancel or remove marks its row busy before any await, so
+    // a queued series cannot fire while its schedule is being
+    // torn down or its row deleted. The optimistic flip
     // below is not enough on its own: the effect can re-run before the
     // flip commits (StrictMode double effects, a schedule re-run), and
     // the Set — stable across renders — closes that window. Due times
     // are checked against the 15 s schedule tick, not the 1 s clock, so
     // this effect does not re-run every second.
-    const next = items.filter((item) => item.status === "Queued" && !startingIds.current.has(item.id) && (!item.scheduledAt || item.scheduledAt <= scheduleTick)).slice(0, slots);
+    const next = items.filter((item) => item.status === "Queued" && !startingIds.current.has(item.id) && !busyIdsRef.current.includes(item.id) && (item.queuedDueAt !== undefined || !item.scheduledAt || item.scheduledAt <= scheduleTick)).slice(0, slots);
     if (!next.length) return;
     const ids = new Set(next.map((item) => item.id));
     next.forEach((item) => startingIds.current.add(item.id));
-    setItems((current) => current.map((item) => ids.has(item.id) ? { ...item, status: "Downloading", detail: "Starting transfer…" } : item));
+    setItems((current) => current.map((item) => ids.has(item.id) && item.status === "Queued" ? { ...item, status: "Downloading", queuedDueAt: undefined, detail: "Starting transfer…" } : item));
     next.forEach(async (item) => {
       // A recurring series re-arms BEFORE this occurrence
       // starts — the next run is armed in the durable row first, so
@@ -1055,7 +1770,23 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       // occurrence gets the armed time back instead of advancing
       // twice, so a series never fires twice for one occurrence.
       let seriesEnded = false;
-      if (item.scheduledAt) {
+      // A due-now marker means this start is not a schedule firing:
+      // a queued resume continues the current occurrence, and an
+      // occurrence recovered after its advance already armed the
+      // next run. Either way the series must not advance here, and
+      // the armed run and its OS wake stay as they are.
+      const firedSchedule = Boolean(item.scheduledAt && item.queuedDueAt === undefined);
+      if (item.queuedDueAt !== undefined && item.scheduledAt) {
+        if (item.recurrence) {
+          if (item.scheduledAt > Date.now()) {
+            void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(item.scheduledAt) }).catch(() => {});
+          }
+        } else {
+          void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+          setItems((current) => current.map((entry) => entry.id === item.id && (entry.status === "Downloading" || entry.status === "Pausing" || entry.status === "Paused") ? { ...entry, scheduledAt: undefined } : entry));
+        }
+      }
+      if (firedSchedule && item.scheduledAt) {
         void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
         if (item.recurrence) {
           try {
@@ -1064,17 +1795,20 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
               // The OS wake for the next run replaces the one that
               // just fired.
               void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(armed) }).catch(() => {});
-              setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: armed, detail: "Starting · next run " + new Date(armed).toLocaleString() } : entry));
+              setItems((current) => current.map((entry) => entry.id === item.id && (entry.status === "Downloading" || entry.status === "Pausing" || entry.status === "Paused")
+                ? { ...entry, scheduledAt: armed, detail: entry.status === "Downloading" ? "Starting · next run " + new Date(armed).toLocaleString() : entry.detail }
+                : entry));
             } else {
               // The series reached its end: this is the last run.
               seriesEnded = true;
-              setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
+              setItems((current) => current.map((entry) => entry.id === item.id && (entry.status === "Downloading" || entry.status === "Pausing" || entry.status === "Paused") ? { ...entry, scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
             }
           } catch {
             // The advance failed (backend unavailable): start this
             // occurrence anyway. The row keeps its old schedule,
-            // and the startup recovery re-arms it — the series
-            // stalls rather than dying.
+            // and the finish handler rests it terminal until the
+            // re-queue answer recomputes the next run, so the
+            // stale armed time never fires a second occurrence.
           }
         } else {
           // The schedule has fired: forget it so the job leaves the
@@ -1082,7 +1816,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // start call below — the backend records the value it is
           // given in the durable row, and a stale one would bring the
           // job back onto the Scheduler page after a restart.
-          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && (entry.status === "Downloading" || entry.status === "Pausing" || entry.status === "Paused") ? { ...entry, scheduledAt: undefined } : entry));
         }
       }
       try {
@@ -1115,23 +1849,28 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           // scratch. The returned path is stored so Cancel works while
           // the job is running (VOD only — Cancel is never offered for
           // live).
+          // A queued or resumed job keeps the connections it was
+          // recorded with, the same count a browser resume passes;
+          // the live setting applies to a fresh start only.
+          const startConnections = item.connections ?? connections;
           const targetPath = item.live
             ? await invoke<string>("start_hls_live_download", { jobId: item.id, url: item.url, representationId: item.representationId || null, audioRepresentationId: item.audioRepresentationId || null, filename: item.name, targetPath: item.targetPath || null, scheduledAt: null })
-            : await invoke<string>("start_hls_download", { jobId: item.id, url: item.url, representationId: item.representationId || null, audioRepresentationId: item.audioRepresentationId || null, filename: item.name, targetPath: item.targetPath || null, connections, scheduledAt: null });
-          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, ...(item.live ? {} : { connections }) } : entry));
+            : await invoke<string>("start_hls_download", { jobId: item.id, url: item.url, representationId: item.representationId || null, audioRepresentationId: item.audioRepresentationId || null, filename: item.name, targetPath: item.targetPath || null, connections: startConnections, scheduledAt: null });
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, ...(item.live ? {} : { connections: startConnections }) } : entry));
         } else if (item.kind === "dash") {
           // Pass the paused/failed job's target back so the backend
           // reuses its on-disk checkpoint instead of reserving a fresh
           // target and restarting from scratch. The returned path is
           // stored so Pause/Cancel work while the job is running.
+          const startConnections = item.connections ?? connections;
           const targetPath = await invoke<string>("start_dash_download", {
             jobId: item.id, url: item.url, representationId: item.representationId,
             audioRepresentationId: item.audioRepresentationId || null, filename: item.name,
-            targetPath: item.targetPath || null, connections, scheduledAt: null
+            targetPath: item.targetPath || null, connections: startConnections, scheduledAt: null
           });
           // Remember the connections this job started with, so the
           // inspector shows the job's own value, not the live setting.
-          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections } : entry));
+          setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections: startConnections } : entry));
         } else {
           // A resumed direct download keeps the connections it started
           // with — the live setting applies to a fresh start only.
@@ -1150,15 +1889,40 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           setItems((current) => current.map((entry) => entry.id === item.id && entry.status !== "Completed" && entry.status !== "Cancelled" ? { ...entry, targetPath, connections: startConnections } : entry));
         }
       } catch (error) {
-        // The backend aborted a start whose Cancel landed
-        // during the extension probe — it already flipped the row to
-        // Cancelled and emitted download-cancelled, so the row must
-        // not flip to Failed here.
+        // The backend aborted a start whose pause or cancel landed
+        // while it was starting: it already flipped the row to
+        // Paused or Cancelled and emitted the event, so the row
+        // must not flip to Failed here.
         if (String(error) === "Download cancelled before it started.") return;
+        if (String(error) === "Download paused before it started.") return;
+        // Another start already owns this job (a browser resume
+        // claimed it first): the row stays Downloading and that
+        // transfer's events land on it, instead of flipping Failed
+        // under a running download.
+        if (String(error) === "This download is already running.") return;
+        // The app is closing and the backend refused the start
+        // before recording anything: the durable row is still
+        // Queued and the next launch dispatches it, so flipping
+        // it to Failed here would lose the queue entry. A
+        // recurring occurrence that fired into the close has
+        // already armed its next run, which would hide this
+        // occurrence until then, so it is marked due now for
+        // the next launch instead of being skipped.
+        if (String(error) === "ThunderLoad is closing, so this download was not started.") {
+          if (firedSchedule && item.recurrence && !seriesEnded) {
+            void invoke("queue_resume", { jobId: item.id }).catch(() => {});
+          }
+          return;
+        }
+        // A cancel or finish that landed while the start was
+        // failing owns the row now; the failure flips below must
+        // not overwrite it back to Queued or Failed.
+        const stillStarting = (entry: Item) => entry.id === item.id
+          && (entry.status === "Downloading" || entry.status === "Pausing");
         // A failed scheduled start counts against the series
         // retry cap — the series stays armed for its next run until
         // the cap is hit.
-        if (item.scheduledAt && item.recurrence && !seriesEnded) {
+        if (firedSchedule && item.scheduledAt && item.recurrence && !seriesEnded) {
           let kept: number | null | undefined;
           try { kept = await invoke<number | null>("note_schedule_failure", { jobId: item.id }); }
           catch { kept = undefined; }
@@ -1167,26 +1931,81 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             // the armed time is stale, so the OS wake registered for
             // the armed time moves with it (schedule_app_wake
             // replaces the same job's wake).
-            if (kept !== item.scheduledAt) {
-              void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(kept) }).catch(() => {});
-            }
-            setItems((current) => current.map((entry) => entry.id === item.id
-              ? { ...entry, status: "Queued", scheduledAt: kept, detail: "Start failed · next run " + new Date(kept).toLocaleString(), error: String(error) }
+            void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(kept) }).catch(() => {});
+            setItems((current) => current.map((entry) => stillStarting(entry)
+              ? { ...entry, status: "Queued", scheduledAt: kept, queuedDueAt: undefined, detail: "Start failed · next run " + new Date(kept).toLocaleString(), error: String(error) }
               : entry));
             return;
           }
           if (kept === null) {
-            setItems((current) => current.map((entry) => entry.id === item.id
-              ? { ...entry, status: "Failed", detail: "Start failed · series stopped after repeated failures", error: String(error), scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+            setItems((current) => current.map((entry) => stillStarting(entry)
+              ? { ...entry, status: "Failed", detail: "Start failed · series stopped after repeated failures", error: String(error), scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
               : entry));
             return;
           }
-          // The backend could not be reached: keep the schedule on
-          // the row — the series stalls, and the startup recovery
-          // re-arms it, rather than dying silently.
+          // The backend could not be reached: rest Failed below
+          // with the schedule kept on the row. The reconcile pull
+          // on the schedule tick then retries from the stored
+          // row, or the startup recovery settles it, rather than
+          // the series dying silently or firing on a stale time.
+        } else if (item.queuedDueAt !== undefined || seriesEnded) {
+          // A queued resume that could not start clears its marker
+          // in the store, or the next startup would dispatch it
+          // again. Clearing the marker leaves the row Failed, so a
+          // recurring series then re-queues for its armed next run
+          // in the same breath: resting Failed would stall the
+          // series for the rest of the session, because the
+          // dispatcher only starts Queued rows. The re-queue drops
+          // the due marker and waits for the next run, so the
+          // failed start is never retried at once. A one-shot job,
+          // or a series with no next run left, rests Failed with
+          // its schedule cleared.
+          let nextRun: number | null = null;
+          let confirmed = false;
+          try {
+            await invoke("note_queued_start_failure", { jobId: item.id, error: String(error) });
+            if (item.recurrence && !seriesEnded) {
+              nextRun = await invoke<number | null>("requeue_recurring_job", { jobId: item.id });
+            }
+            confirmed = true;
+          } catch {
+            // The backend could not be reached, so neither write is
+            // confirmed. The row still leaves Downloading below,
+            // and the startup recovery settles the store row.
+          }
+          if (nextRun) {
+            const armedNextRun = nextRun;
+            // The backend recomputes the next run when the armed
+            // time is stale, so the OS wake moves with it.
+            void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(armedNextRun) }).catch(() => {});
+            setItems((current) => current.map((entry) => stillStarting(entry)
+              ? { ...entry, status: "Queued", percent: 0, downloaded: 0, segmentsDone: undefined, segmentsTotal: undefined, scheduledAt: armedNextRun, queuedDueAt: undefined, detail: "Start failed · next run " + new Date(armedNextRun).toLocaleString(), error: String(error) }
+              : entry));
+            return;
+          }
+          if (confirmed) {
+            setItems((current) => current.map((entry) => stillStarting(entry)
+              ? { ...entry, status: "Failed", queuedDueAt: undefined, detail: "Could not start", error: String(error), scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined }
+              : entry));
+            return;
+          }
+          // Unconfirmed: rest Failed with the recurrence and
+          // armed run kept, never Queued on that armed time. The
+          // armed time can be stale, and an unconfirmed series
+          // may already have ended, so an optimistic queue could
+          // fire early or after the end. The reconcile pull on
+          // the schedule tick settles it from the stored row: a
+          // stored Failed armed row re-queues for its next run,
+          // and a stored Queued marker row replaces this one and
+          // retries the start. The startup recovery is the last
+          // backstop when the backend stays unreachable.
+          setItems((current) => current.map((entry) => stillStarting(entry)
+            ? { ...entry, status: "Failed", queuedDueAt: undefined, detail: "Could not start", error: String(error) }
+            : entry));
+          return;
         }
-        setItems((current) => current.map((entry) => entry.id === item.id
-          ? { ...entry, status: "Failed", detail: "Could not start", error: String(error) }
+        setItems((current) => current.map((entry) => stillStarting(entry)
+          ? { ...entry, status: "Failed", queuedDueAt: undefined, detail: "Could not start", error: String(error) }
           : entry));
       } finally {
         // The start settled (target landed or failed), the id
@@ -1198,9 +2017,10 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         // leaves it. Runs on every settle path, including the
         // cancelled-before-start return in the catch above.
         await clearUnsavedIfSaved(item.id);
+        void refreshJobStoreError();
       }
     });
-  }, [items, parallel, connections, scheduleTick, seeded]);
+  }, [items, parallel, connections, scheduleTick, seeded, busyIds]);
 
   // Returns true when a job was queued OR the request was handed to
   // the Video Grabber for the user to pick a format, false when
@@ -1440,60 +2260,124 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     // on-disk checkpoint instead of reserving a fresh target and
     // restarting from scratch.
     if (item.targetPath) {
+      // Queue the resume in the durable store first, marker
+      // included: a frontend-only Queued row is invisible to the
+      // backend slot gate, so a browser start could take the slot
+      // this resume is waiting for and run over the limit. The
+      // row flips only once the queued resume is durable. A job
+      // the store does not know yet syncs in as the queued row.
+      const queuedItem: Item = { ...item, status: "Queued", queuedDueAt: Date.now(), error: undefined, detail: "Resume queued from saved checkpoint" };
+      try {
+        const known = await invoke<boolean>("queue_resume", { jobId: item.id });
+        if (!known && (await syncJobs([queuedItem])).includes(item.id)) {
+          setNotice("The resume could not be saved to the job history, so it was not queued.");
+          return;
+        }
+      } catch (error) {
+        setNotice(String(error));
+        return;
+      }
+      // Only a row still waiting to resume flips: a row that
+      // started, finished or was cancelled while the queue call
+      // was out is newer, and flipping it back to Queued with a
+      // due marker would start it a second time.
       setItems((current) => current.map((entry) => entry.id === item.id
-        ? { ...entry, status: "Queued", error: undefined, detail: "Resume queued from saved checkpoint" }
+        && ["Paused", "Failed", "Interrupted", "Queued"].includes(entry.status)
+        ? { ...entry, status: "Queued", queuedDueAt: queuedItem.queuedDueAt, error: undefined, detail: "Resume queued from saved checkpoint" }
         : entry));
       return;
     }
     retry(item);
   }
   async function cancel(item: Item) {
-    if (item.scheduledAt) {
-      await invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
-      // A cancelled schedule is no longer waiting: forget it so the job
-      // leaves the Scheduler page instead of lingering there as Cancelled.
-      // Cancelling a series ends it, the backend clears the
-      // recurrence with the Cancelled state, so clear it locally too.
-      setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, scheduledAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined } : entry));
-    }
-    // Route by state, not by targetPath. A job that started, or
-    // is starting, its target not yet landed in the frontend — cancels
-    // through the backend, which owns the live task and the checkpoint.
-    // Only a job that never started cancels locally. The row is marked
-    // busy until the call settles so ×/Delete cannot race it. The row
-    // flips to "Cancelling" BEFORE the invoke below — setting it after
-    // the await overwrote the "Cancelled" the backend event had already
-    // delivered, wedging the row on "Cancelling". If the invoke fails,
-    // the row goes back to the status it had.
+    // Mark the row busy before any await: the dispatcher skips
+    // busy rows, so a queued series cannot fire while its wake
+    // is being cancelled. The schedule and recurrence clear
+    // only together with the Cancelling or Cancelled flip
+    // below, never on their own: clearing them while the row
+    // still reads Queued leaves an unscheduled queued row the
+    // dispatcher starts at once, the opposite of cancelling.
     const prevStatus = item.status;
     const prevDetail = item.detail;
-    setBusyIds((current) => current.includes(item.id) ? current : [...current, item.id]);
+    const prevQueuedDueAt = item.queuedDueAt;
+    const prevScheduledAt = item.scheduledAt;
+    const prevRecurrence = item.recurrence;
+    const prevRecurrenceWeekday = item.recurrenceWeekday;
+    const prevRecurrenceEndMs = item.recurrenceEndMs;
+    const prevRecurrenceMaxRetries = item.recurrenceMaxRetries;
+    const prevRecurrenceRetries = item.recurrenceRetries;
+    const addedBusy = !busyIdsRef.current.includes(item.id);
+    if (addedBusy) {
+      busyIdsRef.current = [...busyIdsRef.current, item.id];
+    }
+    setBusyIds(busyIdsRef.current);
     try {
+      if (item.scheduledAt || item.queuedDueAt !== undefined) {
+        await invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+      }
+      // Route by state, not by targetPath. A job that started, or
+      // is starting, its target not yet landed in the frontend,
+      // cancels through the backend, which owns the live task and
+      // the checkpoint. Only a job that never started cancels
+      // locally. The row flips to "Cancelling" BEFORE the invoke
+      // below: setting it after the await overwrote the
+      // "Cancelled" the backend event had already delivered,
+      // wedging the row on "Cancelling". If the invoke fails, the
+      // row goes back to the status and schedule it had, and a
+      // future wake is registered again.
       if (!startingIds.current.has(item.id) && !item.targetPath && item.status === "Queued") {
         // Never started: the durable row must flip too, or the job
         // would come back as Queued on the next startup. Awaited, not
-        // fire-and-forget — cancel_queued_job REFUSES once start_job
-        // has run, and the row must not flip locally when it does.
-        await invoke("cancel_queued_job", { jobId: item.id });
-        setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, status: "Cancelled", detail: "Cancelled" } : entry));
-        return;
+        // fire-and-forget: cancel_queued_job refuses once the start
+        // has claimed and recorded, and the row must not flip
+        // locally when it does. That refusal means the dispatcher
+        // won the race and the job is starting, so fall through to
+        // the live cancel below instead of giving up on the press.
+        try {
+          await invoke("cancel_queued_job", { jobId: item.id });
+          setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, status: "Cancelled", scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined, detail: "Cancelled" } : entry));
+          // A re-queue answer landing during the cancel may have
+          // registered a wake for the next run after the first
+          // wake cancel above. The series is over, so it goes.
+          void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+          return;
+        } catch (error) {
+          if (!String(error).startsWith("This download has already started")) throw error;
+        }
       }
       setItems((current) => current.map((entry) => entry.id === item.id
-        && !["Completed", "Failed", "Interrupted", "Cancelled"].includes(entry.status)
+        && !["Completed", "Cancelled"].includes(entry.status)
         // Cancel is never offered for live jobs, so this is only
-        // reachable if a caller bypasses the button gates — the backend
-        // keeps a live target either way, so the detail must not claim
-        // the partial was deleted.
-        ? { ...entry, status: "Cancelling", detail: item.live ? "Cancelling…" : "Cancelling and deleting partial file…" }
+        // reachable if a caller bypasses the button gates: the
+        // backend keeps a live target either way, so the detail
+        // must not claim the partial was deleted. A resting
+        // Failed series flips too, so its schedule clears with
+        // the flip and a re-queue answer cannot queue it again.
+        ? { ...entry, status: "Cancelling", scheduledAt: undefined, queuedDueAt: undefined, recurrence: undefined, recurrenceWeekday: undefined, recurrenceEndMs: undefined, recurrenceMaxRetries: undefined, recurrenceRetries: undefined, detail: item.live ? "Cancelling…" : "Cancelling and deleting partial file…" }
         : entry));
       await invoke("cancel_download", { jobId: item.id, targetPath: item.targetPath || "" });
+      void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
     } catch (error) {
       setItems((current) => current.map((entry) => entry.id === item.id && entry.status === "Cancelling"
-        ? { ...entry, status: prevStatus, detail: prevDetail }
+        ? { ...entry, status: prevStatus, detail: prevDetail, queuedDueAt: prevQueuedDueAt, scheduledAt: prevScheduledAt, recurrence: prevRecurrence, recurrenceWeekday: prevRecurrenceWeekday, recurrenceEndMs: prevRecurrenceEndMs, recurrenceMaxRetries: prevRecurrenceMaxRetries, recurrenceRetries: prevRecurrenceRetries }
         : entry));
+      // The wake was cancelled before the failed cancel, so a
+      // future run needs it registered again or a closed app
+      // sleeps through it. A past or due run needs none: the
+      // dispatcher in this session fires it.
+      if (prevScheduledAt && prevScheduledAt > Date.now()) {
+        void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(prevScheduledAt) }).catch(() => {});
+      }
       setNotice(String(error));
     }
-    finally { setBusyIds((current) => current.filter((id) => id !== item.id)); }
+    finally {
+      // Only the call that marked the row busy clears it: a
+      // remove already in flight keeps its guard.
+      if (addedBusy) {
+        busyIdsRef.current = busyIdsRef.current.filter((id) => id !== item.id);
+        setBusyIds(busyIdsRef.current);
+      }
+    }
   }
   async function remove(id: string) {
     // Fully ref-based busy guard: the state value in this closure may
@@ -1553,6 +2437,12 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       try {
         await invoke("remove_job", { jobId: id });
       } catch (error) {
+        // The wake was cancelled before the failed delete, so a
+        // row still waiting on a future run needs it back.
+        const local = itemsRef.current.find((entry) => entry.id === id);
+        if (local?.scheduledAt && local.scheduledAt > Date.now() && local.status !== "Cancelled") {
+          void invoke<string>("schedule_app_wake", { jobId: id, localDateTime: toLocalDateTimeInput(local.scheduledAt) }).catch(() => {});
+        }
         setItems((current) => current.map((entry) => entry.id === id
           ? { ...entry, error: "Could not remove from the job history, it will return on the next startup" }
           : entry));
@@ -1562,8 +2452,13 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       }
     }
     // The job is gone: its rate sample must not linger and skew the
-    // status-bar aggregate.
+    // status-bar aggregate, and a reconcile snapshot from before
+    // the remove must not add the row back.
+    removedJobIds.current.add(id);
     speedSamples.current.delete(id);
+    // A re-queue answer landing during the remove may have
+    // registered a wake after the first wake cancel above.
+    void invoke("cancel_app_wake", { jobId: id }).catch(() => {});
     // The filter keeps a Cancelling row, not just Downloading/Pausing —
     // removing the row while the backend is still cancelling would leave
     // the cancel event with no row to land on.
@@ -1606,8 +2501,28 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
         ? "One finished job could not be removed from the job history and will return on the next startup."
         : failedIds.size + " finished jobs could not be removed from the job history and will return on the next startup.");
     }
-    finished.forEach((item) => { if (!failedIds.has(item.id)) speedSamples.current.delete(item.id); });
-    setItems((current) => current.filter((item) => (item.status !== "Completed" && item.status !== "Cancelled") || failedIds.has(item.id)));
+    finished.forEach((item) => {
+      if (!failedIds.has(item.id)) {
+        removedJobIds.current.add(item.id);
+        speedSamples.current.delete(item.id);
+        // Same stray wake cleanup as remove: a re-queue answer
+        // during the clear may have registered one again.
+        void invoke("cancel_app_wake", { jobId: item.id }).catch(() => {});
+      } else if (item.scheduledAt && item.scheduledAt > Date.now()) {
+        // The delete failed and the row stays, so the wake
+        // cancelled above goes back for its future run.
+        const local = itemsRef.current.find((entry) => entry.id === item.id);
+        if (local?.scheduledAt && local.status !== "Cancelled") {
+          void invoke<string>("schedule_app_wake", { jobId: item.id, localDateTime: toLocalDateTimeInput(local.scheduledAt) }).catch(() => {});
+        }
+      }
+    });
+    // Drop by id, not by status: a resting series row a
+    // re-queue answer flipped back to Queued during the clear
+    // was still cleared by the user, and keeping it would fire
+    // a series whose durable row is already deleted.
+    const removedIds = new Set(finished.filter((item) => !failedIds.has(item.id)).map((item) => item.id));
+    setItems((current) => current.filter((item) => !removedIds.has(item.id) || item.status === "Downloading" || item.status === "Pausing" || item.status === "Cancelling"));
   }
   // Inspect a YouTube/social page with yt-dlp and list its formats as
   // variants (kind "ytdlp", representationId = format id). A missing
@@ -1650,13 +2565,23 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     }
   }
   async function decideLinkPairing(allow: boolean) {
-    if (!linkPairing) return;
+    // One answer at a time: a double click must not carry over
+    // and answer the next queued prompt as well.
+    if (!linkPairing || decidingPairing) return;
+    setDecidingPairing(true);
     const id = linkPairing.id;
-    setLinkPairing(null);
+    // Only this prompt leaves the queue; the next waiting prompt
+    // is shown at once and answered on its own. The id is marked
+    // dismissed first so a pull landing during the invoke cannot
+    // offer it again.
+    dismissedPairingIds.current.add(id);
+    pairingSeenSeq.current.delete(id);
+    setLinkPairings((current) => current.filter((prompt) => prompt.id !== id));
     try {
       await invoke("link_pairing_decision", { id, allow });
       if (allow) void loadLinkStatus();
     } catch { /* The request already ended on the backend side. */ }
+    finally { setDecidingPairing(false); }
   }
   async function loadYtDlpTools() {
     try {
@@ -1670,9 +2595,10 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     setYtdlpDownloading(tool);
     setYtdlpToolProgress({ tool: displayName, percent: 0 });
     try {
-      await invoke<string>("ensure_ytdlp_tool", { tool });
+      // The backend says what happened: downloaded, or already
+      // installed with nothing fetched. Never claim a download here.
+      setYtdlpUpdateStatus(await invoke<string>("ensure_ytdlp_tool", { tool }));
       setYtdlpToolProgress(null);
-      setYtdlpUpdateStatus(displayName + " downloaded and verified.");
       await loadYtDlpTools();
     } catch (error) {
       setYtdlpToolProgress(null);
@@ -1681,23 +2607,31 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
       setYtdlpDownloading(null);
     }
   }
-  async function checkYtDlpUpdate() {
-    // This button APPLIES an update, it does not just check: yt-dlp -U
+  async function updateTool(tool: "ytdlp" | "deno", displayName: string) {
+    // This button APPLIES an update, it does not just check: it
     // downloads and installs the latest release, so ask first.
+    const question = "Update " + displayName + "?\n\nThis downloads and installs the latest " + displayName + " release. It does not just check for one. The new version replaces the installed binary after it verifies.";
     let ok: boolean;
     try {
-      ok = await confirm("Update yt-dlp?\n\nThis downloads and installs the latest yt-dlp release — it does not just check for one. The new version replaces the installed binary.");
+      ok = await confirm(question);
     } catch {
-      ok = window.confirm("Update yt-dlp? This downloads and installs the latest yt-dlp release — it does not just check for one. The new version replaces the installed binary.");
+      ok = window.confirm(question);
     }
     if (!ok) return;
-    setYtdlpCheckingUpdate(true);
-    setYtdlpUpdateStatus("Updating yt-dlp…");
+    setYtdlpUpdating(tool);
+    // No progress line until bytes actually move: an up-to-date
+    // tool downloads nothing, and the UI must not suggest it did.
+    setYtdlpUpdateStatus("Checking for " + displayName + " updates…");
     try {
-      setYtdlpUpdateStatus(await invoke<string>("check_ytdlp_update"));
+      // Updated, already up to date, or why not: the backend
+      // message is the honest result, shown as-is.
+      setYtdlpUpdateStatus(await invoke<string>(tool === "ytdlp" ? "check_ytdlp_update" : "update_deno"));
       await loadYtDlpTools();
     } catch (error) { setYtdlpUpdateStatus(String(error)); }
-    finally { setYtdlpCheckingUpdate(false); }
+    finally {
+      setYtdlpToolProgress(null);
+      setYtdlpUpdating(null);
+    }
   }
   async function inspect(overrideUrl?: string) {
     const clean = (overrideUrl ?? videoUrl).trim();
@@ -2033,16 +2967,17 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
   // primary "+ Add" button (Motrix "+" pattern). Behaviour unchanged.
   // ThunderLink pairing prompt. One Allow click pairs the browser
   // for good; Deny (or ignoring it until it times out) leaves the
-  // extension unpaired and it must ask again.
+  // extension unpaired and it must ask again. Prompts queue in
+  // arrival order, each answered on its own.
   function linkPairingDialog() {
     if (!linkPairing) return null;
     return <div className="dialog-overlay" role="dialog" aria-label="Allow browser connection">
       <div className="dialog" onClick={(event) => event.stopPropagation()}>
         <div className="dialog-head"><div><h2>Allow this browser?</h2><p>The ThunderLoad extension in {linkPairing.browser} wants to connect to this app{linkPairing.extensionVersion ? " (extension " + linkPairing.extensionVersion + ")" : ""}.</p></div></div>
-        <div className="notice">Allowing lets that browser send downloads to ThunderLoad and see their progress. You can remove it any time in Settings, under Browser link. Only allow browsers you installed the extension in yourself.</div>
+        <div className="notice">Allowing lets that browser send downloads to ThunderLoad and see their progress. You can remove it any time in Settings, under Browser link. Only allow browsers you installed the extension in yourself.{linkPairings.length > 1 ? " " + linkPairings.length + " browsers are waiting; each one is answered separately." : ""}</div>
         <div className="dialog-foot">
-          <button className="quiet-button" onClick={() => void decideLinkPairing(false)}>Deny</button>
-          <button className="primary-button" onClick={() => void decideLinkPairing(true)}>Allow</button>
+          <button className="quiet-button" disabled={decidingPairing} onClick={() => void decideLinkPairing(false)}>Deny</button>
+          <button className="primary-button" disabled={decidingPairing} onClick={() => void decideLinkPairing(true)}>Allow</button>
         </div>
       </div>
     </div>;
@@ -2198,6 +3133,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           so it shows on every page — it used to render only on
           Downloads (and inside the Add dialog), leaving Queues,
           Scheduler and Settings silent. */}
+        {jobStoreError && <div className="notice store-error" role="alert">{jobStoreErrorText(jobStoreError)}</div>}
         {notice !== "Ready." && <div className="notice">{notice}</div>}
 
         {page === "downloads" && <>
@@ -2301,22 +3237,23 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
           </div>
           <div className="rule" />
           <div className="settings-section">
-            <div><h2>YouTube &amp; social downloads</h2><p>YouTube and social video pages are downloaded with yt-dlp (Deno runs its JavaScript for full quality). Neither tool is bundled with the installer — download each once, here, and ThunderLoad verifies it before use.</p></div>
+            <div><h2>YouTube &amp; social downloads</h2><p>YouTube and social video pages are downloaded with yt-dlp (Deno runs its JavaScript for full quality). Neither tool is bundled with the installer. Download each once, here, and ThunderLoad verifies it before use. An installed tool shows its version and can be updated from here.</p></div>
             <div className="setting-row">
               <div><strong>yt-dlp {ytdlpTools ? (ytdlpTools.ytdlp.present ? (ytdlpTools.ytdlp.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.ytdlp.version ? " · " + ytdlpTools.ytdlp.version : "")) : "· Not installed") : "· Checking…"}</strong><small>Extracts video formats from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch and Vimeo.</small></div>
-              <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null}>Download yt-dlp</button>
+              {ytdlpTools?.ytdlp.present && ytdlpTools.ytdlp.verified === true
+                ? <button className="secondary-button" onClick={() => void updateTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpUpdating === "ytdlp" ? "Updating…" : "Update yt-dlp"}</button>
+                : <button className="secondary-button" onClick={() => void downloadYtDlpTool("ytdlp", "yt-dlp")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpTools?.ytdlp.present ? "Re-download yt-dlp" : "Download yt-dlp"}</button>}
             </div>
             {ytdlpToolProgress?.tool === "yt-dlp" && <div className="notice settings-notice">yt-dlp download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             <div className="setting-row">
               <div><strong>Deno {ytdlpTools ? (ytdlpTools.deno.present ? (ytdlpTools.deno.verified !== true ? "· Verification failed" : "· Installed" + (ytdlpTools.deno.version ? " · " + ytdlpTools.deno.version : "")) : "· Not installed") : "· Checking…"}</strong><small>JavaScript runtime yt-dlp needs for YouTube's full quality. Without it, YouTube falls back to fewer formats.</small></div>
-              <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null}>Download Deno</button>
+              {ytdlpTools?.deno.present && ytdlpTools.deno.verified === true
+                ? <button className="secondary-button" onClick={() => void updateTool("deno", "Deno")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpUpdating === "deno" ? "Updating…" : "Update Deno"}</button>
+                : <button className="secondary-button" onClick={() => void downloadYtDlpTool("deno", "Deno")} disabled={ytdlpDownloading !== null || ytdlpUpdating !== null}>{ytdlpTools?.deno.present ? "Re-download Deno" : "Download Deno"}</button>}
             </div>
             {ytdlpToolProgress?.tool === "Deno" && <div className="notice settings-notice">Deno download ho raha hai{ytdlpToolProgress.percent !== undefined ? " — " + Math.round(ytdlpToolProgress.percent) + "%" : "…"}{toolSpeedEta()}</div>}
             {ytdlpUpdateStatus && <div className="notice settings-notice">{ytdlpUpdateStatus}</div>}
-            <div className="setting-row">
-              <div><strong>Update yt-dlp</strong><small>YouTube changes often — an extractor error usually means yt-dlp needs an update. This downloads and installs the latest release.</small></div>
-              <button className="secondary-button" onClick={() => void checkYtDlpUpdate()} disabled={ytdlpCheckingUpdate}>{ytdlpCheckingUpdate ? "Updating…" : "Update yt-dlp"}</button>
-            </div>
+            <p className="footnote">YouTube changes often, so an extractor error usually means yt-dlp or Deno needs an update. Update checks the latest release and installs it only after it verifies; if the installed copy is already current, nothing is downloaded.</p>
             <div className="setting-row">
               <div><strong>Download it yourself instead</strong><small>Drop the file in the tools folder. ThunderLoad picks it up automatically.</small></div>
               <div style={{ display: "flex", gap: "8px" }}>

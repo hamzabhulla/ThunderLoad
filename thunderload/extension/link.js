@@ -435,6 +435,8 @@
         return { event: "download.cancelled", jobId };
       case "download-paused":
         return { event: "download.paused", jobId };
+      case "download-queued":
+        return { event: "download.queued", jobId };
       case "ytdlp-tool-progress":
         return {
           event: "ytdlp.tool_progress",
@@ -465,6 +467,8 @@
       if (event.progress.phase) next.detail = event.progress.phase;
     } else if (event.event === "download.paused") {
       next.state = "Paused";
+    } else if (event.event === "download.queued") {
+      next.state = "Queued";
     } else if (event.event === "download.complete") {
       next.state = "Completed";
       next.percent = 100;
