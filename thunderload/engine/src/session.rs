@@ -27,16 +27,18 @@
 //!   origin, and the engine re-checks per request, so a compromised or
 //!   buggy extension cannot make the engine send cookies to an
 //!   unrelated host.
-//! - Redirects: reqwest strips the Cookie header when following a
-//!   redirect to a different origin (see the
-//!   `session_cookies_are_not_sent_on_cross_origin_redirect` test), so
-//!   a same-origin URL that redirects elsewhere cannot leak the
-//!   handoff either.
+//! - Redirects: the engine follows them itself
+//!   (`send_following_redirects`) and re-scopes Cookie and Referer
+//!   against the target origin on every hop, so a same-origin URL
+//!   that redirects elsewhere, or downgrades https to http on the
+//!   same host and port, cannot leak the handoff either. reqwest's
+//!   own redirect handling is not used for this: it strips Cookie
+//!   only when the host or port changes and never strips Referer.
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{self, HeaderValue};
-use reqwest::RequestBuilder;
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::Url;
@@ -202,8 +204,10 @@ impl SessionHeaders {
     /// fetch carries no credentials, so the only thing the other host
     /// learns is the page URL. A session WITH cookies (a browser
     /// session) never sends a cross-origin Referer, manifest or not.
-    /// Segment, key and direct downloads always go through `apply`,
-    /// never here.
+    /// On a redirect the exception stays on the manifest origin the
+    /// job pointed at; a hop to a third origin drops the Referer
+    /// (see `send_following_redirects`). Segment, key and direct
+    /// downloads always go through `apply`, never here.
     pub fn apply_manifest(&self, request: RequestBuilder, url: &str) -> RequestBuilder {
         self.apply_inner(request, url, true)
     }
@@ -217,17 +221,8 @@ impl SessionHeaders {
                 }
             }
         }
-        if let Some(referer) = &self.referer {
-            let referer_origin = Self::origin_of(referer);
-            let same_origin =
-                referer_origin.is_some() && referer_origin == Self::origin_of(url);
-            // Cross-origin only for a manifest fetch from a session
-            // with no cookies (a desktop referer-only handoff). A
-            // browser session's cookies stay same-origin-only, and a
-            // non-manifest fetch never sends it cross-origin.
-            let cross_origin_manifest =
-                manifest && self.cookies.is_none() && referer_origin.is_some() && !same_origin;
-            if same_origin || cross_origin_manifest {
+        if self.referer_applies(url, manifest, true) {
+            if let Some(referer) = &self.referer {
                 if let Ok(value) = HeaderValue::from_str(referer) {
                     request = request.header(header::REFERER, value);
                 }
@@ -239,6 +234,28 @@ impl SessionHeaders {
             }
         }
         request
+    }
+
+    /// True when the Referer may be sent to `url`: the request origin
+    /// equals the page origin, or this is a manifest fetch from a
+    /// referer-only session and `manifest_cross_origin` allows the
+    /// cross-origin exception for this target. The initial manifest
+    /// request allows it (that host is the one the job pointed at);
+    /// a redirect hop allows it only when the target is still on
+    /// that initial origin, so the exception cannot be handed on to
+    /// whatever host the manifest host redirects to.
+    fn referer_applies(&self, url: &str, manifest: bool, manifest_cross_origin: bool) -> bool {
+        let Some(referer) = &self.referer else {
+            return false;
+        };
+        let referer_origin = Self::origin_of(referer);
+        if referer_origin.is_none() {
+            return false;
+        }
+        if referer_origin == Self::origin_of(url) {
+            return true;
+        }
+        manifest && manifest_cross_origin && self.cookies.is_none()
     }
 }
 
@@ -306,10 +323,17 @@ pub fn auth_failure_label(error: &anyhow::Error) -> Option<&'static str> {
 /// login message. For the `send().await` / `error_for_status()` sites
 /// in the fetch helpers, where the error has not been wrapped yet.
 pub fn map_auth_error(error: reqwest::Error) -> anyhow::Error {
-    let wrapped = anyhow::Error::new(error);
-    match auth_failure_label(&wrapped) {
+    relabel_auth_error(anyhow::Error::new(error))
+}
+
+/// The same relabelling for an error that is already an anyhow
+/// error, which is what `send_following_redirects` returns. The
+/// reqwest error stays in the chain when there is no label, so
+/// status and transport classification downstream still works.
+pub fn relabel_auth_error(error: anyhow::Error) -> anyhow::Error {
+    match auth_failure_label(&error) {
         Some(label) => anyhow::Error::msg(label),
-        None => wrapped,
+        None => error,
     }
 }
 
@@ -596,28 +620,153 @@ pub fn validate_public_http_url(url: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-/// Redirect policy for every engine HTTP client: at most 10 hops
-/// (the same limit `Policy::limited(10)` enforced before), and every
-/// hop's target must pass `validate_public_http_url`. A hop to a
-/// non-HTTP(S) URL or a local/private address fails the whole request
-/// with a clear error instead of being followed silently — so a
-/// public URL that redirects at a private host can no longer turn the
-/// engine into an SSRF probe. Each hop is also resolved through the
-/// client's `ValidatingResolver`, so a redirect target that resolves
-/// to a private address is blocked at connect time, not just by URL
-/// string.
-pub fn validated_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() > 10 {
-            return attempt.error("Too many redirects (limit 10)");
+/// Send one request, following redirects in the engine instead of
+/// in reqwest, and return the final response. Every engine client
+/// is built with `Policy::none()` and every send goes through here,
+/// because reqwest's redirect handling cannot re-scope headers by
+/// origin: it strips Cookie only when the host or port changes (so
+/// https://host:8443 redirecting to http://host:8443 keeps the
+/// cookie on plaintext) and it never strips Referer (so a
+/// same-origin download redirecting cross-origin leaks the page
+/// Referer). Here each hop re-evaluates the session against the
+/// target origin, the same rule the initial request used.
+///
+/// The rest of the redirect behaviour matches what reqwest did:
+/// 301/302/303/307/308 with a resolvable Location are followed, at
+/// most 10 hops, a 303 (or a 301/302 answering a POST) is retried
+/// as a GET without a body, and other headers such as Range carry
+/// over. Every hop's target must pass `validate_public_http_url`:
+/// a hop to a non-HTTP(S) URL or a local/private address fails the
+/// whole request with a clear error instead of being followed, so
+/// a public URL that redirects at a private host cannot turn the
+/// engine into an SSRF probe. Each hop is also resolved through
+/// the client's `ValidatingResolver`, so a redirect target that
+/// resolves to a private address is blocked at connect time, not
+/// just by URL string. A redirect whose request body cannot be
+/// cloned is returned unfollowed, as reqwest returned it; engine
+/// requests are GET/HEAD without bodies, so that path is only a
+/// guard. Transport failures keep the reqwest error in the chain.
+pub async fn send_following_redirects(
+    client: &Client,
+    request: RequestBuilder,
+    session: Option<&SessionHeaders>,
+    manifest: bool,
+) -> Result<Response> {
+    let mut request = request.build()?;
+    let initial_origin = SessionHeaders::origin_of(request.url().as_str());
+    let mut followed = 0_usize;
+    loop {
+        let template = request.try_clone();
+        let previous = request.url().clone();
+        let response = client.execute(request).await?;
+        let status = response.status();
+        if !matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok(response);
         }
-        match validate_public_http_url(attempt.url().as_str()) {
-            Ok(_) => attempt.follow(),
-            Err(error) => attempt.error(format!(
-                "Redirect target failed validation: {error}"
-            )),
+        let next = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| previous.join(value).ok());
+        let Some(next) = next else {
+            return Ok(response);
+        };
+        if followed >= 10 {
+            return Err(anyhow!("Too many redirects (limit 10)"));
         }
-    })
+        validate_public_http_url(next.as_str())
+            .map_err(|error| anyhow!("Redirect target failed validation: {error}"))?;
+        let Some(mut next_request) = template else {
+            return Ok(response);
+        };
+        let drop_body = match status {
+            reqwest::StatusCode::SEE_OTHER => *next_request.method() != reqwest::Method::HEAD,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::FOUND => {
+                *next_request.method() == reqwest::Method::POST
+            }
+            _ => false,
+        };
+        if drop_body {
+            *next_request.method_mut() = reqwest::Method::GET;
+            *next_request.body_mut() = None;
+            for name in [
+                header::CONTENT_TYPE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_ENCODING,
+                header::TRANSFER_ENCODING,
+            ] {
+                next_request.headers_mut().remove(name);
+            }
+        }
+        retarget_headers(
+            next_request.headers_mut(),
+            session,
+            manifest,
+            initial_origin.as_deref(),
+            &previous,
+            &next,
+        );
+        *next_request.url_mut() = next;
+        followed += 1;
+        request = next_request;
+    }
+}
+
+/// Re-scope the sensitive headers for one redirect hop. With a
+/// session, Cookie and Referer are removed and re-added only when
+/// the target origin allows them, so a same-origin hop keeps both
+/// and any other hop (another host, another port, or https down to
+/// http on the same host and port) sends neither. Without a
+/// session, a cross-origin hop still drops Cookie and Referer
+/// rather than trusting that none was set by hand. Authorization
+/// style headers drop on any cross-origin hop and are not restored
+/// if a later hop comes back.
+fn retarget_headers(
+    headers: &mut HeaderMap,
+    session: Option<&SessionHeaders>,
+    manifest: bool,
+    initial_origin: Option<&str>,
+    previous: &Url,
+    next: &Url,
+) {
+    let next_origin = next.origin().ascii_serialization();
+    if previous.origin().ascii_serialization() != next_origin {
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::PROXY_AUTHORIZATION);
+        headers.remove(header::WWW_AUTHENTICATE);
+        headers.remove("cookie2");
+        if session.is_none() {
+            headers.remove(header::COOKIE);
+            headers.remove(header::REFERER);
+        }
+    }
+    let Some(session) = session else {
+        return;
+    };
+    headers.remove(header::COOKIE);
+    headers.remove(header::REFERER);
+    if session.cookies_apply_to(next.as_str()) {
+        if let Some(cookies) = &session.cookies {
+            if let Ok(value) = HeaderValue::from_str(cookies) {
+                headers.insert(header::COOKIE, value);
+            }
+        }
+    }
+    let manifest_cross_origin = initial_origin == Some(next_origin.as_str());
+    if session.referer_applies(next.as_str(), manifest, manifest_cross_origin) {
+        if let Some(referer) = &session.referer {
+            if let Ok(value) = HeaderValue::from_str(referer) {
+                headers.insert(header::REFERER, value);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -999,16 +1148,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validated_redirect_policy_revalidates_each_hop() {
+    async fn redirect_hops_are_revalidated_before_following() {
         // A redirect hop to a non-HTTP(S) URL must fail the
         // request, while a hop to another public-URL-shaped target
         // is still followed. (In test builds the validator allows
         // localhost, so the "public" hop here is a second local
-        // path; the scheme check is what this test can prove. A
-        // `file:` hop is not used: tower-http cannot resolve it to
-        // a URI at all, so it returns the 302 un-followed without
-        // ever consulting the policy — still never fetched, but not
-        // a policy test. `ftp:` resolves and reaches the policy.)
+        // path; the scheme check is what this test can prove.)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1048,33 +1193,22 @@ mod tests {
             }
         });
         let client = reqwest::Client::builder()
-            .redirect(validated_redirect_policy())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let blocked = client
-            .get(format!("http://{addr}/hop"))
-            .send()
-            .await;
-        assert!(blocked.is_err(), "a redirect to ftp:// must fail, not be followed");
-        // The validation message rides on the error's source chain
-        // ("error following redirect for url (...)" wraps it).
-        let blocked_err = blocked.unwrap_err();
-        let mut chain = blocked_err.to_string();
-        {
-            use std::error::Error as _;
-            let mut source = blocked_err.source();
-            while let Some(err) = source {
-                chain.push_str(&format!(" <- {err}"));
-                source = err.source();
-            }
-        }
+        let hop = format!("http://{addr}/hop");
+        let blocked = send_following_redirects(&client, client.get(&hop), None, false).await;
         assert!(
-            chain.contains("Redirect target failed validation"),
-            "the error must name the failed redirect validation: {chain}"
+            blocked.is_err(),
+            "a redirect to ftp:// must fail, not be followed"
         );
-        let followed = client
-            .get(format!("http://{addr}/ok"))
-            .send()
+        let blocked_err = blocked.unwrap_err().to_string();
+        assert!(
+            blocked_err.contains("Redirect target failed validation"),
+            "the error must name the failed redirect validation: {blocked_err}"
+        );
+        let ok = format!("http://{addr}/ok");
+        let followed = send_following_redirects(&client, client.get(&ok), None, false)
             .await
             .unwrap();
         assert_eq!(followed.status(), reqwest::StatusCode::OK);
@@ -1088,14 +1222,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validated_redirect_policy_stops_after_ten_redirects() {
-        // The cap at `validated_redirect_policy`: a chain of 11
+    async fn redirect_following_stops_after_ten_redirects() {
+        // The cap in `send_following_redirects`: a chain of 11
         // redirects must fail with the limit named, and the final
         // URL must never be fetched. Paths /0 .. /10 each redirect
-        // to the next hop; /11 is the final 200. `attempt.previous()`
-        // includes the initial URL, so the `> 10` check fires on
-        // the 11th redirect decision — 10 hops followed, 11 requests
-        // served — and the chain never reaches /11.
+        // to the next hop; /11 is the final 200. Ten hops are
+        // followed, the 11th redirect answer fails the request,
+        // 11 requests are served, and the chain never reaches /11.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1123,8 +1256,7 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&request);
                 let path = text.split_whitespace().nth(1).unwrap_or("");
-                let hop: Option<u32> =
-                    path.strip_prefix('/').and_then(|n| n.parse().ok());
+                let hop: Option<u32> = path.strip_prefix('/').and_then(|n| n.parse().ok());
                 let reply = match hop {
                     Some(n) if n <= 10 => format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://{addr}/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1141,27 +1273,19 @@ mod tests {
             }
         });
         let client = reqwest::Client::builder()
-            .redirect(validated_redirect_policy())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let result = client.get(format!("http://{addr}/0")).send().await;
+        let start = format!("http://{addr}/0");
+        let result = send_following_redirects(&client, client.get(&start), None, false).await;
         assert!(
             result.is_err(),
             "an 11-redirect chain must fail at the cap, not be followed to the end"
         );
-        let err = result.unwrap_err();
-        let mut chain = err.to_string();
-        {
-            use std::error::Error as _;
-            let mut source = err.source();
-            while let Some(e) = source {
-                chain.push_str(&format!(" <- {e}"));
-                source = e.source();
-            }
-        }
+        let err = result.unwrap_err().to_string();
         assert!(
-            chain.contains("Too many redirects (limit 10)"),
-            "the error must name the redirect limit: {chain}"
+            err.contains("Too many redirects (limit 10)"),
+            "the error must name the redirect limit: {err}"
         );
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::Relaxed),
@@ -1169,5 +1293,258 @@ mod tests {
             "exactly the initial request plus the 10 hops the cap allows: /11 must never be fetched"
         );
         serve.abort();
+    }
+
+    /// One capture server for the redirect tests: /cross redirects
+    /// to `cross_target`, /same redirects to its own /final, and
+    /// every request records its path and whether Cookie and
+    /// Referer headers arrived.
+    async fn spawn_capture_server(
+        cross_target: Option<String>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_seen = seen.clone();
+        let serve = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(_) => return,
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            request.extend_from_slice(&buffer[..count]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                let has = |name: &str| {
+                    text.lines().any(|line| {
+                        line.split_once(':')
+                            .is_some_and(|(key, _)| key.eq_ignore_ascii_case(name))
+                    })
+                };
+                thread_seen
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), has("cookie"), has("referer")));
+                let reply = match path.as_str() {
+                    "/cross" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        cross_target.as_deref().unwrap_or("/final")
+                    ),
+                    "/same" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+                        .to_string(),
+                };
+                if stream.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (addr, seen, serve)
+    }
+
+    /// A same-origin redirect keeps the session cookie and page
+    /// referer; a redirect to another origin (here another port on
+    /// the same host) sends neither. reqwest's own redirect
+    /// handling stripped the cookie here but kept the referer.
+    #[tokio::test]
+    async fn redirect_hops_rescope_cookie_and_referer_by_origin() {
+        let (other_addr, other_seen, other_serve) = spawn_capture_server(None).await;
+        let (addr, seen, serve) =
+            spawn_capture_server(Some(format!("http://{other_addr}/final"))).await;
+        let origin = format!("http://{addr}");
+        let session = SessionHeaders {
+            cookies: Some("session=abc".to_string()),
+            referer: Some(format!("{origin}/page")),
+            user_agent: None,
+            origin: Some(origin.clone()),
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let cross = format!("{origin}/cross");
+        let response = send_following_redirects(
+            &client,
+            session.apply(client.get(&cross), &cross),
+            Some(&session),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "done");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("/cross".to_string(), true, true)],
+            "the origin must see the cookie and referer on the first request"
+        );
+        assert_eq!(
+            other_seen.lock().unwrap().as_slice(),
+            [("/final".to_string(), false, false)],
+            "the cross-origin redirect target must see neither header"
+        );
+
+        let same = format!("{origin}/same");
+        let response = send_following_redirects(
+            &client,
+            session.apply(client.get(&same), &same),
+            Some(&session),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "done");
+        assert_eq!(
+            seen.lock().unwrap().last().cloned(),
+            Some(("/final".to_string(), true, true)),
+            "a same-origin redirect must keep the cookie and referer"
+        );
+        serve.abort();
+        other_serve.abort();
+    }
+
+    /// The hop policy itself, including the case a local wire test
+    /// cannot reach without a TLS fixture: https down to http on
+    /// the same host and port is a different origin, so the cookie
+    /// and referer drop even though reqwest kept the cookie there.
+    /// The manifest referer exception stays on the origin the job
+    /// pointed at and is not handed to a third origin.
+    #[test]
+    fn redirect_hop_drops_session_headers_on_https_downgrade() {
+        let browser = SessionHeaders {
+            cookies: Some("session=abc".to_string()),
+            referer: Some("https://127.0.0.1:8443/page".to_string()),
+            user_agent: None,
+            origin: Some("https://127.0.0.1:8443".to_string()),
+        };
+        let desktop = SessionHeaders::with_referer(Some("https://example.com/page")).unwrap();
+        // (session, manifest, initial origin, previous, next, cookie, referer)
+        let cases: Vec<(&SessionHeaders, bool, &str, &str, &str, bool, bool)> = vec![
+            (
+                &browser,
+                false,
+                "https://127.0.0.1:8443",
+                "https://127.0.0.1:8443/file",
+                "http://127.0.0.1:8443/file",
+                false,
+                false,
+            ),
+            (
+                &browser,
+                false,
+                "https://127.0.0.1:8443",
+                "https://127.0.0.1:8443/file",
+                "https://127.0.0.1:8443/other",
+                true,
+                true,
+            ),
+            (
+                &browser,
+                false,
+                "https://127.0.0.1:8443",
+                "https://127.0.0.1:8443/file",
+                "https://127.0.0.1:9443/file",
+                false,
+                false,
+            ),
+            (
+                &browser,
+                true,
+                "https://127.0.0.1:8443",
+                "https://127.0.0.1:8443/list.m3u8",
+                "https://cdn.example.net/list.m3u8",
+                false,
+                false,
+            ),
+            (
+                &desktop,
+                true,
+                "https://cdn.example.net",
+                "https://cdn.example.net/list.m3u8",
+                "https://cdn.example.net/media.m3u8",
+                false,
+                true,
+            ),
+            (
+                &desktop,
+                true,
+                "https://cdn.example.net",
+                "https://cdn.example.net/list.m3u8",
+                "https://other.example.net/media.m3u8",
+                false,
+                false,
+            ),
+            (
+                &desktop,
+                true,
+                "https://cdn.example.net",
+                "https://cdn.example.net/list.m3u8",
+                "https://example.com/media.m3u8",
+                false,
+                true,
+            ),
+            (
+                &desktop,
+                false,
+                "https://example.com",
+                "https://example.com/file",
+                "https://cdn.example.net/file",
+                false,
+                false,
+            ),
+        ];
+        for (session, manifest, initial, previous, next, cookie, referer) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_static("session=abc"));
+            headers.insert(
+                header::REFERER,
+                HeaderValue::from_str(session.referer.as_deref().unwrap()).unwrap(),
+            );
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+            retarget_headers(
+                &mut headers,
+                Some(session),
+                manifest,
+                Some(initial),
+                &Url::parse(previous).unwrap(),
+                &Url::parse(next).unwrap(),
+            );
+            assert_eq!(
+                headers.contains_key(header::COOKIE),
+                cookie,
+                "cookie for {previous} -> {next}"
+            );
+            assert_eq!(
+                headers.contains_key(header::REFERER),
+                referer,
+                "referer for {previous} -> {next}"
+            );
+            let same_origin =
+                SessionHeaders::origin_of(previous) == SessionHeaders::origin_of(next);
+            assert_eq!(
+                headers.contains_key(header::AUTHORIZATION),
+                same_origin,
+                "authorization for {previous} -> {next}"
+            );
+        }
     }
 }

@@ -712,7 +712,9 @@ fn shared_client() -> Result<reqwest::Client> {
     }
     let built = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 ThunderLoad/0.1")
-        .redirect(crate::session::validated_redirect_policy())
+        // Redirects are followed by send_following_redirects so the
+        // session headers can be re-scoped by origin on every hop.
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(
             crate::session::ValidatingResolver::from_env(),
         ))
@@ -758,8 +760,7 @@ async fn fetch_page_html(
     crate::session::validate_public_http_url(page_url)?;
     let client = shared_client()?;
     let request = crate::session::apply_session(session, client.get(page_url), page_url);
-    let response = request
-        .send()
+    let response = crate::session::send_following_redirects(&client, request, session, false)
         .await
         .context("Could not fetch the page")?;
     // A 401/403 is the login wall, show the label alone;

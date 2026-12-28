@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Context, Result};
-use crate::session::{apply_session, map_auth_error, SessionHeaders, AUTH_REQUIRED_MESSAGE};
+use crate::session::{
+    apply_session, map_auth_error, relabel_auth_error, send_following_redirects, SessionHeaders,
+    AUTH_REQUIRED_MESSAGE,
+};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -187,7 +190,7 @@ struct RangeProbe {
 /// single byte before falling back to one connection; only trust a strict 206.
 async fn probe_range_support(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Option<RangeProbe> {
     let request = apply_session(session, client.get(url).header(header::RANGE, "bytes=0-0"), url);
-    let response = request.send().await.ok()?;
+    let response = send_following_redirects(client, request, session, false).await.ok()?;
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return None;
     }
@@ -222,7 +225,9 @@ fn client() -> Result<Client> {
         .user_agent("ThunderLoad/0.1 (download manager)")
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(READ_TIMEOUT)
-        .redirect(crate::session::validated_redirect_policy())
+        // Redirects are followed by send_following_redirects so the
+        // session headers can be re-scoped by origin on every hop.
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(
             crate::session::ValidatingResolver::from_env(),
         ))
@@ -246,7 +251,7 @@ pub async fn download_url(
         let client = client()?;
         let head_request = client.head(url);
         let head_request = apply_session(session, head_request, url);
-        let head = head_request.send().await.ok();
+        let head = send_following_redirects(&client, head_request, session, false).await.ok();
         // Fail fast on a webpage HEAD, before the segmented path can
         // save the page as a file. A HEAD that omits Content-Type is
         // still caught: the sequential fallback checks the GET response,
@@ -369,12 +374,13 @@ async fn download_sequential(
     // must interrupt the send promptly, not after 30 s. The send future
     // is re-polled across loop iterations (never re-issued). No bytes
     // exist yet at this point, so Pause/Cancel just end the call.
-    let mut send_fut = request.send();
+    let send_fut = send_following_redirects(client, request, session, false);
+    tokio::pin!(send_fut);
     let response = loop {
         tokio::select! {
             result = &mut send_fut => match result {
                 Ok(response) => break response,
-                Err(error) => return Err(map_auth_error(error)),
+                Err(error) => return Err(relabel_auth_error(error)),
             },
             changed = control.changed() => {
                 if changed.is_err() {
@@ -559,7 +565,7 @@ async fn download_segmented(
             if let Some(validator_value) = validator.as_deref() {
                 request = request.header(header::IF_RANGE, validator_value);
             }
-            let response = request.send().await?;
+            let response = send_following_redirects(&client, request, session.as_ref(), false).await?;
             if validator.as_deref().is_some_and(|expected| !response_matches_validator(response.headers(), expected)) {
                 return Err(anyhow!("The media resource changed during the segmented download"));
             }
@@ -1363,7 +1369,7 @@ async fn fetch_server_info(
     probe: bool,
 ) -> ServerInfo {
     let head_request = apply_session(session, client.head(url), url);
-    let head = head_request.send().await.ok();
+    let head = send_following_redirects(client, head_request, session, false).await.ok();
     // Read the total from the Content-Length header, NOT from
     // response.content_length(): for a HEAD response hyper reports the body
     // size, which is always 0, so content_length() would report a total of 0.
@@ -1892,7 +1898,8 @@ async fn download_segment_range(
     // disconnect must interrupt the segment promptly, not after 30 s.
     // The send future is re-polled across loop iterations (never
     // re-issued), so a re-sent Running mark just keeps waiting.
-    let mut send_fut = request.send();
+    let send_fut = send_following_redirects(client, request, session, false);
+    tokio::pin!(send_fut);
     let response = loop {
         tokio::select! {
             result = &mut send_fut => break result?,
@@ -3293,7 +3300,8 @@ async fn download_sequential_resumable(
             // in flight — a disconnect must interrupt the run
             // promptly, not after 30 s. The send future is re-polled
             // across loop iterations (never re-issued).
-            let mut send_fut = request.send();
+            let send_fut = send_following_redirects(&client, request, session, false);
+            tokio::pin!(send_fut);
             let send_result = loop {
                 tokio::select! {
                     result = &mut send_fut => break result,
@@ -3338,7 +3346,7 @@ async fn download_sequential_resumable(
                 }
                 Ok(response) => break response,
                 Err(error) => {
-                    let wrapped = anyhow::Error::new(error);
+                    let wrapped = error;
                     if is_transient_segment_error(&wrapped)
                         && attempt < MAX_SEGMENT_ATTEMPTS
                     {
@@ -3450,7 +3458,7 @@ async fn download_sequential_resumable(
                 eprintln!("[ThunderLoad] abandoning resume for {url}: the server's 206 response does not match the checkpoint; restarting from byte 0");
             }
             let restart = apply_session(session, client.get(url), url);
-            response = restart.send().await.context("Could not restart a changed download")?.error_for_status().map_err(map_auth_error)?;
+            response = send_following_redirects(&client, restart, session, false).await.context("Could not restart a changed download")?.error_for_status().map_err(map_auth_error)?;
             append = false;
             let _ = fs::remove_file(&part).await;
         }
@@ -3619,7 +3627,7 @@ async fn download_sequential_resumable(
                         }
                     }
                     let request = apply_session(session, request, url);
-                    match request.send().await {
+                    match send_following_redirects(&client, request, session, false).await {
                         Ok(retry_response)
                             if is_transient_http_status(retry_response.status()) =>
                         {
@@ -3815,7 +3823,7 @@ async fn download_sequential_resumable(
                             break;
                         }
                         Err(error) => {
-                            let wrapped = anyhow::Error::new(error);
+                            let wrapped = error;
                             if !is_transient_segment_error(&wrapped)
                                 || stream_attempt >= MAX_SEGMENT_ATTEMPTS
                             {
@@ -5382,16 +5390,18 @@ mod resumable_http_tests {
     }
 
     /// Serves a 302 to `target` for any GET (HEAD is answered directly),
-    /// and records whether a Cookie header arrived. The target is a
-    /// different origin (different port), so the Cookie header must not
-    /// follow the redirect.
-    fn spawn_redirect_server(target: String) -> (String, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    /// and records whether Cookie and Referer headers arrived. The
+    /// target is a different origin (different port), so neither header
+    /// may follow the redirect.
+    fn spawn_redirect_server(target: String) -> (String, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let saw_cookie = Arc::new(AtomicBool::new(false));
+        let saw_referer = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_saw_cookie = saw_cookie.clone();
+        let thread_saw_referer = saw_referer.clone();
         let thread_shutdown = shutdown.clone();
         let handle = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::Relaxed) {
@@ -5423,6 +5433,12 @@ mod resumable_http_tests {
                 });
                 if has_cookie {
                     thread_saw_cookie.store(true, Ordering::Relaxed);
+                }
+                let has_referer = request.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("referer"))
+                });
+                if has_referer {
+                    thread_saw_referer.store(true, Ordering::Relaxed);
                 }
                 let first = request.lines().next().unwrap_or_default();
                 if first.starts_with("HEAD ") {
@@ -5437,18 +5453,20 @@ mod resumable_http_tests {
                 let _ = stream.write_all(headers.as_bytes());
             }
         });
-        (format!("http://{address}/file.bin"), saw_cookie, shutdown, handle)
+        (format!("http://{address}/file.bin"), saw_cookie, saw_referer, shutdown, handle)
     }
 
     /// Serves its file to any GET (HEAD answered directly) and records
-    /// whether a Cookie header arrived.
-    fn spawn_plain_file_server() -> (String, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    /// whether Cookie and Referer headers arrived.
+    fn spawn_plain_file_server() -> (String, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let saw_cookie = Arc::new(AtomicBool::new(false));
+        let saw_referer = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_saw_cookie = saw_cookie.clone();
+        let thread_saw_referer = saw_referer.clone();
         let thread_shutdown = shutdown.clone();
         let handle = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::Relaxed) {
@@ -5480,6 +5498,12 @@ mod resumable_http_tests {
                 });
                 if has_cookie {
                     thread_saw_cookie.store(true, Ordering::Relaxed);
+                }
+                let has_referer = request.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("referer"))
+                });
+                if has_referer {
+                    thread_saw_referer.store(true, Ordering::Relaxed);
                 }
                 let first = request.lines().next().unwrap_or_default();
                 if first.starts_with("HEAD ") {
@@ -5501,13 +5525,13 @@ mod resumable_http_tests {
                 }
             }
         });
-        (format!("http://{address}/file.bin"), saw_cookie, shutdown, handle)
+        (format!("http://{address}/file.bin"), saw_cookie, saw_referer, shutdown, handle)
     }
 
     #[tokio::test]
     async fn session_cookies_are_not_sent_on_cross_origin_redirect() {
-        let (file_url, file_saw_cookie, file_shutdown, file_server) = spawn_plain_file_server();
-        let (url, origin_saw_cookie, redirect_shutdown, redirect_server) = spawn_redirect_server(file_url);
+        let (file_url, file_saw_cookie, file_saw_referer, file_shutdown, file_server) = spawn_plain_file_server();
+        let (url, origin_saw_cookie, origin_saw_referer, redirect_shutdown, redirect_server) = spawn_redirect_server(file_url);
         let directory = std::env::temp_dir().join(format!("thunderload-session-redirect-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&directory).await.unwrap();
         let target = reserve_download_path(&directory.join("file.bin")).await.unwrap();
@@ -5521,7 +5545,9 @@ mod resumable_http_tests {
         let bytes = tokio::fs::read(&target).await.unwrap();
         assert_eq!(bytes, vec![b'R'; BODY_SIZE]);
         assert!(origin_saw_cookie.load(Ordering::Relaxed), "origin server must have seen the session cookie");
+        assert!(origin_saw_referer.load(Ordering::Relaxed), "origin server must have seen the page referer");
         assert!(!file_saw_cookie.load(Ordering::Relaxed), "redirect target (different origin) must NOT see the session cookie");
+        assert!(!file_saw_referer.load(Ordering::Relaxed), "redirect target (different origin) must NOT see the page referer");
         drop(control_tx);
         redirect_shutdown.store(true, Ordering::Relaxed);
         file_shutdown.store(true, Ordering::Relaxed);
