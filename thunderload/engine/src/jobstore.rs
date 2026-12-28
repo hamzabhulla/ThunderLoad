@@ -23,7 +23,12 @@
 //! ignored on load. A corrupt `jobs.json` is moved aside to
 //! `jobs.json.corrupt-<millis>` and the store starts empty instead of
 //! crashing the app — the checkpoints on disk are untouched, so the
-//! orphan import can re-discover those jobs.
+//! orphan import can re-discover those jobs. A `jobs.json` that
+//! exists but cannot be read is never moved or overwritten: the
+//! store starts empty in memory and refuses every save for the run,
+//! so the intact file survives until a later run can read it.
+//! Sessions an older build left on finished rows are stripped on
+//! load and the file rewritten then, not left for a later mutation.
 //!
 //! The store is synchronous (`std::fs`): the files are tiny, the
 //! desktop already does synchronous file work in its commands, and a
@@ -377,6 +382,19 @@ impl JobRecord {
         Some(next)
     }
 
+    /// True when this row is finished for good: cancelled, or a
+    /// completed or failed occurrence with no next run left. Such a
+    /// row must not keep its browser session, in memory or on disk.
+    /// A finished recurring occurrence with a next run is not
+    /// finished for good: that run needs the session.
+    fn finished_without_next_run(&self, now: u64) -> bool {
+        match self.state {
+            JobState::Completed | JobState::Failed => self.next_recurring_run(now).is_none(),
+            JobState::Cancelled => true,
+            _ => false,
+        }
+    }
+
     /// Drops every recurrence field and the armed start time: the
     /// series is over (ended, cancelled, or failed too often).
     fn clear_schedule(&mut self) {
@@ -418,6 +436,13 @@ pub struct JobStore {
     /// for how much is really on disk.
     progress_throttle: Duration,
     last_progress_save: HashMap<String, Instant>,
+    /// Why saving is blocked for this run, set only when load found
+    /// an existing file it could not read. The in-memory store is
+    /// empty then, so any save would replace the intact file with
+    /// just this run's rows and destroy every stored job, live
+    /// sessions included. Blocking every save keeps the file
+    /// untouched until a later run can read it again.
+    load_read_error: Option<String>,
 }
 
 /// Test seam for the persist-failure log: `persist`
@@ -432,15 +457,23 @@ static PERSIST_FAILURE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 impl JobStore {
     /// Loads the store from `path`. A missing file starts empty; a
     /// corrupt file is moved aside (`jobs.json.corrupt-<millis>`) and the
-    /// store starts empty, so a bad write can never wedge the app. The
-    /// second return value carries the corruption note, if any, for the
-    /// caller to log.
+    /// store starts empty, so a bad write can never wedge the app. A
+    /// file that exists but cannot be read (locked, permissions)
+    /// also starts empty in memory, but saving stays blocked for
+    /// the run: the file is intact, and the next save would
+    /// otherwise overwrite every stored row with this run's rows
+    /// alone. Sessions an older build left on finished rows are
+    /// stripped and the file rewritten during load, so the cookies
+    /// do not sit on disk waiting for a mutation that may never
+    /// come. The second return value carries the note, if any, for
+    /// the caller to log and show.
     pub fn load(path: &Path, progress_throttle: Duration) -> (Self, Option<String>) {
         let mut store = Self {
             path: path.to_path_buf(),
             jobs: Vec::new(),
             progress_throttle,
             last_progress_save: HashMap::new(),
+            load_read_error: None,
         };
         let read_res = {
             let mut attempt_res = fs::read_to_string(path);
@@ -456,15 +489,56 @@ impl JobStore {
             attempt_res
         };
         match read_res {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (store, None),
-            Err(error) => (
-                store,
-                Some(format!("Could not read job store {}: {error}", path.display())),
-            ),
+            // NotADirectory means a path component is a plain file,
+            // so no jobs.json exists there to protect; saving then
+            // fails on its own if the path is still blocked.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                (store, None)
+            }
+            Err(error) => {
+                let note = format!(
+                    "Could not read job store {}: {error}; job history will not be saved this run, so the existing file is left untouched",
+                    path.display()
+                );
+                store.load_read_error = Some(note.clone());
+                (store, Some(note))
+            }
             Ok(text) => match serde_json::from_str::<JobStoreFile>(&text) {
                 Ok(file) => {
                     store.jobs = file.jobs;
-                    (store, None)
+                    // An older build could leave a session on a
+                    // finished row, and nothing would ever rewrite
+                    // the file to remove it: a no-change state
+                    // update saves nothing. Strip it here and
+                    // rewrite at once. A finished recurring row
+                    // with a next run keeps its session, exactly
+                    // as the finish itself left it.
+                    let now = now_ms();
+                    let mut purged = false;
+                    for job in store.jobs.iter_mut() {
+                        if job.session.is_some() && job.finished_without_next_run(now) {
+                            job.session = None;
+                            purged = true;
+                        }
+                    }
+                    if !purged {
+                        return (store, None);
+                    }
+                    match store.save() {
+                        Ok(()) => (store, None),
+                        Err(error) => (
+                            store,
+                            Some(format!(
+                                "Could not remove finished jobs' browser sessions from {}: {error}",
+                                path.display()
+                            )),
+                        ),
+                    }
                 }
                 Err(error) => {
                     let backup = path.with_extension(format!("json.corrupt-{}", now_ms()));
@@ -497,8 +571,16 @@ impl JobStore {
 
     /// Writes the whole store atomically: tmp file, fsync, rename.
     /// A crash mid-write leaves the previous complete file (or a stale
-    /// `.tmp`, which load ignores).
+    /// `.tmp`, which load ignores). Refused outright when load
+    /// could not read the existing file: this store started empty,
+    /// so writing would destroy the rows still in that file. The
+    /// refusal is an ordinary save error, so every mutator rolls
+    /// back and the desktop records it for its warning banner the
+    /// same way it records any failed save.
     pub fn save(&self) -> io::Result<()> {
+        if let Some(error) = &self.load_read_error {
+            return Err(io::Error::other(error.clone()));
+        }
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -629,13 +711,7 @@ impl JobStore {
         // A finished recurring occurrence is the exception: the same
         // row re-queues for its next run, so it keeps the session
         // that run needs, but only while a next run exists.
-        let finished_series_run = matches!(record.state, JobState::Completed | JobState::Failed)
-            && record.next_recurring_run(now_ms()).is_some();
-        if matches!(
-            record.state,
-            JobState::Completed | JobState::Failed | JobState::Cancelled
-        ) && !finished_series_run
-        {
+        if record.finished_without_next_run(now_ms()) {
             record.session = None;
         }
         // The due-now marker only means anything on a queued row: a
@@ -1374,6 +1450,7 @@ impl JobStore {
                 }
             }
         }
+        let rows_before = self.jobs.len();
         for (meta_path, target_name) in metas {
             let target = download_dir.join(&target_name);
             if self.has_target(&target) {
@@ -1391,7 +1468,14 @@ impl JobStore {
             imported.push(record);
         }
         if !imported.is_empty() {
-            self.persist("import_orphans")?;
+            // Snapshot-and-restore like every other mutator: a
+            // failed save must not leave rows in memory that disk
+            // does not have, above all when saving is blocked
+            // because the existing file could not be read.
+            if let Err(error) = self.persist("import_orphans") {
+                self.jobs.truncate(rows_before);
+                return Err(error);
+            }
         }
         Ok(imported)
     }
@@ -1793,9 +1877,13 @@ mod tests {
             .expect("backup file must exist");
         assert!(fs::read_to_string(dir.join(backup)).unwrap().contains("not json"));
         // A second load now finds no file and starts empty, no note.
-        let (store2, note2) = JobStore::load(&path, Duration::from_secs(0));
+        let (mut store2, note2) = JobStore::load(&path, Duration::from_secs(0));
         assert!(note2.is_none());
         assert!(store2.all().is_empty());
+        // The corrupt file was moved aside, so saving is safe again:
+        // unlike a file that could not be read at all, nothing
+        // intact is being overwritten.
+        assert!(store2.upsert(sample_record("after-corrupt")).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3375,6 +3463,163 @@ mod tests {
             .update_state("daily-session-last", JobState::Completed, Some("Done"), None)
             .unwrap());
         assert_eq!(store.get("daily-session-last").unwrap().session, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_purges_sessions_an_older_build_left_on_finished_rows() {
+        // Rows written before terminal rows stripped their session
+        // still carry cookies in jobs.json. Load accepted them as
+        // they were, and a no-change update_state never rewrote the
+        // file, so the cookies stayed on disk until the row was
+        // dismissed. Load must strip them and rewrite the file at
+        // once, while a finished recurring row keeps the session
+        // its next run needs.
+        let dir = test_dir("load-purge-session");
+        let path = dir.join("jobs.json");
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        let row = |id: &str, state: JobState| {
+            let mut record = sample_record(id);
+            record.state = state;
+            record.origin = JobOrigin::Browser;
+            record.session = Some(SessionHeaders {
+                cookies: Some(format!("sessionid={id}-cookie")),
+                referer: None,
+                user_agent: None,
+                origin: Some("https://example.com".to_string()),
+            });
+            record
+        };
+        let mut cancelled_series = row("cancelled-series", JobState::Cancelled);
+        cancelled_series.recurrence = Some(Recurrence::Daily);
+        cancelled_series.scheduled_at_ms = Some(next);
+        let mut ended_series = row("ended-series", JobState::Completed);
+        ended_series.recurrence = Some(Recurrence::Daily);
+        ended_series.scheduled_at_ms = Some(next);
+        ended_series.recurrence_end_ms = Some(next);
+        let mut unarmed_series = row("unarmed-series", JobState::Failed);
+        unarmed_series.recurrence = Some(Recurrence::Daily);
+        let mut done_series = row("done-series", JobState::Completed);
+        done_series.recurrence = Some(Recurrence::Daily);
+        done_series.scheduled_at_ms = Some(next);
+        let mut failed_series = row("failed-series", JobState::Failed);
+        failed_series.recurrence = Some(Recurrence::Daily);
+        failed_series.scheduled_at_ms = Some(next);
+        // The app was closed past the armed run: the series still
+        // has a next grid point, so its session is still needed.
+        let mut stale_series = row("stale-series", JobState::Failed);
+        stale_series.recurrence = Some(Recurrence::Daily);
+        stale_series.scheduled_at_ms = Some(anchor - 2 * MS_PER_DAY);
+        let jobs = vec![
+            row("done", JobState::Completed),
+            row("failed", JobState::Failed),
+            row("cancelled", JobState::Cancelled),
+            cancelled_series,
+            ended_series,
+            unarmed_series,
+            done_series,
+            failed_series,
+            stale_series,
+            row("paused", JobState::Paused),
+        ];
+        fs::write(
+            &path,
+            serde_json::to_string(&JobStoreFile { version: 1, jobs }).unwrap(),
+        )
+        .unwrap();
+
+        let (store, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none(), "a routine purge is not an error: {note:?}");
+        for id in ["done", "failed", "cancelled", "cancelled-series", "ended-series", "unarmed-series"] {
+            assert_eq!(
+                store.get(id).unwrap().session,
+                None,
+                "a finished {id} row must not keep its session after load"
+            );
+        }
+        for id in ["done-series", "failed-series", "stale-series", "paused"] {
+            assert!(
+                store.get(id).unwrap().session.is_some(),
+                "a {id} row still needs its session after load"
+            );
+        }
+        // The purge reaches disk during load itself: no mutation is
+        // needed to get the cookies out of jobs.json.
+        let on_disk = fs::read_to_string(&path).unwrap();
+        for id in ["done", "failed", "cancelled", "cancelled-series", "ended-series", "unarmed-series"] {
+            assert!(
+                !on_disk.contains(&format!("sessionid={id}-cookie")),
+                "jobs.json must not hold the {id} cookies after load"
+            );
+        }
+        for id in ["done-series", "failed-series", "stale-series", "paused"] {
+            assert!(
+                on_disk.contains(&format!("sessionid={id}-cookie")),
+                "jobs.json must keep the {id} session for its next run"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_store_file_is_never_overwritten_by_the_next_mutation() {
+        // A read failure that is not "file missing" (locked file,
+        // permissions) used to return an empty but writable store:
+        // the next mutation then atomically replaced the intact
+        // jobs.json with just the new rows, destroying every stored
+        // job and live session. The store must refuse to save for
+        // the rest of the run instead, and say so. Invalid UTF-8
+        // stands in for the locked or unreadable file here: it hits
+        // the same read-error branch, and unlike chmod it also
+        // fails when the tests run as root.
+        let dir = test_dir("unreadable");
+        let path = dir.join("jobs.json");
+        let original: &[u8] = b"{\"version\":1,\"jobs\":[{\"id\":\"kept\"}]}\xff";
+        fs::write(&path, original).unwrap();
+
+        let (mut store, note) = JobStore::load(&path, Duration::from_secs(0));
+        let note = note.expect("a read failure must be reported, not silent");
+        assert!(store.all().is_empty());
+
+        let error = store
+            .upsert(sample_record("job-new"))
+            .expect_err("a store that could not read its file must not save over it");
+        assert!(
+            note.contains("will not be saved"),
+            "the note must say history will not be saved this run: {note}"
+        );
+        assert!(
+            error.to_string().contains("will not be saved"),
+            "the save error must explain the block: {error}"
+        );
+        assert!(
+            store.get("job-new").is_none(),
+            "the refused write must roll back in memory too"
+        );
+        assert!(store.save().is_err(), "a direct save is refused as well");
+
+        // Startup orphan import is a mutation too: it must not add
+        // rows the store cannot persist.
+        let downloads = dir.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(
+            downloads.join("archive.zip.thunderload.part.meta.json"),
+            r#"{"url":"https://example.com/archive.zip","etag":null,"last_modified":null,"total":1000}"#,
+        )
+        .unwrap();
+        fs::write(downloads.join("archive.zip.thunderload.part"), vec![0u8; 10]).unwrap();
+        assert!(
+            store.import_orphans(&downloads).is_err(),
+            "orphan import must fail while saving is blocked"
+        );
+        assert!(store.all().is_empty(), "a failed import leaves no rows behind");
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "the unread file must be byte for byte untouched"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
