@@ -358,6 +358,25 @@ impl JobRecord {
             .unwrap_or(DEFAULT_RECURRENCE_MAX_RETRIES)
     }
 
+    /// The next run this series will fire, or None when it will not
+    /// fire again: one-shot, no armed time, or the next grid point
+    /// is at or past the series end. A stale armed time is
+    /// recomputed from the grid, so a missed occurrence never arms
+    /// a time in the past.
+    fn next_recurring_run(&self, now: u64) -> Option<u64> {
+        let recurrence = self.recurrence?;
+        let armed = self.scheduled_at_ms?;
+        let next = if armed > now {
+            armed
+        } else {
+            next_occurrence(recurrence, self.recurrence_weekday, armed, now)?
+        };
+        if self.recurrence_end_ms.is_some_and(|end| next >= end) {
+            return None;
+        }
+        Some(next)
+    }
+
     /// Drops every recurrence field and the armed start time: the
     /// series is over (ended, cancelled, or failed too often).
     fn clear_schedule(&mut self) {
@@ -607,10 +626,16 @@ impl JobStore {
         // the stored one, so the save rewrites it without the session.
         // Live rows are untouched: Downloading/Paused/Queued/Interrupted
         // jobs keep their session, including authenticated resume.
+        // A finished recurring occurrence is the exception: the same
+        // row re-queues for its next run, so it keeps the session
+        // that run needs, but only while a next run exists.
+        let finished_series_run = matches!(record.state, JobState::Completed | JobState::Failed)
+            && record.next_recurring_run(now_ms()).is_some();
         if matches!(
             record.state,
             JobState::Completed | JobState::Failed | JobState::Cancelled
-        ) {
+        ) && !finished_series_run
+        {
             record.session = None;
         }
         // The due-now marker only means anything on a queued row: a
@@ -734,7 +759,12 @@ impl JobStore {
                     job.downloaded = total;
                 }
                 job.percent = Some(100.0);
-                job.session = None;
+                // A recurring row re-queues for its next run, which
+                // needs the session this occurrence used. Once no
+                // next run exists the credential goes.
+                if job.next_recurring_run(now_ms()).is_none() {
+                    job.session = None;
+                }
             }
             if state == JobState::Cancelled {
                 // Cancel deletes the files; the row stays (so the user still
@@ -753,8 +783,13 @@ impl JobStore {
             if state == JobState::Failed {
                 // A failed job can never resume from this row's session
                 // either: the bearer credential must not sit in the
-                // store once the job is terminal.
-                job.session = None;
+                // store once the job is terminal. A recurring row is
+                // not done, though: its next run resumes the partial
+                // this occurrence left, so it keeps the session
+                // while a next run exists.
+                if job.next_recurring_run(now_ms()).is_none() {
+                    job.session = None;
+                }
             }
         }
         if let Err(error) = self.persist("update_state") {
@@ -821,6 +856,9 @@ impl JobStore {
                 job.state = JobState::Failed;
                 job.detail = "Could not start".to_string();
                 job.error = Some(error.to_string());
+                if job.next_recurring_run(now_ms()).is_none() {
+                    job.session = None;
+                }
             }
             job.updated_at_ms = now_ms();
         }
@@ -1000,19 +1038,7 @@ impl JobStore {
     /// caller clears the schedule when this returns None for an
     /// over series.
     fn recurring_next_run(&self, index: usize) -> Option<u64> {
-        let job = &self.jobs[index];
-        let recurrence = job.recurrence?;
-        let armed = job.scheduled_at_ms?;
-        let now = now_ms();
-        let next = if armed > now {
-            armed
-        } else {
-            next_occurrence(recurrence, job.recurrence_weekday, armed, now)?
-        };
-        if job.recurrence_end_ms.is_some_and(|end| next >= end) {
-            return None;
-        }
-        Some(next)
+        self.jobs[index].next_recurring_run(now_ms())
     }
 
     /// Flips the recurring row at `index` back to the queue for its
@@ -1105,6 +1131,15 @@ impl JobStore {
         let snapshot = self.jobs[index].clone();
         if over {
             self.jobs[index].clear_schedule();
+            // A finished row has no occurrence left to spend the
+            // session on. A queued or running one is the last
+            // occurrence and still needs it; its finish strips it.
+            if matches!(
+                self.jobs[index].state,
+                JobState::Completed | JobState::Failed | JobState::Cancelled
+            ) {
+                self.jobs[index].session = None;
+            }
         } else {
             self.jobs[index].scheduled_at_ms = next;
         }
@@ -1147,6 +1182,7 @@ impl JobStore {
         if self.jobs[index].recurrence_retries >= cap {
             self.jobs[index].clear_schedule();
             self.jobs[index].queued_due_at_ms = None;
+            self.jobs[index].session = None;
             // The stopped series is a failed job, not a queued one
             // that will never fire: earlier failures already flipped
             // the row back to Queued, so say Failed here.
@@ -1175,6 +1211,7 @@ impl JobStore {
                 // cap-hit branch above.
                 self.jobs[index].clear_schedule();
                 self.jobs[index].queued_due_at_ms = None;
+                self.jobs[index].session = None;
                 self.jobs[index].state = JobState::Failed;
                 self.jobs[index].detail = "Series ended".to_string();
                 self.jobs[index].updated_at_ms = now_ms();
@@ -1240,6 +1277,7 @@ impl JobStore {
             None => {
                 self.jobs[index].clear_schedule();
                 self.jobs[index].queued_due_at_ms = None;
+                self.jobs[index].session = None;
                 if let Err(error) = self.persist("requeue_recurring") {
                     self.jobs[index] = snapshot;
                     return Err(error);
@@ -1279,6 +1317,7 @@ impl JobStore {
                 None => {
                     self.jobs[index].clear_schedule();
                     self.jobs[index].queued_due_at_ms = None;
+                    self.jobs[index].session = None;
                     changed = true;
                 }
             }
@@ -3168,6 +3207,174 @@ mod tests {
             (0, true),
             "clearing an ended series saved even though nothing re-queued"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recurring_session_survives_a_finished_occurrence_until_requeue() {
+        let dir = test_dir("recur-session");
+        let (mut store, path) = store_in(&dir);
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        // A browser-started series whose next run is already armed,
+        // the state advance_schedule and start_job leave it in.
+        for (id, finished) in [
+            ("daily-session-done", JobState::Completed),
+            ("daily-session-failed", JobState::Failed),
+        ] {
+            let mut record = recurring_record(id, Recurrence::Daily, anchor);
+            record.state = JobState::Downloading;
+            record.scheduled_at_ms = Some(next);
+            record.origin = JobOrigin::Browser;
+            record.session = Some(sample_session());
+            store.upsert(record).unwrap();
+            assert!(store.update_state(id, finished, Some("Done"), None).unwrap());
+            assert_eq!(
+                store.get(id).unwrap().session.as_ref().map(|session| session.cookies.as_deref()),
+                Some(Some("sessionid=abc123; token=xyz")),
+                "a {finished:?} occurrence with a next run must keep its session for that run"
+            );
+            // A mirror upsert of the finished row, as the desktop
+            // writes when it corrects a row after the finish, must
+            // not strip the session either.
+            let mirror = store.get(id).unwrap().clone();
+            store.upsert(mirror).unwrap();
+            assert!(
+                store.get(id).unwrap().session.is_some(),
+                "upserting the finished {finished:?} row must keep its session"
+            );
+            assert_eq!(store.requeue_recurring(id).unwrap().0, Some(next));
+            let row = store.get(id).unwrap();
+            assert_eq!(row.state, JobState::Queued);
+            assert!(
+                row.session.is_some(),
+                "the re-queued {finished:?} series must still carry its session"
+            );
+        }
+        // The kept session is durable, not just in memory.
+        let (reloaded, _) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(reloaded.get("daily-session-done").unwrap().session.is_some());
+        assert!(reloaded.get("daily-session-failed").unwrap().session.is_some());
+        // No next run, no session: a series ending at its armed
+        // time strips on the finish, and a cancel ends the series
+        // outright even with a next run armed.
+        let mut ended = recurring_record("daily-session-ended", Recurrence::Daily, anchor);
+        ended.state = JobState::Downloading;
+        ended.scheduled_at_ms = Some(next);
+        ended.recurrence_end_ms = Some(next);
+        ended.session = Some(sample_session());
+        store.upsert(ended).unwrap();
+        assert!(store
+            .update_state("daily-session-ended", JobState::Completed, Some("Done"), None)
+            .unwrap());
+        assert_eq!(
+            store.get("daily-session-ended").unwrap().session,
+            None,
+            "the last occurrence must not keep its session"
+        );
+        let mut cancelled = recurring_record("daily-session-cancel", Recurrence::Daily, anchor);
+        cancelled.state = JobState::Downloading;
+        cancelled.scheduled_at_ms = Some(next);
+        cancelled.session = Some(sample_session());
+        store.upsert(cancelled).unwrap();
+        assert!(store
+            .update_state("daily-session-cancel", JobState::Cancelled, Some("Cancelled"), None)
+            .unwrap());
+        assert_eq!(
+            store.get("daily-session-cancel").unwrap().session,
+            None,
+            "a cancelled series must not keep its session"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_is_stripped_when_the_series_ends() {
+        let dir = test_dir("recur-session-end");
+        let anchor = future_anchor();
+        let next = anchor + MS_PER_DAY;
+        // Rows an older build persisted: finished, series already
+        // over, session still on the row. Both requeue paths clear
+        // the schedule, so both must clear the session with it.
+        let path = dir.join("jobs.json");
+        let row = |id: &str, state: &str| {
+            format!(
+                r#"{{"id":"{id}","name":"archive.zip","url":"https://example.com/archive.zip","kind":"direct","origin":"browser","state":"{state}","downloaded":0,"detail":"Done","createdAtMs":1700000000000,"updatedAtMs":1700000000000,"scheduledAtMs":{next},"recurrence":"daily","recurrenceEndMs":{next},"session":{{"cookies":"sessionid=abc123","origin":"https://example.com"}}}}"#
+            )
+        };
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"jobs":[{},{ }]}}"#,
+                row("daily-legacy-done", "Completed"),
+                row("daily-legacy-failed", "Failed")
+            ),
+        )
+        .unwrap();
+        let (mut store, note) = JobStore::load(&path, Duration::from_secs(0));
+        assert!(note.is_none());
+        assert_eq!(store.requeue_recurring("daily-legacy-done").unwrap(), (None, true));
+        assert_eq!(
+            store.get("daily-legacy-done").unwrap().session,
+            None,
+            "an ended series must not keep its session after requeue"
+        );
+        assert_eq!(store.requeue_finished_recurring().unwrap(), (0, true));
+        assert_eq!(
+            store.get("daily-legacy-failed").unwrap().session,
+            None,
+            "the startup heal must strip an ended series session too"
+        );
+        assert!(
+            !fs::read_to_string(&path).unwrap().contains("sessionid=abc123"),
+            "jobs.json must not hold an ended series cookies"
+        );
+        // A series stopped by the retry cap rests Failed with no
+        // next run, so its session goes with the schedule.
+        let mut capped = recurring_record("daily-session-capped", Recurrence::Daily, anchor);
+        capped.state = JobState::Failed;
+        capped.scheduled_at_ms = Some(next);
+        capped.recurrence_max_retries = Some(1);
+        capped.session = Some(sample_session());
+        store.upsert(capped).unwrap();
+        assert_eq!(store.note_schedule_failure("daily-session-capped").unwrap(), (None, true));
+        assert_eq!(
+            store.get("daily-session-capped").unwrap().session,
+            None,
+            "a capped-out series must not keep its session"
+        );
+        // A queued start that fails with no next run left rests
+        // Failed the same way.
+        let mut queued = recurring_record("daily-session-queued-fail", Recurrence::Daily, anchor);
+        queued.state = JobState::Paused;
+        queued.scheduled_at_ms = Some(next);
+        queued.recurrence_end_ms = Some(next);
+        queued.session = Some(sample_session());
+        store.upsert(queued).unwrap();
+        assert!(store.queue_resume("daily-session-queued-fail", "Waiting").unwrap());
+        assert!(store.fail_queued_due("daily-session-queued-fail", "probe failed").unwrap());
+        assert_eq!(
+            store.get("daily-session-queued-fail").unwrap().session,
+            None,
+            "a failed start with no next run must not keep its session"
+        );
+        // The last occurrence still needs its session while it
+        // runs: advancing past the end clears the schedule, not
+        // the credential the due occurrence is about to use. The
+        // finish then strips it as a one-shot.
+        let mut last = recurring_record("daily-session-last", Recurrence::Daily, anchor);
+        last.recurrence_end_ms = Some(anchor + MS_PER_DAY);
+        last.session = Some(sample_session());
+        store.upsert(last).unwrap();
+        assert_eq!(store.advance_schedule("daily-session-last", anchor).unwrap().0, None);
+        assert!(
+            store.get("daily-session-last").unwrap().session.is_some(),
+            "the due last occurrence keeps its session until it finishes"
+        );
+        assert!(store
+            .update_state("daily-session-last", JobState::Completed, Some("Done"), None)
+            .unwrap());
+        assert_eq!(store.get("daily-session-last").unwrap().session, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
