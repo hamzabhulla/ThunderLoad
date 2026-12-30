@@ -2351,8 +2351,9 @@ async fn check_ytdlp_update() -> Result<String, String> {
 }
 
 /// Open the official release page for one tool in the default browser.
-/// The manual alternative: the user downloads the file themselves and
-/// drops it in the tools folder, and ThunderLoad picks it up.
+/// Only the exact pinned yt-dlp dropped in the tools folder is picked
+/// up from there; anything else must come through the verified
+/// download above, so an unverified binary never runs.
 #[tauri::command]
 async fn open_ytdlp_release_page(tool: String) -> Result<(), String> {
     let url = match tool.as_str() {
