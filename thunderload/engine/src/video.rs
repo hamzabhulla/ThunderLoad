@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Context, Result};
-use crate::session::{apply_session, apply_session_manifest, auth_failure_label, map_auth_error, SessionHeaders};
+use crate::session::{
+    apply_session, apply_session_manifest, auth_failure_label, map_auth_error, relabel_auth_error,
+    send_following_redirects, SessionHeaders,
+};
 use aes::Aes128;
 use cbc::{cipher::{generic_array::{typenum::U16, GenericArray}, BlockDecryptMut, KeyIvInit}, Decryptor};
 use reqwest::Client;
@@ -158,7 +161,9 @@ fn client() -> Result<Client> {
         .user_agent("Mozilla/5.0 ThunderLoad/0.1")
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
-        .redirect(crate::session::validated_redirect_policy())
+        // Redirects are followed by send_following_redirects so the
+        // session headers can be re-scoped by origin on every hop.
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(
             crate::session::ValidatingResolver::from_env(),
         ))
@@ -207,11 +212,11 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>, rate_lim
     let request = apply_session(session, client.head(url), url);
     // A number of CDNs block HEAD even when normal downloads are allowed.
     // Retry the metadata probe with a one-byte range GET before rejecting the URL.
-    let response = match request.send().await {
+    let response = match send_following_redirects(&client, request, session, false).await {
         Ok(response) if response.status().is_success() => response,
         _ => {
             let probe = apply_session(session, client.get(url).header(reqwest::header::RANGE, "bytes=0-0"), url);
-            let probed = probe.send().await
+            let probed = send_following_redirects(&client, probe, session, false).await
                 .context("Could not inspect the URL response headers with HEAD or a one-byte GET")?
                 .error_for_status()
                 .context("The server rejected both media inspection requests");
@@ -2830,7 +2835,7 @@ async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&Sessio
     // A 401/403 here is an auth failure, not a fetch failure: the
     // manifest fetch is the first request that meets the login wall,
     // so relabel it before it reaches the panel.
-    let response = request.send().await.map_err(map_auth_error)?;
+    let response = send_following_redirects(client, request, session, true).await.map_err(relabel_auth_error)?;
     let mut response = response.error_for_status().map_err(map_auth_error)?;
     let final_url = response.url().clone();
     const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
@@ -3099,8 +3104,8 @@ async fn fetch_hls_key(client: &Client, uri: &str, session: Option<&SessionHeade
     // (THUNDERLOAD_ALLOW_LOCALHOST=1 is the escape hatch, same as
     // the entry-point check in inspect_video.)
     crate::session::validate_public_http_url(uri)?;
-    let mut response = apply_session(session, client.get(uri), uri)
-        .send().await
+    let request = apply_session(session, client.get(uri), uri);
+    let mut response = send_following_redirects(client, request, session, false).await
         .with_context(|| format!("Could not fetch the HLS AES-128 key at {uri}"))?
         .error_for_status()
         .with_context(|| format!("The HLS AES-128 key at {uri} was refused"))?;
@@ -3412,7 +3417,7 @@ async fn fetch_hls_segment_inner(
             format!("bytes={}-{}", start, start.saturating_add(length).saturating_sub(1)),
         );
     }
-    let response = request.send().await?.error_for_status()?;
+    let response = send_following_redirects(client, request, session, false).await?.error_for_status()?;
     // Kept for the content check after the body lands: an HTML
     // content type on a body that is not media is an error page
     // served with a 200 status.
@@ -4603,10 +4608,9 @@ async fn fetch_dash_range_bytes(
     if expected > MAX_DASH_INDEX_BYTES {
         return Err(anyhow!("DASH range {start}-{end} spans {expected} bytes, over the {MAX_DASH_INDEX_BYTES}-byte limit for a segment index"));
     }
-    let request = apply_session(session, client.get(url), url);
-    let response = request
-        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-        .send().await?;
+    let request = apply_session(session, client.get(url), url)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+    let response = send_following_redirects(client, request, session, false).await?;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         if let Some(content_range) = response.headers().get(reqwest::header::CONTENT_RANGE)
             .and_then(|value| value.to_str().ok()) {
@@ -4811,7 +4815,7 @@ async fn download_dash_track(
             if let Some((start, end)) = range {
                 request = request.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
             }
-            let response = request.send().await?;
+            let response = send_following_redirects(&client, request, session.as_ref(), false).await?;
             // A ranged request answered with 206 is the range itself; a 200
             // means the server ignored Range, so the body is windowed below.
             let is_partial = range.is_some() && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
