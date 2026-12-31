@@ -288,8 +288,10 @@ pub async fn inspect_video(url: &str, session: Option<&SessionHeaders>, rate_lim
     Err(anyhow!(WEBPAGE_NOT_MEDIA_MESSAGE))
 }
 
-async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
-    fetch_text_with_url(&client()?, url, session).await
+/// Inspect annotation fetches only playlists named by a master, so
+/// they go through the derived-URL validation, never the entry fetch.
+async fn fetch_derived_text(url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
+    fetch_derived_text_with_url(&client()?, url, session).await
 }
 
 /// Why a live variant with a separate audio rendition is refused at
@@ -503,7 +505,7 @@ async fn annotate_hls_separate_audio(
             }
         };
         if !found.contains_key(&audio_url) {
-            let inspect = match fetch_text(&audio_url, session).await {
+            let inspect = match fetch_derived_text(&audio_url, session).await {
                 Ok((audio_body, audio_base)) => {
                     if let Some(reason) = hls_encryption_reason(&audio_body) {
                         HlsAudioInspect::Refused(reason)
@@ -580,7 +582,7 @@ async fn hls_single_variant(url: &str, body: &str, session: Option<&SessionHeade
 
 async fn annotate_hls_variants(variants: &mut [VideoVariant], session: Option<&SessionHeaders>, rate_limiter: &Arc<GlobalRateLimiter>) {
     for variant in variants.iter_mut().filter(|item| item.kind == "hls") {
-        match fetch_text(&variant.url, session).await {
+        match fetch_derived_text(&variant.url, session).await {
             Ok((body, base)) => {
                 // Encryption first: an encrypted live playlist is still
                 // protected content, never a recording candidate.
@@ -2984,12 +2986,12 @@ fn parse_hls_iv(value: &str) -> Result<[u8; 16]> {
 /// a manifest fetch (see `SessionHeaders::apply_manifest`), with
 /// a 10 MiB cap on the body.
 async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
-    // Deliberately no SSRF validation here: this fetches manifests,
-    // including the entry manifest — the user's own URL. DASH
-    // manifests have no inspect step, so validating here would
-    // refuse legitimate LAN manifests outright. The SSRF check
-    // lives where playlist-derived URLs are fetched (fetch_hls_key
-    // after its cache lookups, fetch_hls_segment_inner).
+    // Entry manifests only: the user's own URL, which may be a LAN
+    // manifest they asked for by name, so no SSRF validation here.
+    // A URL named by a playlist or manifest is not the user's choice
+    // and must go through fetch_derived_text_with_url instead.
+    // Redirect hops are validated either way, inside
+    // send_following_redirects.
     let request = apply_session_manifest(session, client.get(url), url);
     // A 401/403 here is an auth failure, not a fetch failure: the
     // manifest fetch is the first request that meets the login wall,
@@ -3009,6 +3011,18 @@ async fn fetch_text_with_url(client: &Client, url: &str, session: Option<&Sessio
         body.extend_from_slice(&chunk);
     }
     Ok((String::from_utf8_lossy(&body).into_owned(), final_url))
+}
+
+/// Fetch a playlist whose URL came from another playlist: a variant,
+/// audio or subtitle rendition, or the live media playlist a master
+/// names. The same public-URL validation segments and keys get, so a
+/// public master cannot point the app at a local or private address.
+/// Same-origin CDN renditions pass it like any public URL, and the
+/// test and bench loopback allowances are the validator's own.
+async fn fetch_derived_text_with_url(client: &Client, url: &str, session: Option<&SessionHeaders>) -> Result<(String, Url)> {
+    crate::session::validate_public_http_url(url)
+        .context("Refusing to fetch a playlist URL supplied by another playlist")?;
+    fetch_text_with_url(client, url, session).await
 }
 
 /// Fetches the playlist (master first, then the chosen media playlist and
@@ -3077,7 +3091,8 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
         // against the redirect target, not the requested URL.
         (body, base)
     } else {
-        fetch_text_with_url(&client, &media_url, session).await?
+        // Named by the master, so validated like a segment URL.
+        fetch_derived_text_with_url(&client, &media_url, session).await?
     };
     let mut media = parse_hls_media_playlist(&media_body, &media_base)?;
     if media.segments.is_empty() {
@@ -3094,7 +3109,7 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
     verify_hls_track_init(&client, session, video_init.as_ref(), &mut media.segments, rate_limiter).await?;
     let (audio_init, audio_segments) = match &audio_playlist_url {
         Some(url) => {
-            let (audio_body, audio_base) = fetch_text_with_url(&client, url, session).await?;
+            let (audio_body, audio_base) = fetch_derived_text_with_url(&client, url, session).await?;
             let mut parsed = parse_hls_media_playlist(&audio_body, &audio_base)?;
             if parsed.segments.is_empty() {
                 return Err(anyhow!("No media segments were found in this HLS audio playlist"));
@@ -4242,13 +4257,16 @@ pub async fn download_hls(
 /// is its own answer. A variant whose audio sits in a separate
 /// rendition, or names a group the master does not list, is
 /// refused here as at inspect: following the variant alone would
-/// record silent video. Muxed audio records with the variant.
-async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<String> {
+/// record silent video. Muxed audio records with the variant. The
+/// flag says whether the master named the returned URL: a derived
+/// playlist is validated on every poll, a bare entry playlist keeps
+/// the entry behaviour.
+async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<(String, bool)> {
     let client = client()?;
     let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
     let variants = parse_hls_master(&body, &base)?;
     if variants.is_empty() {
-        return Ok(base.to_string());
+        return Ok((base.to_string(), false));
     }
     if let Some(reason) = unsupported_hls_master_reason(&body) {
         return Err(anyhow!(reason));
@@ -4292,13 +4310,13 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
     if let Some(wanted) = selection.media_url.as_deref() {
         let wanted_id = url_identity(wanted);
         if let Some(audio_url) = hls_separate_audio_url(&renditions, wanted) {
-            return Ok(audio_url);
+            return Ok((audio_url, true));
         }
         if let Some(variant) = variants.iter().find(|variant| variant.url == wanted)
             .or_else(|| find_unique_by_identity(&variants, &wanted_id, |variant| &variant.url))
         {
             refuse_separate_audio(variant)?;
-            return Ok(variant.url.clone());
+            return Ok((variant.url.clone(), true));
         }
         return Err(anyhow!("The selected HLS quality is no longer listed in the master playlist"));
     }
@@ -4308,7 +4326,7 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
     if let Some(wanted) = selection.audio_group.as_deref() {
         return match renditions.iter().find(|rendition| rendition.group_id == wanted) {
             Some(rendition) => match &rendition.uri {
-                Some(uri) => Ok(uri.clone()),
+                Some(uri) => Ok((uri.clone(), true)),
                 None => Err(anyhow!("The selected HLS audio track has no separate playlist to record")),
             },
             None => Err(anyhow!("The selected HLS audio track is no longer listed in the master playlist")),
@@ -4316,7 +4334,7 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
     }
     let variant = variants.first().expect("non-empty variant list");
     refuse_separate_audio(variant)?;
-    Ok(variant.url.clone())
+    Ok((variant.url.clone(), true))
 }
 
 /// How many segments of a live window to skip, given the next sequence
@@ -4390,8 +4408,8 @@ pub async fn download_hls_live(
     }
     let client = client()?;
     let key_cache = HlsKeyCache::default();
-    let media_url = match resolve_hls_live_media_url(playlist_url, selection, session).await {
-        Ok(media_url) => media_url,
+    let (media_url, media_is_derived) = match resolve_hls_live_media_url(playlist_url, selection, session).await {
+        Ok(resolved) => resolved,
         Err(error) => {
             // Nothing was recorded; the reserved target goes with
             // the failure instead of staying as an empty file.
@@ -4434,7 +4452,11 @@ pub async fn download_hls_live(
         // re-issued signed URL), so resolve each poll's segments
         // against that poll's final URL, not the first one.
         let (body, parsed) = match async {
-            let (body, poll_base) = fetch_text_with_url(&client, &media_url, session).await?;
+            let (body, poll_base) = if media_is_derived {
+                fetch_derived_text_with_url(&client, &media_url, session).await?
+            } else {
+                fetch_text_with_url(&client, &media_url, session).await?
+            };
             let parsed = parse_hls_live_media_playlist(&body, &poll_base)?;
             Ok::<_, anyhow::Error>((body, parsed))
         }.await {
@@ -4615,7 +4637,9 @@ fn parse_hls_target_duration(body: &str) -> Option<u64> {
 /// first. Single-file subtitles (format "vtt"/"ttml") are plain direct
 /// downloads and never reach this function. A live subtitle playlist
 /// (no ENDLIST) is refused — live subtitles are not recorded in this
-/// slice. The caller reserves the target path (a `.vtt` file).
+/// slice. The caller reserves the target path (a `.vtt` file). The
+/// playlist URL comes from a master's subtitle rendition, so it is
+/// validated like the segments it lists.
 pub async fn download_hls_subtitles(
     playlist_url: &str,
     target: &Path,
@@ -4623,7 +4647,7 @@ pub async fn download_hls_subtitles(
     rate_limiter: Arc<GlobalRateLimiter>,
 ) -> Result<PathBuf> {
     let client = client()?;
-    let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
+    let (body, base) = fetch_derived_text_with_url(&client, playlist_url, session).await?;
     if !is_complete_vod_playlist(&body) {
         return Err(anyhow!("Live subtitle playlists can't be downloaded yet."));
     }
@@ -4790,10 +4814,6 @@ async fn fetch_dash_range_bytes(
     range: (u64, u64),
     session: Option<&SessionHeaders>,
 ) -> Result<Vec<u8>> {
-    // Deliberately no SSRF validation here: DASH manifests have no
-    // inspect step, so this URL may be the user's own LAN manifest
-    // (which works today). Validating it would refuse legitimate
-    // LAN DASH downloads mid-stream.
     let (start, end) = range;
     // The span is untrusted manifest data (`0-u64::MAX` is a legal
     // parse): reject an overflowing or over-cap span before any bytes
@@ -4805,6 +4825,11 @@ async fn fetch_dash_range_bytes(
     if expected > MAX_DASH_INDEX_BYTES {
         return Err(anyhow!("DASH range {start}-{end} spans {expected} bytes, over the {MAX_DASH_INDEX_BYTES}-byte limit for a segment index"));
     }
+    // The index URL is the manifest's BaseURL, not the user's entry
+    // manifest, so it gets the same validation the segments of this
+    // file get in download_dash_track.
+    crate::session::validate_public_http_url(url)
+        .context("Refusing to fetch a DASH segment index URL supplied by the manifest")?;
     let request = apply_session(session, client.get(url), url)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
     let response = send_following_redirects(client, request, session, false).await?;
@@ -6706,6 +6731,19 @@ mod tests {
         let error = fetch_dash_range_bytes(&client, "http://127.0.0.1:9/media.mp4", (0, 16 * 1024 * 1024), None)
             .await.unwrap_err();
         assert!(error.to_string().contains("over the"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dash_range_bytes_validates_the_index_url() {
+        // The SegmentBase index URL comes from the manifest, so it
+        // is validated like the segment URLs of the same file. A
+        // non-HTTP scheme proves the check runs in unit tests too,
+        // where the private-address check is off for local fixtures.
+        let client = client().unwrap();
+        let error = fetch_dash_range_bytes(&client, "ftp://127.0.0.1:9/media.mp4", (0, 15), None)
+            .await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("Only HTTP and HTTPS"), "{text}");
     }
 
     #[test]
@@ -10354,6 +10392,66 @@ mod hls_download_tests {
         assert!(!audio_row.downloadable, "the audio-only row is empty");
         assert_eq!(audio_row.note.as_deref(), Some(note));
         stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn derived_playlist_urls_are_validated_before_fetching() {
+        // A playlist named by a master is not the user's URL, so it
+        // gets the segment and key validation. The validator's
+        // private-address check is off in unit tests so the local
+        // fixtures work, which is why this uses a non-HTTP scheme:
+        // that check is always on and proves the validation runs
+        // before any fetch, on every derived path. The entry
+        // playlist and a same-origin variant keep working.
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let mut routes = HashMap::new();
+        routes.insert("/media.m3u8".into(), media.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nmedia.m3u8\n";
+        routes.insert("/master-local.m3u8".into(), master.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nftp://127.0.0.1:9/variant.m3u8\n";
+        routes.insert("/master-ftp.m3u8".into(), master.as_bytes().to_vec());
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"ftp://127.0.0.1:9/audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"aud\"\nmedia.m3u8\n";
+        routes.insert("/master-audio-ftp.m3u8".into(), master.as_bytes().to_vec());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+        let refused = |error: anyhow::Error| {
+            let text = format!("{error:#}");
+            assert!(text.contains("Only HTTP and HTTPS"), "{text}");
+        };
+
+        // Same-origin derived variant and the bare entry playlist.
+        let extension = hls_output_extension(&format!("{base}/master-local.m3u8"), &HlsSelection::none(), None, &rate_limiter).await.unwrap();
+        assert_eq!(extension, "ts");
+        let extension = hls_output_extension(&format!("{base}/media.m3u8"), &HlsSelection::none(), None, &rate_limiter).await.unwrap();
+        assert_eq!(extension, "ts");
+
+        // Variant playlist: refused at inspect and in the plan.
+        let variants = inspect_video(&format!("{base}/master-ftp.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants.len(), 1);
+        assert!(!variants[0].downloadable, "inspect must not offer a variant it refused to fetch");
+        refused(hls_output_extension(&format!("{base}/master-ftp.m3u8"), &HlsSelection::none(), None, &rate_limiter).await.unwrap_err());
+
+        // Separate audio playlist: variant and audio row refused.
+        let variants = inspect_video(&format!("{base}/master-audio-ftp.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(variants.iter().all(|variant| !variant.downloadable), "no row may offer the refused audio playlist");
+        refused(hls_output_extension(&format!("{base}/master-audio-ftp.m3u8"), &HlsSelection::none(), None, &rate_limiter).await.unwrap_err());
+
+        // Live media playlist named by the master.
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-derived-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let target = directory.join("live.ts");
+        let (_control_tx, control_rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        refused(download_hls_live(&format!("{base}/master-ftp.m3u8"), &HlsSelection::none(), &target, None, control_rx, progress_tx, rate_limiter.clone()).await.unwrap_err());
+        assert!(!target.exists(), "a refused live playlist leaves no empty recording");
+
+        // Subtitle playlist from a master's rendition.
+        let target = directory.join("subs.vtt");
+        refused(download_hls_subtitles("ftp://127.0.0.1:9/subs.m3u8", &target, None, rate_limiter).await.unwrap_err());
+
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     #[tokio::test]
