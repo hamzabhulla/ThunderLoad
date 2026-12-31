@@ -292,12 +292,19 @@ async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<(Stri
     fetch_text_with_url(&client()?, url, session).await
 }
 
+/// Why a live variant with a separate audio rendition is refused at
+/// inspect and again on the download path: the live recorder follows
+/// one media playlist, so recording the variant would produce silent
+/// video. Shared so both places say the same thing.
+const LIVE_SEPARATE_AUDIO_MESSAGE: &str =
+    "This live stream has separate audio and video tracks and can't be recorded with sound yet.";
+
 /// A variant with a separate audio rendition is downloadable only when
 /// FFmpeg is available to mux the tracks, mirroring the DASH annotation.
 /// Runs last and only gates variants still on offer: a variant already
-/// refused for its own playlist (empty, encrypted, live audio, changing
-/// init) keeps that reason, and a live variant records the video track
-/// alone, so neither needs FFmpeg.
+/// refused for its own playlist (empty, encrypted, live separate
+/// audio, changing init) keeps that reason, and the live audio-only
+/// row records one track, so neither needs FFmpeg.
 async fn annotate_hls_audio(variants: &mut [VideoVariant]) {
     if variants.iter().all(|variant| variant.audio_representation_id.is_none()) { return; }
     if ffmpeg_available().await { return; }
@@ -398,7 +405,7 @@ async fn finish_hls_master(
         if let Some(audio_row) = hls_audio_only_variant(body, base) {
             variants.push(audio_row);
         }
-        annotate_hls_separate_audio_init(&mut variants, body, base, session, rate_limiter).await;
+        annotate_hls_separate_audio(&mut variants, body, base, session, rate_limiter).await;
     }
     // The FFmpeg gate runs last: it only refuses variants still on
     // offer, so a playlist refused for its own sake keeps that reason
@@ -423,10 +430,12 @@ enum HlsAudioInspect {
 /// track: a variant whose audio playlist is live or changes init,
 /// and the audio-only row for that playlist, must not be offered
 /// only for the download plan to refuse them. Each referenced audio
-/// playlist is fetched once, however many variants share it. Live
-/// variants record the video track alone, so their audio rendition
-/// is not checked here; the audio-only row always is.
-async fn annotate_hls_separate_audio_init(
+/// playlist is fetched once, however many variants share it. A live
+/// variant whose audio sits in a separate rendition is refused
+/// outright, without fetching that rendition: the recorder follows
+/// one playlist and would record silent video. The audio-only row
+/// is not a variant in that sense and is checked as its own track.
+async fn annotate_hls_separate_audio(
     variants: &mut [VideoVariant],
     body: &str,
     base: &Url,
@@ -439,10 +448,22 @@ async fn annotate_hls_separate_audio_init(
     }
     let mut found: HashMap<String, HlsAudioInspect> = HashMap::new();
     for variant in variants.iter_mut() {
-        if !variant.downloadable || variant.is_live == Some(true) {
+        if !variant.downloadable {
             continue;
         }
         let audio_only = variant.audio_only == Some(true);
+        if variant.is_live == Some(true) && !audio_only {
+            // The rendition the VOD plan would mux for this
+            // variant, including a DEFAULT rendition when the
+            // variant names no group. Its presence is enough to
+            // refuse; what state that playlist is in does not
+            // change the silent recording on offer.
+            if select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref()).is_some() {
+                variant.downloadable = false;
+                variant.note = Some(LIVE_SEPARATE_AUDIO_MESSAGE.into());
+            }
+            continue;
+        }
         let audio_url = if audio_only {
             Some(variant.url.clone())
         } else {
@@ -4083,9 +4104,11 @@ pub async fn download_hls(
 /// The media playlist URL a live recording should follow: the same
 /// master-selection rules as `resolve_hls_plan` (chosen variant, or an
 /// audio rendition's playlist for the audio-only row, or the first
-/// variant), but without building a VOD plan — a live playlist has no
-/// fixed segment list to plan against. A bare media playlist is its own
-/// answer.
+/// variant), but without building a VOD plan, since a live playlist
+/// has no fixed segment list to plan against. A bare media playlist
+/// is its own answer. A variant whose audio sits in a separate
+/// rendition is refused here as at inspect: following the variant
+/// alone would record silent video.
 async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<String> {
     let client = client()?;
     let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
@@ -4097,6 +4120,27 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
         return Err(anyhow!(reason));
     }
     let renditions = parse_hls_audio_renditions(&body, &base);
+    // The audio the VOD plan would mux for a variant: the explicitly
+    // selected group, or the variant's own group with the DEFAULT
+    // fallback. Either way the recorder cannot follow it alongside
+    // the video, so the variant is refused instead of recorded
+    // silent. An explicitly selected group the master no longer
+    // lists is an error of its own, as in the VOD plan.
+    let refuse_separate_audio = |variant: &VideoVariant| -> Result<()> {
+        let separate = match selection.audio_group.as_deref() {
+            Some(wanted) => {
+                if !renditions.iter().any(|rendition| rendition.group_id == wanted) {
+                    return Err(anyhow!("The selected HLS audio track is no longer listed in the master playlist"));
+                }
+                true
+            }
+            None => select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref()).is_some(),
+        };
+        if separate {
+            return Err(anyhow!(LIVE_SEPARATE_AUDIO_MESSAGE));
+        }
+        Ok(())
+    };
     if let Some(wanted) = selection.media_url.as_deref() {
         let wanted_id = url_identity(wanted);
         if let Some(rendition) = renditions.iter().find(|rendition| rendition.uri == wanted)
@@ -4107,6 +4151,7 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
         if let Some(variant) = variants.iter().find(|variant| variant.url == wanted)
             .or_else(|| find_unique_by_identity(&variants, &wanted_id, |variant| &variant.url))
         {
+            refuse_separate_audio(variant)?;
             return Ok(variant.url.clone());
         }
         return Err(anyhow!("The selected HLS quality is no longer listed in the master playlist"));
@@ -4119,7 +4164,9 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
             .map(|rendition| rendition.uri.clone())
             .ok_or_else(|| anyhow!("The selected HLS audio track is no longer listed in the master playlist"));
     }
-    Ok(variants.first().expect("non-empty variant list").url.clone())
+    let variant = variants.first().expect("non-empty variant list");
+    refuse_separate_audio(variant)?;
+    Ok(variant.url.clone())
 }
 
 /// How many segments of a live window to skip, given the next sequence
@@ -10169,6 +10216,9 @@ mod hls_download_tests {
         // the recorder, not to the VOD plan that refuses it as
         // live. A live fMP4 audio track refuses like any live
         // fMP4, and a VOD variant cannot take a live audio track.
+        // A live variant with a separate audio track refuses too:
+        // the recorder follows one playlist, so offering it would
+        // record silent video.
         let mut routes = HashMap::new();
         let live_video = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\nv0.ts\n";
         routes.insert("/video-live.m3u8".into(), live_video.as_bytes().to_vec());
@@ -10186,19 +10236,52 @@ mod hls_download_tests {
             let master = format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"{audio}\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\n{video}\n");
             routes.insert(format!("/{name}"), master.into_bytes());
         }
+        // No AUDIO group on the variant, but a DEFAULT rendition
+        // exists: the VOD plan would mux that rendition, so the
+        // live variant is separate-audio all the same.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nvideo-live.m3u8\n";
+        routes.insert("/master-live-default.m3u8".into(), master.as_bytes().to_vec());
+        // A non-default rendition the variant does not name is not
+        // its audio track, so this live variant still records.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nvideo-live.m3u8\n";
+        routes.insert("/master-live-unclaimed.m3u8".into(), master.as_bytes().to_vec());
+        // The named group is not listed, but the VOD plan falls
+        // back to the DEFAULT rendition, so this variant's audio
+        // is separate too.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo-live.m3u8\n";
+        routes.insert("/master-live-missing-group.m3u8".into(), master.as_bytes().to_vec());
         let (base, _counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
         let rate_limiter = Arc::new(GlobalRateLimiter::new());
 
         let variants = inspect_video(&format!("{base}/master-live.m3u8"), None, &rate_limiter).await.unwrap();
         assert_eq!(variants[0].is_live, Some(true));
-        assert!(variants[0].downloadable, "the live TS variant records");
+        assert!(!variants[0].downloadable, "a live variant with separate audio would record silent video");
+        let note = variants[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("separate audio"), "{note}");
         let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
         assert_eq!(audio_row.is_live, Some(true), "the live audio row must be marked live");
         assert!(audio_row.downloadable, "the live TS audio row records");
         assert!(audio_row.note.as_deref().unwrap().contains("records the stream"));
 
+        let variants = inspect_video(&format!("{base}/master-live-default.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(!variants[0].downloadable, "a DEFAULT rendition is the live variant's separate audio");
+        let note = variants[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("separate audio"), "{note}");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(audio_row.downloadable, "the live TS audio row still records");
+
+        let variants = inspect_video(&format!("{base}/master-live-unclaimed.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(variants[0].downloadable, "an unclaimed non-default rendition does not block the live variant");
+
+        let variants = inspect_video(&format!("{base}/master-live-missing-group.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(!variants[0].downloadable, "the DEFAULT fallback is the live variant's separate audio");
+
         let variants = inspect_video(&format!("{base}/master-live-fmp4.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(!variants[0].downloadable, "a live variant with separate fMP4 audio would record silent video");
         let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
         assert_eq!(audio_row.is_live, Some(true));
         assert!(!audio_row.downloadable, "live fMP4 audio cannot be recorded yet");
@@ -10211,6 +10294,81 @@ mod hls_download_tests {
         assert_eq!(audio_row.is_live, Some(true));
         assert!(audio_row.downloadable, "the live audio row still records on its own");
         stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_live_separate_audio_refuses_to_record_silent_video() {
+        // The download path refuses what inspect refuses, however
+        // the selection arrives: the variant with its audio group,
+        // the variant alone, and no choice at all. The audio-only
+        // selections still record the audio playlist. The audio
+        // playlist carries ENDLIST so its recording finishes on the
+        // first poll instead of polling a live window.
+        let mut routes = HashMap::new();
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo-live.m3u8\n";
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        // No AUDIO group, but a DEFAULT rendition: separate audio
+        // by the same fallback the VOD plan uses.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nvideo-live.m3u8\n";
+        routes.insert("/master-default.m3u8".into(), master.as_bytes().to_vec());
+        // An unclaimed non-default rendition is not the variant's
+        // audio, so this variant records. Its playlist carries
+        // ENDLIST so the recording finishes on the first poll.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nvideo-ended.m3u8\n";
+        routes.insert("/master-unclaimed.m3u8".into(), master.as_bytes().to_vec());
+        let live_video = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nv0.ts\n";
+        routes.insert("/video-live.m3u8".into(), live_video.as_bytes().to_vec());
+        let ended_video = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nv0.ts\n#EXT-X-ENDLIST\n";
+        routes.insert("/video-ended.m3u8".into(), ended_video.as_bytes().to_vec());
+        let video_segment = ts_segment(1, 376);
+        routes.insert("/v0.ts".into(), video_segment.clone());
+        let audio = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\na0.ts\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio.m3u8".into(), audio.as_bytes().to_vec());
+        let audio_segment = ts_segment(2, 376);
+        routes.insert("/a0.ts".into(), audio_segment.clone());
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let directory = std::env::temp_dir().join(format!("thunderload-hls-live-separate-audio-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let master_url = format!("{base}/master.m3u8");
+
+        for (url, selection, expected) in [
+            (master_url.clone(), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: Some("audio-en".into()) }, "separate audio"),
+            (master_url.clone(), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: None }, "separate audio"),
+            (master_url.clone(), HlsSelection::none(), "separate audio"),
+            (master_url.clone(), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: Some("audio-fr".into()) }, "no longer listed"),
+            (format!("{base}/master-default.m3u8"), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: None }, "separate audio"),
+            (format!("{base}/master-default.m3u8"), HlsSelection::none(), "separate audio"),
+        ] {
+            let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+            let (_control_tx, control_rx) = fresh_control();
+            let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+            let error = download_hls_live(&url, &selection, &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!target.exists(), "a refused recording must not leave an empty target file behind");
+        }
+
+        let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+        let (_control_tx, control_rx) = fresh_control();
+        let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+        let selection = HlsSelection { media_url: Some(format!("{base}/video-ended.m3u8")), audio_group: None };
+        let outcome = download_hls_live(&format!("{base}/master-unclaimed.m3u8"), &selection, &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed, "an unclaimed rendition does not block recording");
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), video_segment);
+
+        for selection in [
+            HlsSelection { media_url: Some(format!("{base}/audio.m3u8")), audio_group: None },
+            HlsSelection { media_url: None, audio_group: Some("audio-en".into()) },
+        ] {
+            let target = reserve_download_path(&directory.join("audio.ts")).await.unwrap();
+            let (_control_tx, control_rx) = fresh_control();
+            let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+            let outcome = download_hls_live(&master_url, &selection, &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
+            assert_eq!(outcome, DownloadOutcome::Completed, "the audio-only recording still works");
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), audio_segment);
+        }
+        stop_server(shutdown, server);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     #[tokio::test]
