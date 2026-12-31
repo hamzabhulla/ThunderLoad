@@ -299,22 +299,47 @@ async fn fetch_text(url: &str, session: Option<&SessionHeaders>) -> Result<(Stri
 const LIVE_SEPARATE_AUDIO_MESSAGE: &str =
     "This live stream has separate audio and video tracks and can't be recorded with sound yet.";
 
+/// A variant naming an audio group the master does not list, with
+/// no DEFAULT rendition to fall back to. That is not muxed audio:
+/// muxed audio is a listed group with no URI. Shared by inspect,
+/// the live recorder and the VOD plan so all three refuse it the
+/// same way instead of offering a download that then errors.
+const MISSING_HLS_AUDIO_MESSAGE: &str =
+    "The audio track for this stream is not listed in the master playlist, so it can't be saved with sound yet.";
+
+/// A selected muxed group whose audio is not in the selected
+/// variant's segments: the group is listed, but recording or
+/// downloading that variant would not carry the selected track.
+const SELECTED_HLS_AUDIO_NOT_INCLUDED_MESSAGE: &str =
+    "The selected HLS audio track is not included in the selected video variant";
+
 /// A variant with a separate audio rendition is downloadable only when
 /// FFmpeg is available to mux the tracks, mirroring the DASH annotation.
 /// Runs last and only gates variants still on offer: a variant already
 /// refused for its own playlist (empty, encrypted, live separate
 /// audio, changing init) keeps that reason, and the live audio-only
-/// row records one track, so neither needs FFmpeg.
-async fn annotate_hls_audio(variants: &mut [VideoVariant]) {
-    if variants.iter().all(|variant| variant.audio_representation_id.is_none()) { return; }
-    if ffmpeg_available().await { return; }
-    for variant in variants.iter_mut().filter(|variant| {
-        variant.audio_representation_id.is_some()
-            && variant.downloadable
+/// row records one track, so neither needs FFmpeg. Muxed audio needs
+/// no mux either, and a variant naming no group still takes the
+/// DEFAULT rendition, so the gate follows where the audio lives
+/// rather than whether the variant names a group.
+async fn annotate_hls_audio(variants: &mut [VideoVariant], body: &str, base: &Url) {
+    let renditions = parse_hls_audio_renditions(body, base);
+    let needs_ffmpeg = |variant: &VideoVariant| {
+        variant.downloadable
             && variant.is_live != Some(true)
-    }) {
-        variant.downloadable = false;
-        variant.note = Some("This HLS playlist has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
+            && variant.audio_only != Some(true)
+            && matches!(
+                hls_variant_audio(&renditions, variant.audio_representation_id.as_deref()),
+                HlsVariantAudio::Separate(_)
+            )
+    };
+    if !variants.iter().any(|variant| needs_ffmpeg(variant)) { return; }
+    if ffmpeg_available().await { return; }
+    for variant in variants.iter_mut() {
+        if needs_ffmpeg(variant) {
+            variant.downloadable = false;
+            variant.note = Some("This HLS playlist has separate audio and video tracks. Install FFmpeg or set THUNDERLOAD_FFMPEG before downloading.".into());
+        }
     }
 }
 
@@ -410,7 +435,7 @@ async fn finish_hls_master(
     // The FFmpeg gate runs last: it only refuses variants still on
     // offer, so a playlist refused for its own sake keeps that reason
     // on machines without FFmpeg too.
-    annotate_hls_audio(&mut variants).await;
+    annotate_hls_audio(&mut variants, body, base).await;
     variants
 }
 
@@ -433,8 +458,12 @@ enum HlsAudioInspect {
 /// playlist is fetched once, however many variants share it. A live
 /// variant whose audio sits in a separate rendition is refused
 /// outright, without fetching that rendition: the recorder follows
-/// one playlist and would record silent video. The audio-only row
-/// is not a variant in that sense and is checked as its own track.
+/// one playlist and would record silent video. A variant naming a
+/// group the master does not list, with no DEFAULT rendition to
+/// fall back to, is refused live or VOD: its audio is not muxed
+/// into the variant, and offering it would only fail at download.
+/// Muxed audio needs no check at all. The audio-only row is not a
+/// variant in that sense and is checked as its own track.
 async fn annotate_hls_separate_audio(
     variants: &mut [VideoVariant],
     body: &str,
@@ -443,33 +472,36 @@ async fn annotate_hls_separate_audio(
     rate_limiter: &Arc<GlobalRateLimiter>,
 ) {
     let renditions = parse_hls_audio_renditions(body, base);
-    if renditions.is_empty() {
-        return;
-    }
     let mut found: HashMap<String, HlsAudioInspect> = HashMap::new();
     for variant in variants.iter_mut() {
         if !variant.downloadable {
             continue;
         }
         let audio_only = variant.audio_only == Some(true);
-        if variant.is_live == Some(true) && !audio_only {
-            // The rendition the VOD plan would mux for this
-            // variant, including a DEFAULT rendition when the
-            // variant names no group. Its presence is enough to
-            // refuse; what state that playlist is in does not
-            // change the silent recording on offer.
-            if select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref()).is_some() {
-                variant.downloadable = false;
-                variant.note = Some(LIVE_SEPARATE_AUDIO_MESSAGE.into());
-            }
-            continue;
-        }
         let audio_url = if audio_only {
-            Some(variant.url.clone())
+            variant.url.clone()
         } else {
-            select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref())
+            match hls_variant_audio(&renditions, variant.audio_representation_id.as_deref()) {
+                HlsVariantAudio::MissingGroup => {
+                    variant.downloadable = false;
+                    variant.note = Some(MISSING_HLS_AUDIO_MESSAGE.into());
+                    continue;
+                }
+                // The rendition the VOD plan would mux for this
+                // variant, including a DEFAULT rendition when the
+                // variant names no group or an unlisted one. Its
+                // presence is enough to refuse a live variant; what
+                // state that playlist is in does not change the
+                // silent recording on offer.
+                HlsVariantAudio::Separate(_) if variant.is_live == Some(true) => {
+                    variant.downloadable = false;
+                    variant.note = Some(LIVE_SEPARATE_AUDIO_MESSAGE.into());
+                    continue;
+                }
+                HlsVariantAudio::Separate(audio_url) => audio_url,
+                HlsVariantAudio::Muxed | HlsVariantAudio::NoAudio => continue,
+            }
         };
-        let Some(audio_url) = audio_url else { continue; };
         if !found.contains_key(&audio_url) {
             let inspect = match fetch_text(&audio_url, session).await {
                 Ok((audio_body, audio_base)) => {
@@ -693,11 +725,16 @@ fn parse_hls_subtitle_renditions(body: &str, base: &Url) -> Vec<SubtitleVariant>
 /// the download path keys off the URL.
 fn hls_audio_only_variant(body: &str, base: &Url) -> Option<VideoVariant> {
     let renditions = parse_hls_audio_renditions(body, base);
-    let rendition = renditions.iter().find(|rendition| rendition.is_default)
-        .or_else(|| renditions.first())?;
+    // Only a rendition with a playlist of its own can be the row:
+    // a muxed rendition has none to offer.
+    let rendition = renditions.iter()
+        .filter(|rendition| rendition.uri.is_some())
+        .find(|rendition| rendition.is_default)
+        .or_else(|| renditions.iter().find(|rendition| rendition.uri.is_some()))?;
+    let uri = rendition.uri.clone()?;
     Some(VideoVariant {
         kind: "hls".into(), quality: "Audio".into(), width: None, height: None,
-        bandwidth: None, url: rendition.uri.clone(), downloadable: true,
+        bandwidth: None, url: uri, downloadable: true,
         note: Some("Audio-only track".into()),
         representation_id: Some(rendition.group_id.clone()),
         audio_representation_id: None, audio_only: Some(true), requires_ffmpeg: None,
@@ -705,13 +742,16 @@ fn hls_audio_only_variant(body: &str, base: &Url) -> Option<VideoVariant> {
     })
 }
 
-/// An `#EXT-X-MEDIA:TYPE=AUDIO` rendition from a master playlist. Only the
-/// rendition whose GROUP-ID matches the chosen variant's `AUDIO` attribute
-/// is downloaded; `DEFAULT=YES` is never guessed across groups.
+/// An `#EXT-X-MEDIA:TYPE=AUDIO` rendition from a master playlist.
+/// A rendition with no URI is declared muxed audio: its data sits
+/// inside the segments of the variants naming its group, so it is
+/// kept here rather than skipped. Skipping it made a muxed group
+/// look unlisted, which broke recording it and let a different
+/// DEFAULT rendition stand in for it.
 #[derive(Debug, Clone)]
 struct HlsAudioRendition {
     group_id: String,
-    uri: String,
+    uri: Option<String>,
     is_default: bool,
 }
 
@@ -721,31 +761,129 @@ fn parse_hls_audio_renditions(body: &str, base: &Url) -> Vec<HlsAudioRendition> 
         let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA:") else { continue; };
         if !attr(attributes, "TYPE").is_some_and(|kind| kind.eq_ignore_ascii_case("AUDIO")) { continue; }
         let Some(group_id) = attr(attributes, "GROUP-ID") else { continue; };
-        let Some(uri) = attr(attributes, "URI") else { continue; };
-        let Ok(resolved) = base.join(&uri) else { continue; };
+        let uri = match attr(attributes, "URI") {
+            Some(uri) => {
+                // A URI that is present but empty or unresolvable
+                // is not a muxed declaration; the rendition is
+                // unusable and its group reads as unlisted.
+                if uri.is_empty() { continue; }
+                let Ok(resolved) = base.join(&uri) else { continue; };
+                Some(resolved.to_string())
+            }
+            None => None,
+        };
         out.push(HlsAudioRendition {
             group_id,
-            uri: resolved.to_string(),
+            uri,
             is_default: attr(attributes, "DEFAULT").is_some_and(|value| value.eq_ignore_ascii_case("YES")),
         });
     }
     out
 }
 
-/// The audio rendition for a variant: the rendition of the variant's
-/// own AUDIO group when it names one (falling back to the DEFAULT
-/// rendition when that group is not listed), or the DEFAULT rendition
-/// when the variant names no group at all. A variant with no group
-/// used to get no audio even when the master declares a DEFAULT —
-/// the download came out silent.
-fn select_hls_audio_rendition(renditions: &[HlsAudioRendition], group: Option<&str>) -> Option<String> {
+/// Where a variant's audio lives, from the master alone. This is
+/// the one reading inspect, the live recorder and the VOD plan all
+/// share, so a shape offered at inspect is the shape the download
+/// path acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HlsVariantAudio {
+    /// A separate audio playlist to mux or refuse, by URL.
+    Separate(String),
+    /// The named group is listed with no URI: the audio is inside
+    /// the variant segments.
+    Muxed,
+    /// The named group is not listed and no DEFAULT rendition with
+    /// a playlist can stand in for it.
+    MissingGroup,
+    /// The variant names no group and no DEFAULT rendition has a
+    /// playlist of its own, so there is no separate track.
+    NoAudio,
+}
+
+fn hls_variant_audio(renditions: &[HlsAudioRendition], group: Option<&str>) -> HlsVariantAudio {
+    let default = renditions.iter().find(|rendition| rendition.is_default);
     match group {
-        Some(group) => renditions.iter()
-            .find(|rendition| rendition.group_id == group)
-            .or_else(|| renditions.iter().find(|rendition| rendition.is_default))
-            .map(|rendition| rendition.uri.clone()),
-        None => renditions.iter().find(|rendition| rendition.is_default)
-            .map(|rendition| rendition.uri.clone()),
+        Some(group) => match renditions.iter().find(|rendition| rendition.group_id == group) {
+            Some(rendition) => match &rendition.uri {
+                Some(uri) => HlsVariantAudio::Separate(uri.clone()),
+                None => HlsVariantAudio::Muxed,
+            },
+            // An unlisted group falls back to a DEFAULT rendition
+            // with its own playlist, as the VOD plan always has.
+            // A muxed DEFAULT belongs to the variants naming that
+            // group, not to this one, so it cannot stand in.
+            None => match default.and_then(|rendition| rendition.uri.as_ref()) {
+                Some(uri) => HlsVariantAudio::Separate(uri.clone()),
+                None => HlsVariantAudio::MissingGroup,
+            },
+        },
+        // A variant with no group takes the DEFAULT rendition: a
+        // separate track when it has a playlist, and no separate
+        // track when the DEFAULT is muxed or absent.
+        None => match default.and_then(|rendition| rendition.uri.as_ref()) {
+            Some(uri) => HlsVariantAudio::Separate(uri.clone()),
+            None => HlsVariantAudio::NoAudio,
+        },
+    }
+}
+
+/// The separate audio playlist a selection URL names, matching a
+/// re-signed URL by identity like the variant selection does.
+/// Muxed renditions have no playlist, so they never match.
+fn hls_separate_audio_url(renditions: &[HlsAudioRendition], wanted: &str) -> Option<String> {
+    let uris: Vec<&str> = renditions.iter()
+        .filter_map(|rendition| rendition.uri.as_deref())
+        .collect();
+    uris.iter()
+        .find(|uri| **uri == wanted)
+        .or_else(|| find_unique_by_identity(&uris, &url_identity(wanted), |uri| *uri))
+        .map(|uri| uri.to_string())
+}
+
+/// The separate audio playlist the VOD plan should mux for a
+/// variant, given the explicitly selected group when there is one.
+/// The desktop selection echoes the variant's own group, so a
+/// selected group equal to it reads the variant's audio as inspect
+/// did: muxed plans no second track, an unlisted group takes the
+/// DEFAULT fallback, and an unlisted group with no DEFAULT is
+/// refused. A selected group the master no longer lists at all is
+/// a stale selection, as before.
+fn hls_plan_audio(
+    renditions: &[HlsAudioRendition],
+    variant_group: Option<&str>,
+    selected_group: Option<&str>,
+) -> Result<Option<String>> {
+    let variant_audio = hls_variant_audio(renditions, variant_group);
+    match selected_group {
+        Some(wanted) => match renditions.iter().find(|rendition| rendition.group_id == wanted) {
+            Some(rendition) => match &rendition.uri {
+                Some(uri) => Ok(Some(uri.clone())),
+                None => {
+                    // Muxed selected audio needs no second track,
+                    // but only when the variant segments carry it:
+                    // the variant names that group, or names no
+                    // group and has no separate track of its own.
+                    let included = Some(wanted) == variant_group
+                        || (variant_group.is_none() && variant_audio == HlsVariantAudio::NoAudio);
+                    if included {
+                        Ok(None)
+                    } else {
+                        Err(anyhow!(SELECTED_HLS_AUDIO_NOT_INCLUDED_MESSAGE))
+                    }
+                }
+            },
+            None if Some(wanted) == variant_group => match variant_audio {
+                HlsVariantAudio::Separate(uri) => Ok(Some(uri)),
+                HlsVariantAudio::MissingGroup => Err(anyhow!(MISSING_HLS_AUDIO_MESSAGE)),
+                _ => Ok(None),
+            },
+            None => Err(anyhow!("The selected HLS audio track is no longer listed in the master playlist")),
+        },
+        None => match variant_audio {
+            HlsVariantAudio::Separate(uri) => Ok(Some(uri)),
+            HlsVariantAudio::MissingGroup => Err(anyhow!(MISSING_HLS_AUDIO_MESSAGE)),
+            _ => Ok(None),
+        },
     }
 }
 
@@ -2903,10 +3041,8 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
         // second audio track. This is how the "Audio" row downloads.
         if let Some(wanted) = selection.media_url.as_deref() {
             let wanted_id = url_identity(wanted);
-            if let Some(rendition) = renditions.iter().find(|rendition| rendition.uri == wanted)
-                .or_else(|| find_unique_by_identity(&renditions, &wanted_id, |rendition| &rendition.uri))
-            {
-                (rendition.uri.clone(), None)
+            if let Some(audio_url) = hls_separate_audio_url(&renditions, wanted) {
+                (audio_url, None)
             } else {
                 // The selected variant, or the first (highest) when the caller
                 // made no choice. A selection that no longer matches the master
@@ -2915,24 +3051,21 @@ async fn resolve_hls_plan(playlist_url: &str, selection: &HlsSelection, session:
                     .or_else(|| find_unique_by_identity(&variants, &wanted_id, |variant| &variant.url))
                     .ok_or_else(|| anyhow!("The selected HLS quality is no longer listed in the master playlist"))?;
                 let media_url = variant.url.clone();
-                // The audio rendition for the variant: the explicitly selected
-                // GROUP-ID, or the variant's own AUDIO group, or the DEFAULT
-                // rendition when the variant names no group. An explicitly
-                // selected group that does not exist is an error, like the
-                // variant itself; the DEFAULT fall back applies only to the
-                // unselected case, matching the old behaviour.
-                let audio = match selection.audio_group.as_deref() {
-                    Some(wanted) => Some(renditions.iter().find(|rendition| rendition.group_id == wanted)
-                        .map(|rendition| rendition.uri.clone())
-                        .ok_or_else(|| anyhow!("The selected HLS audio track is no longer listed in the master playlist"))?),
-                    None => select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref()),
-                };
+                let audio = hls_plan_audio(
+                    &renditions,
+                    variant.audio_representation_id.as_deref(),
+                    selection.audio_group.as_deref(),
+                )?;
                 (media_url, audio)
             }
         } else {
             let variant = variants.first().expect("non-empty variant list");
             let media_url = variant.url.clone();
-            let audio = select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref());
+            let audio = hls_plan_audio(
+                &renditions,
+                variant.audio_representation_id.as_deref(),
+                None,
+            )?;
             (media_url, audio)
         }
     } else {
@@ -4107,8 +4240,9 @@ pub async fn download_hls(
 /// variant), but without building a VOD plan, since a live playlist
 /// has no fixed segment list to plan against. A bare media playlist
 /// is its own answer. A variant whose audio sits in a separate
-/// rendition is refused here as at inspect: following the variant
-/// alone would record silent video.
+/// rendition, or names a group the master does not list, is
+/// refused here as at inspect: following the variant alone would
+/// record silent video. Muxed audio records with the variant.
 async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection, session: Option<&SessionHeaders>) -> Result<String> {
     let client = client()?;
     let (body, base) = fetch_text_with_url(&client, playlist_url, session).await?;
@@ -4120,33 +4254,45 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
         return Err(anyhow!(reason));
     }
     let renditions = parse_hls_audio_renditions(&body, &base);
-    // The audio the VOD plan would mux for a variant: the explicitly
-    // selected group, or the variant's own group with the DEFAULT
-    // fallback. Either way the recorder cannot follow it alongside
-    // the video, so the variant is refused instead of recorded
-    // silent. An explicitly selected group the master no longer
-    // lists is an error of its own, as in the VOD plan.
+    // Where the variant's audio lives decides, as at inspect: a
+    // separate rendition or an unlisted group refuses, muxed audio
+    // records. The explicitly selected group is checked against
+    // that too, since the desktop selection echoes the variant's
+    // own group: a selected separate track the recorder would not
+    // follow refuses, a selected group the master no longer lists
+    // is a stale selection, and a selected muxed group records
+    // only when the variant segments carry it.
     let refuse_separate_audio = |variant: &VideoVariant| -> Result<()> {
-        let separate = match selection.audio_group.as_deref() {
-            Some(wanted) => {
-                if !renditions.iter().any(|rendition| rendition.group_id == wanted) {
+        let variant_group = variant.audio_representation_id.as_deref();
+        let variant_audio = hls_variant_audio(&renditions, variant_group);
+        if let Some(wanted) = selection.audio_group.as_deref() {
+            match renditions.iter().find(|rendition| rendition.group_id == wanted) {
+                None if Some(wanted) != variant_group => {
                     return Err(anyhow!("The selected HLS audio track is no longer listed in the master playlist"));
                 }
-                true
+                Some(rendition) if rendition.uri.is_some() => {
+                    return Err(anyhow!(LIVE_SEPARATE_AUDIO_MESSAGE));
+                }
+                Some(_) => {
+                    let included = Some(wanted) == variant_group
+                        || (variant_group.is_none() && variant_audio == HlsVariantAudio::NoAudio);
+                    if !included {
+                        return Err(anyhow!(SELECTED_HLS_AUDIO_NOT_INCLUDED_MESSAGE));
+                    }
+                }
+                None => {}
             }
-            None => select_hls_audio_rendition(&renditions, variant.audio_representation_id.as_deref()).is_some(),
-        };
-        if separate {
-            return Err(anyhow!(LIVE_SEPARATE_AUDIO_MESSAGE));
         }
-        Ok(())
+        match variant_audio {
+            HlsVariantAudio::Separate(_) => Err(anyhow!(LIVE_SEPARATE_AUDIO_MESSAGE)),
+            HlsVariantAudio::MissingGroup => Err(anyhow!(MISSING_HLS_AUDIO_MESSAGE)),
+            HlsVariantAudio::Muxed | HlsVariantAudio::NoAudio => Ok(()),
+        }
     };
     if let Some(wanted) = selection.media_url.as_deref() {
         let wanted_id = url_identity(wanted);
-        if let Some(rendition) = renditions.iter().find(|rendition| rendition.uri == wanted)
-            .or_else(|| find_unique_by_identity(&renditions, &wanted_id, |rendition| &rendition.uri))
-        {
-            return Ok(rendition.uri.clone());
+        if let Some(audio_url) = hls_separate_audio_url(&renditions, wanted) {
+            return Ok(audio_url);
         }
         if let Some(variant) = variants.iter().find(|variant| variant.url == wanted)
             .or_else(|| find_unique_by_identity(&variants, &wanted_id, |variant| &variant.url))
@@ -4160,9 +4306,13 @@ async fn resolve_hls_live_media_url(playlist_url: &str, selection: &HlsSelection
     // audio-only live recording: follow that rendition's playlist
     // instead of silently recording the first video variant.
     if let Some(wanted) = selection.audio_group.as_deref() {
-        return renditions.iter().find(|rendition| rendition.group_id == wanted)
-            .map(|rendition| rendition.uri.clone())
-            .ok_or_else(|| anyhow!("The selected HLS audio track is no longer listed in the master playlist"));
+        return match renditions.iter().find(|rendition| rendition.group_id == wanted) {
+            Some(rendition) => match &rendition.uri {
+                Some(uri) => Ok(uri.clone()),
+                None => Err(anyhow!("The selected HLS audio track has no separate playlist to record")),
+            },
+            None => Err(anyhow!("The selected HLS audio track is no longer listed in the master playlist")),
+        };
     }
     let variant = variants.first().expect("non-empty variant list");
     refuse_separate_audio(variant)?;
@@ -5869,7 +6019,7 @@ mod tests {
         parse_hls_master, parse_hls_media_playlist, parse_iso_duration, resolve_dash_track,
         unsupported_hls_master_reason, unsupported_hls_reason, attr, client,
         dash_mux_extension, fetch_dash_range_bytes, live_window_skip,
-        parse_hls_audio_renditions, select_hls_audio_rendition, DashCheckpointTrack,
+        parse_hls_audio_renditions, hls_variant_audio, HlsVariantAudio, DashCheckpointTrack,
         ensure_hls_track_init_is_exact, hls_track_init,
         DashJobState, DownloadControl, DownloadOutcome, partial_download_metadata_path,
         SessionHeaders, DEFAULT_RESUMABLE_CONNECTIONS, find_unique_by_identity, url_identity,
@@ -6213,7 +6363,7 @@ mod tests {
         assert_eq!(renditions.len(), 1);
         assert_eq!(renditions[0].group_id, "audio-en");
         assert!(renditions[0].is_default);
-        assert!(renditions[0].uri.ends_with("/audio.m3u8"));
+        assert!(renditions[0].uri.as_deref().unwrap().ends_with("/audio.m3u8"));
     }
 
     #[test]
@@ -6646,9 +6796,39 @@ mod tests {
         let base = Url::parse("https://cdn.example.test/master.m3u8").unwrap();
         let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"other\",LANGUAGE=\"fr\",NAME=\"French\",URI=\"other.m3u8\"\n";
         let renditions = parse_hls_audio_renditions(body, &base);
-        assert_eq!(select_hls_audio_rendition(&renditions, None).as_deref(), Some("https://cdn.example.test/audio.m3u8"));
-        assert_eq!(select_hls_audio_rendition(&renditions, Some("other")).as_deref(), Some("https://cdn.example.test/other.m3u8"));
-        assert_eq!(select_hls_audio_rendition(&renditions, Some("missing")).as_deref(), Some("https://cdn.example.test/audio.m3u8"));
+        let separate = |uri: &str| HlsVariantAudio::Separate(uri.into());
+        assert_eq!(hls_variant_audio(&renditions, None), separate("https://cdn.example.test/audio.m3u8"));
+        assert_eq!(hls_variant_audio(&renditions, Some("other")), separate("https://cdn.example.test/other.m3u8"));
+        assert_eq!(hls_variant_audio(&renditions, Some("missing")), separate("https://cdn.example.test/audio.m3u8"));
+    }
+
+    #[test]
+    fn hls_muxed_audio_group_is_not_an_unlisted_group() {
+        // A listed group with no URI is muxed into the variant
+        // segments, even beside a different DEFAULT rendition with
+        // its own playlist. An unlisted group with no DEFAULT
+        // playlist to fall back to is missing, not muxed.
+        let base = Url::parse("https://cdn.example.test/master.m3u8").unwrap();
+        let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-fr\",LANGUAGE=\"fr\",NAME=\"French\",DEFAULT=YES,URI=\"audio-fr.m3u8\"\n";
+        let renditions = parse_hls_audio_renditions(body, &base);
+        assert_eq!(renditions.len(), 2, "the muxed rendition is kept, not skipped");
+        assert_eq!(renditions[0].uri, None);
+        assert_eq!(hls_variant_audio(&renditions, Some("audio-en")), HlsVariantAudio::Muxed);
+        assert_eq!(
+            hls_variant_audio(&renditions, Some("audio-fr")),
+            HlsVariantAudio::Separate("https://cdn.example.test/audio-fr.m3u8".into()),
+        );
+        assert_eq!(
+            hls_variant_audio(&renditions, None),
+            HlsVariantAudio::Separate("https://cdn.example.test/audio-fr.m3u8".into()),
+        );
+
+        let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio-en.m3u8\"\n";
+        let renditions = parse_hls_audio_renditions(body, &base);
+        assert_eq!(hls_variant_audio(&renditions, Some("audio-fr")), HlsVariantAudio::MissingGroup);
+        assert_eq!(hls_variant_audio(&renditions, None), HlsVariantAudio::NoAudio);
+        assert_eq!(hls_variant_audio(&[], Some("audio-fr")), HlsVariantAudio::MissingGroup);
+        assert_eq!(hls_variant_audio(&[], None), HlsVariantAudio::NoAudio);
     }
 
     #[test]
@@ -10250,6 +10430,21 @@ mod hls_download_tests {
         // is separate too.
         let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo-live.m3u8\n";
         routes.insert("/master-live-missing-group.m3u8".into(), master.as_bytes().to_vec());
+        // The named group is not listed and there is no DEFAULT
+        // rendition to fall back to, so the variant's audio is
+        // nowhere the recorder can follow.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo-live.m3u8\n";
+        routes.insert("/master-live-missing-no-default.m3u8".into(), master.as_bytes().to_vec());
+        // No URI on the named group: the audio is inside the
+        // variant segments, so the live variant records with sound
+        // and there is no audio-only row to offer.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo-live.m3u8\n";
+        routes.insert("/master-live-muxed.m3u8".into(), master.as_bytes().to_vec());
+        // Muxed named group beside a different DEFAULT rendition
+        // with its own playlist: the DEFAULT is not this variant's
+        // audio, so the variant still records.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-fr\",LANGUAGE=\"fr\",NAME=\"French\",DEFAULT=YES,URI=\"audio-live.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo-live.m3u8\n";
+        routes.insert("/master-live-muxed-default.m3u8".into(), master.as_bytes().to_vec());
         let (base, _counts, _range_206, shutdown, server) =
             spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
         let rate_limiter = Arc::new(GlobalRateLimiter::new());
@@ -10279,6 +10474,25 @@ mod hls_download_tests {
         let variants = inspect_video(&format!("{base}/master-live-missing-group.m3u8"), None, &rate_limiter).await.unwrap();
         assert_eq!(variants[0].is_live, Some(true));
         assert!(!variants[0].downloadable, "the DEFAULT fallback is the live variant's separate audio");
+
+        let variants = inspect_video(&format!("{base}/master-live-missing-no-default.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(!variants[0].downloadable, "a named group the master does not list is not muxed audio");
+        let note = variants[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("not listed"), "{note}");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(audio_row.downloadable, "the listed audio row still records");
+
+        let variants = inspect_video(&format!("{base}/master-live-muxed.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(variants[0].downloadable, "muxed audio records with the variant");
+        assert!(variants.iter().all(|item| item.audio_only != Some(true)), "muxed audio has no audio-only row");
+
+        let variants = inspect_video(&format!("{base}/master-live-muxed-default.m3u8"), None, &rate_limiter).await.unwrap();
+        assert_eq!(variants[0].is_live, Some(true));
+        assert!(variants[0].downloadable, "a different DEFAULT rendition does not block a muxed variant");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(audio_row.downloadable, "the DEFAULT audio row still records");
 
         let variants = inspect_video(&format!("{base}/master-live-fmp4.m3u8"), None, &rate_limiter).await.unwrap();
         assert!(!variants[0].downloadable, "a live variant with separate fMP4 audio would record silent video");
@@ -10316,6 +10530,21 @@ mod hls_download_tests {
         // ENDLIST so the recording finishes on the first poll.
         let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nvideo-ended.m3u8\n";
         routes.insert("/master-unclaimed.m3u8".into(), master.as_bytes().to_vec());
+        // Muxed audio: the named group has no URI, so its audio is
+        // in the variant segments and the desktop selection (the
+        // variant URL with its audio group) records. ENDLIST on
+        // the variant playlist ends the recording on the first
+        // poll, as with the unclaimed master above.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo-ended.m3u8\n";
+        routes.insert("/master-muxed.m3u8".into(), master.as_bytes().to_vec());
+        // The same muxed group beside a different DEFAULT
+        // rendition with its own playlist.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-fr\",LANGUAGE=\"fr\",NAME=\"French\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo-ended.m3u8\n";
+        routes.insert("/master-muxed-default.m3u8".into(), master.as_bytes().to_vec());
+        // The named group is not listed and no DEFAULT rendition
+        // exists to fall back to.
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo-live.m3u8\n";
+        routes.insert("/master-missing-no-default.m3u8".into(), master.as_bytes().to_vec());
         let live_video = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nv0.ts\n";
         routes.insert("/video-live.m3u8".into(), live_video.as_bytes().to_vec());
         let ended_video = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nv0.ts\n#EXT-X-ENDLIST\n";
@@ -10339,6 +10568,9 @@ mod hls_download_tests {
             (master_url.clone(), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: Some("audio-fr".into()) }, "no longer listed"),
             (format!("{base}/master-default.m3u8"), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: None }, "separate audio"),
             (format!("{base}/master-default.m3u8"), HlsSelection::none(), "separate audio"),
+            (format!("{base}/master-missing-no-default.m3u8"), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: Some("audio-fr".into()) }, "not listed"),
+            (format!("{base}/master-missing-no-default.m3u8"), HlsSelection { media_url: Some(format!("{base}/video-live.m3u8")), audio_group: None }, "not listed"),
+            (format!("{base}/master-missing-no-default.m3u8"), HlsSelection::none(), "not listed"),
         ] {
             let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
             let (_control_tx, control_rx) = fresh_control();
@@ -10355,6 +10587,19 @@ mod hls_download_tests {
         let outcome = download_hls_live(&format!("{base}/master-unclaimed.m3u8"), &selection, &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
         assert_eq!(outcome, DownloadOutcome::Completed, "an unclaimed rendition does not block recording");
         assert_eq!(tokio::fs::read(&target).await.unwrap(), video_segment);
+
+        // The desktop selection for a muxed variant: its URL with
+        // its audio group. Both muxed masters record the variant
+        // segments, which already carry the sound.
+        for name in ["master-muxed.m3u8", "master-muxed-default.m3u8"] {
+            let target = reserve_download_path(&directory.join("live.ts")).await.unwrap();
+            let (_control_tx, control_rx) = fresh_control();
+            let (progress_tx, _progress_rx) = mpsc::unbounded_channel();
+            let selection = HlsSelection { media_url: Some(format!("{base}/video-ended.m3u8")), audio_group: Some("audio-en".into()) };
+            let outcome = download_hls_live(&format!("{base}/{name}"), &selection, &target, None, control_rx, progress_tx, Arc::new(GlobalRateLimiter::new())).await.unwrap();
+            assert_eq!(outcome, DownloadOutcome::Completed, "muxed audio records with the variant");
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), video_segment);
+        }
 
         for selection in [
             HlsSelection { media_url: Some(format!("{base}/audio.m3u8")), audio_group: None },
@@ -10708,6 +10953,77 @@ mod hls_download_tests {
         };
         let error = super::resolve_hls_plan(&format!("{base}/master.m3u8"), &selection, None, &Arc::new(GlobalRateLimiter::new())).await.unwrap_err();
         assert!(error.to_string().contains("no longer listed"), "expected the stale-audio error, got: {error}");
+        stop_server(shutdown, server);
+    }
+
+    #[tokio::test]
+    async fn hls_vod_plan_agrees_with_inspect_on_muxed_and_missing_audio() {
+        // The VOD plan reads the same master shapes as the live
+        // recorder: a declared group with no URI is muxed into the
+        // variant, a named group the master does not list falls
+        // back to a DEFAULT rendition when one exists, and with no
+        // DEFAULT it is refused at inspect and in the plan alike.
+        let mut routes = HashMap::new();
+        let video = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nv0.ts\n#EXT-X-ENDLIST\n";
+        routes.insert("/video.m3u8".into(), video.as_bytes().to_vec());
+        let audio = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na0.ts\n#EXT-X-ENDLIST\n";
+        routes.insert("/audio.m3u8".into(), audio.as_bytes().to_vec());
+        for (name, master) in [
+            ("vod-muxed.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n"),
+            ("vod-muxed-default.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-fr\",LANGUAGE=\"fr\",NAME=\"French\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n"),
+            ("vod-separate.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-en\"\nvideo.m3u8\n"),
+            ("vod-missing-default.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo.m3u8\n"),
+            ("vod-missing-no-default.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-en\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=NO,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"audio-fr\"\nvideo.m3u8\n"),
+        ] {
+            routes.insert(format!("/{name}"), master.as_bytes().to_vec());
+        }
+        let (base, _counts, _range_206, shutdown, server) =
+            spawn_hls_server(routes, Duration::ZERO, HlsServerOptions::default());
+        let rate_limiter = Arc::new(GlobalRateLimiter::new());
+
+        // The desktop selection: the variant URL with its group.
+        for (name, group, expected) in [
+            ("vod-muxed.m3u8", "audio-en", Ok(None)),
+            ("vod-muxed-default.m3u8", "audio-en", Ok(None)),
+            ("vod-separate.m3u8", "audio-en", Ok(Some("/audio.m3u8"))),
+            ("vod-missing-default.m3u8", "audio-fr", Ok(Some("/audio.m3u8"))),
+            ("vod-missing-no-default.m3u8", "audio-fr", Err("not listed")),
+        ] {
+            let selection = HlsSelection {
+                media_url: Some(format!("{base}/video.m3u8")),
+                audio_group: Some(group.into()),
+            };
+            let plan = super::resolve_hls_plan(&format!("{base}/{name}"), &selection, None, &rate_limiter).await;
+            match expected {
+                Ok(audio_suffix) => {
+                    let plan = plan.unwrap();
+                    assert_eq!(plan.media_url, format!("{base}/video.m3u8"));
+                    assert_eq!(
+                        plan.audio_playlist_url.as_deref(),
+                        audio_suffix.map(|suffix| format!("{base}{suffix}")).as_deref(),
+                        "{name} plans the wrong audio track",
+                    );
+                }
+                Err(expected) => {
+                    let error = plan.unwrap_err();
+                    assert!(error.to_string().contains(expected), "{name}: {error}");
+                }
+            }
+        }
+
+        let variants = inspect_video(&format!("{base}/vod-muxed.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(variants[0].downloadable, "a muxed VOD variant needs no separate audio track");
+        assert!(variants.iter().all(|item| item.audio_only != Some(true)), "muxed audio has no audio-only row");
+
+        let variants = inspect_video(&format!("{base}/vod-muxed-default.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(variants[0].downloadable, "a different DEFAULT rendition is not the muxed variant's audio");
+        let audio_row = variants.iter().find(|item| item.audio_only == Some(true)).expect("an audio row must exist");
+        assert!(audio_row.downloadable, "the DEFAULT audio row still downloads");
+
+        let variants = inspect_video(&format!("{base}/vod-missing-no-default.m3u8"), None, &rate_limiter).await.unwrap();
+        assert!(!variants[0].downloadable, "a named group the master does not list is not muxed audio");
+        let note = variants[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("not listed"), "{note}");
         stop_server(shutdown, server);
     }
 
