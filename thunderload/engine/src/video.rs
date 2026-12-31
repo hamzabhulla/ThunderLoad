@@ -2756,8 +2756,9 @@ async fn hls_files_have_same_bytes(left: &Path, right: &Path) -> Result<bool> {
     }
     let mut left = fs::File::open(left).await?;
     let mut right = fs::File::open(right).await?;
-    let mut left_buffer = [0_u8; 8192];
-    let mut right_buffer = [0_u8; 8192];
+    // Boxed so the compare buffers stay out of the caller futures.
+    let mut left_buffer = Box::new([0_u8; 8192]);
+    let mut right_buffer = Box::new([0_u8; 8192]);
     while remaining > 0 {
         let chunk = remaining.min(left_buffer.len() as u64) as usize;
         left.read_exact(&mut left_buffer[..chunk]).await?;
@@ -3318,9 +3319,13 @@ async fn decrypt_aes128_segment(raw: &Path, out: &Path, key: &[u8; 16], iv: &[u8
     // padding, and it can only be recognised once the file ends.
     let mut pending: Vec<u8> = Vec::with_capacity(16);
     let mut plaintext_bytes: u64 = 0;
-    let mut chunk = [0u8; 65536];
+    // Boxed like the hash buffer in ytdlp.rs: an inline 64 KiB array
+    // lives in this future's state machine and inflates every caller
+    // future it nests in, which is the stack-overflow pattern that
+    // crashed Settings on Windows.
+    let mut chunk = Box::new([0u8; 65536]);
     loop {
-        let read = source.read(&mut chunk).await
+        let read = source.read(&mut chunk[..]).await
             .with_context(|| format!("Could not read the encrypted segment at {}", raw.display()))?;
         if read == 0 {
             break;
