@@ -943,7 +943,9 @@ async fn write_response(stream: &mut TcpStream, response: HttpResponse) -> io::R
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse> {
     let bad = |message: &str| HttpResponse::error(400, "bad_request", message);
     let mut buffer: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
+    // Boxed so the read buffer stays out of this future and
+    // every caller future it nests in.
+    let mut chunk = Box::new([0u8; 8192]);
     // One deadline for the whole header block, not per read: a
     // client dripping a byte at a time still runs out of time.
     let header_deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
@@ -957,7 +959,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpRe
         if buffer.len() > MAX_HEADER_BYTES {
             return Err(HttpResponse::error(413, "headers_too_large", "Request headers are too large"));
         }
-        let read = tokio::time::timeout_at(header_deadline, stream.read(&mut chunk))
+        let read = tokio::time::timeout_at(header_deadline, stream.read(&mut chunk[..]))
             .await
             .map_err(|_| bad("Timed out reading the request"))?
             .map_err(|_| bad("Could not read the request"))?;
@@ -1010,7 +1012,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpRe
         }
         let body_deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
         while body.len() < length {
-            let read = tokio::time::timeout_at(body_deadline, stream.read(&mut chunk))
+            let read = tokio::time::timeout_at(body_deadline, stream.read(&mut chunk[..]))
                 .await
                 .map_err(|_| bad("Timed out reading the request body"))?
                 .map_err(|_| bad("Could not read the request body"))?;
