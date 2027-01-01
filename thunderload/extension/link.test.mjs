@@ -52,13 +52,22 @@ check("user pairs", ThunderLink.choosePath({ healthOk: true, hasToken: false, us
 check("automatic unpaired needs pairing", ThunderLink.choosePath({ healthOk: true, hasToken: false, userInitiated: false, linkSupported: true }), "pairing-needed");
 check("app silent reports not running", ThunderLink.choosePath({ healthOk: false, hasToken: true, userInitiated: true, linkSupported: true }), "app-not-running");
 check("unsupported action", ThunderLink.choosePath({ healthOk: true, hasToken: true, userInitiated: true, linkSupported: false }), "unsupported");
+// A failed identity proof never runs the action and never pairs
+// from a download tap: re-pairing is the deliberate Connect
+// again tap, automatic or user-initiated alike.
+check("proof failed blocks automatic action", ThunderLink.choosePath({ healthOk: false, hasToken: true, userInitiated: false, linkSupported: true, proofFailed: true }), "proof-failed");
+check("proof failed blocks user action", ThunderLink.choosePath({ healthOk: false, hasToken: true, userInitiated: true, linkSupported: true, proofFailed: true }), "proof-failed");
 
 // Status state machine.
 check("status connected", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: true, pairing: false }).state, "connected");
 check("status pairing needed", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: false, pairing: false }).state, "pairing-needed");
 check("status pairing", ThunderLink.linkStatusFrom({ healthOk: true, hasToken: false, pairing: true }).state, "pairing");
 check("status app not running", ThunderLink.linkStatusFrom({ healthOk: false, hasToken: false, pairing: false }).state, "app-not-running");
-for (const state of ["connected", "pairing", "pairing-needed", "app-not-running"]) {
+check("status proof failed", ThunderLink.linkStatusFrom({ healthOk: false, hasToken: true, pairing: false, proofFailed: true }).state, "proof-failed");
+check("proof failed text names the identity change and Connect again",
+  /identity changed/.test(ThunderLink.LINK_STATUS_TEXT["proof-failed"])
+    && /Connect again/.test(ThunderLink.LINK_STATUS_TEXT["proof-failed"]), true);
+for (const state of ["connected", "pairing", "pairing-needed", "proof-failed", "app-not-running"]) {
   check("status text " + state, typeof ThunderLink.LINK_STATUS_TEXT[state] === "string" && ThunderLink.LINK_STATUS_TEXT[state].length > 0, true);
 }
 
@@ -320,7 +329,7 @@ for (const action of ["video.inspect", "ytdlp.inspect", "ytdlp.tools_status", "p
 // state already has its own next step (Connect or the connected
 // line).
 check("open app url is the bare open URL", ThunderLink.OPEN_APP_URL, "thunderload://open");
-for (const state of ["connected", "pairing", "pairing-needed", "checking", "", null, undefined]) {
+for (const state of ["connected", "pairing", "pairing-needed", "proof-failed", "checking", "", null, undefined]) {
   check("open button hidden for " + String(state), ThunderLink.shouldShowOpenAppButton(state), false);
 }
 check("open button shown when nothing answers", ThunderLink.shouldShowOpenAppButton("app-not-running"), true);
@@ -328,7 +337,7 @@ check("nothing answering shows open button",
   ThunderLink.shouldShowOpenAppButton(
     ThunderLink.linkStatusFrom({ healthOk: false, hasToken: false, pairing: false }).state),
   true);
-for (const state of ["connected", "pairing-needed", "pairing"]) {
+for (const state of ["connected", "pairing-needed", "pairing", "proof-failed"]) {
   check("answering state " + state, ThunderLink.isAppAnsweringState(state), true);
 }
 for (const state of ["app-not-running", "checking", "", null]) {
@@ -714,13 +723,18 @@ check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https:
       { token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
     const client = proofClient(async (url, options) => {
       calls.push({ url, headers: options.headers, body: options.body });
+      if (url.endsWith("/v1/health")) {
+        return { status: 200, json: async () => ({ app: "ThunderLoad", version: "1", protocol: 1, pairedBrowsers: 1, pairingRequired: false }) };
+      }
       if (url.endsWith("/v1/challenge")) {
         return { status: 200, json: async () => ({ ok: true, proof: "00".repeat(32) }) };
       }
       return { status: 200, json: async () => ({ ok: true, jobId: "job-1", jobs: [] }) };
     }, storage);
     const reply = await client.requestMapped("video.inspect", inspectMapped(), 1000);
-    check("unproven server reads as app not running", reply.cause, "app-not-running");
+    check("unproven server reads as proof failed", reply.cause, "proof-failed");
+    check("proof failed error names the identity change",
+      /identity changed/.test(reply.error) && /Connect again/.test(reply.error), true);
     check("unproven server only saw the challenge",
       calls.map((call) => call.url.split("/").pop()), ["challenge"]);
     check("challenge carried no token",
@@ -728,13 +742,20 @@ check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https:
     check("pairing kept after a failed proof",
       storage.map.get(ThunderLink.LINK_TOKEN_KEY).token, "tok");
     const jobs = await client.listJobs();
-    check("job list also refuses an unproven server", jobs.cause, "app-not-running");
+    check("job list also refuses an unproven server", jobs.cause, "proof-failed");
     const control = await client.controlJob("job-1", "pause");
-    check("job control also refuses an unproven server", control.cause, "app-not-running");
+    check("job control also refuses an unproven server", control.cause, "proof-failed");
     check("still nothing but challenges was sent",
       calls.every((call) => call.url.endsWith("/v1/challenge")), true);
+    check("no challenge carried the token or the session",
+      calls.every((call) => !call.headers.Authorization
+        && !String(call.body || "").includes("secret")
+        && !String(call.body || "").includes("\"tok\"")), true);
     const health = await client.health();
     check("health fails when the proof fails", health.ok, false);
+    check("health reports the proof failure distinctly", health.proofFailed, true);
+    check("pairing still kept after health proof failure",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY).serverProofKey, PROOF_KEY);
   }
 
   // The real app answers the challenge, then the action runs
@@ -796,6 +817,62 @@ check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https:
     check("proof key pinned beside the token",
       storage.map.get(ThunderLink.LINK_TOKEN_KEY).serverProofKey, PROOF_KEY);
     check("paired after pinning", await client.hasToken(), true);
+  }
+
+  // A closed app is not a proof failure: nothing answered the
+  // challenge, so the state stays app-not-running (and keeps
+  // the browser fallback that state earns), with the pairing
+  // still stored.
+  {
+    const calls = [];
+    const storage = seededStorage(
+      { token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+    const client = proofClient(async (url) => {
+      calls.push(url);
+      throw new Error("connection refused");
+    }, storage);
+    const reply = await client.requestMapped("video.inspect", inspectMapped(), 1000);
+    check("closed app reads as app not running", reply.cause, "app-not-running");
+    check("closed app only saw the challenge attempt",
+      calls.map((url) => url.split("/").pop()), ["challenge"]);
+    const health = await client.health();
+    check("closed app health is not a proof failure",
+      [health.ok, health.proofFailed === true], [false, false]);
+    check("pairing kept while the app is closed",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY).token, "tok");
+  }
+
+  // Connect again after an identity change: the old pairing is
+  // replaced only by a successful re-pairing. A deny and an
+  // answer without a proof key both leave it stored.
+  {
+    const storage = seededStorage(
+      { token: "old-tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+    const denied = proofClient(async () => ({
+      status: 403, json: async () => ({ ok: false, code: "pairing_denied", error: "Pairing was declined in ThunderLoad" })
+    }), storage);
+    check("denied re-pairing fails", (await denied.pair()).ok, false);
+    check("denied re-pairing keeps the old pairing",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY),
+      { token: "old-tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+
+    const noKey = proofClient(async () => ({
+      status: 200, json: async () => ({ ok: true, token: "new-tok", browserId: "browser-2" })
+    }), storage);
+    check("re-pairing without a proof key fails", (await noKey.pair()).ok, false);
+    check("re-pairing without a proof key keeps the old pairing",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY).token, "old-tok");
+
+    const NEW_KEY = "cd".repeat(32);
+    const repaired = proofClient(async () => ({
+      status: 200,
+      json: async () => ({ ok: true, token: "new-tok", browserId: "browser-2", serverProofKey: NEW_KEY })
+    }), storage);
+    check("successful re-pairing succeeds", (await repaired.pair()).ok, true);
+    check("successful re-pairing replaces token and pin",
+      [storage.map.get(ThunderLink.LINK_TOKEN_KEY).token,
+        storage.map.get(ThunderLink.LINK_TOKEN_KEY).serverProofKey],
+      ["new-tok", NEW_KEY]);
   }
 
   // The event stream proves the server before the token rides

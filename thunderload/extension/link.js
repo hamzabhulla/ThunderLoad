@@ -43,6 +43,7 @@
     connected: "Connected to the ThunderLoad app.",
     pairing: "Check the ThunderLoad app and tap Allow.",
     "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
+    "proof-failed": "The ThunderLoad app identity changed, so this browser no longer trusts it. Tap Connect again and choose Allow in the app to reconnect.",
     "app-not-running": "ThunderLoad app is not running. Open the app, then check again.",
     checking: "Checking the ThunderLoad app…"
   };
@@ -85,9 +86,18 @@
   // action without a token reports pairing-needed instead of
   // starting anything, and a silent app reports app-not-running;
   // both are plain states the caller renders, never a silent
-  // fallback to another transport.
-  function choosePath({ healthOk, hasToken, userInitiated, linkSupported }) {
+  // fallback to another transport. A failed identity proof is
+  // its own state, proof-failed: something answered but did not
+  // prove it is the app this browser paired with. No action
+  // runs and nothing authenticated is sent. Even a user tap on
+  // a download does not re-pair from here, because replacing
+  // the pinned identity should be a deliberate Connect again
+  // tap after reading why, never a side effect of a download
+  // tap. The old pairing stays stored until that re-pairing
+  // succeeds, so a denied or failed attempt loses nothing.
+  function choosePath({ healthOk, hasToken, userInitiated, linkSupported, proofFailed }) {
     if (!linkSupported) return "unsupported";
+    if (proofFailed) return "proof-failed";
     if (!healthOk) return "app-not-running";
     if (hasToken) return "link";
     return userInitiated ? "pair-then-link" : "pairing-needed";
@@ -97,8 +107,9 @@
   // token state. Health pairingRequired only says no browser has
   // paired yet; this browser's own token is what counts here, so
   // the flag is not an input.
-  function linkStatusFrom({ healthOk, hasToken, pairing }) {
+  function linkStatusFrom({ healthOk, hasToken, pairing, proofFailed }) {
     if (pairing) return { state: "pairing", path: "link" };
+    if (proofFailed) return { state: "proof-failed", path: "link" };
     if (healthOk && hasToken) return { state: "connected", path: "link" };
     if (healthOk) return { state: "pairing-needed", path: "link" };
     return { state: "app-not-running", path: "none" };
@@ -119,12 +130,14 @@
   function shouldShowOpenAppButton(state) {
     return state === "app-not-running";
   }
-  // A status that proves the app is answering, so the open-app
-  // poll can stop: connected, pairing-needed, or a pairing
-  // already in flight.
+  // A status that proves something is answering, so the open-app
+  // poll can stop: connected, pairing-needed, a pairing already
+  // in flight, or proof-failed, where the app came up with a
+  // changed identity and Connect again is the next step, not
+  // more polling or another Open tap.
   function isAppAnsweringState(state) {
     return state === "connected" || state === "pairing-needed"
-      || state === "pairing";
+      || state === "pairing" || state === "proof-failed";
   }
   // Bounded health polling after the Open tap. checkStatus is the
   // caller's status read (the background's refresh, which reads
@@ -959,26 +972,41 @@
     // never the token; the app answers HMAC-SHA256 of the nonce
     // under the proof key pinned at pairing. A squatter does not
     // hold the app identity the key was derived from and cannot
-    // answer. Every failure, including no WebCrypto to check
-    // with, reads as unproven: fail closed, send nothing.
+    // answer. The answer is three-way, because the recovery
+    // differs: "verified" lets the caller send, "proof-failed"
+    // means something answered but did not prove the pinned
+    // identity (the app identity changed, or another program
+    // holds the port) and only a deliberate Connect again
+    // re-pairing replaces the pin, and "unreachable" means
+    // nothing answered at all, which is the closed-app state.
+    // Every failure is fail closed: nothing authenticated is
+    // sent either way, and the pairing is never auto-cleared.
     async function verifyServer() {
       await loadToken();
-      if (!isPaired()) return false;
+      if (!isPaired()) return "unreachable";
       const cryptoApi = options.crypto || globalThis.crypto;
       if (!cryptoApi || !cryptoApi.subtle || typeof cryptoApi.getRandomValues !== "function") {
-        return false;
+        // No way to check is a local limit, not evidence the
+        // app identity changed, and re-pairing cannot fix it.
+        return "unreachable";
       }
       let nonce;
       try {
         nonce = bytesToHex(cryptoApi.getRandomValues(new Uint8Array(32)));
       } catch (_) {
-        return false;
+        return "unreachable";
       }
       const result = await http("POST", "/v1/challenge",
         { browserId, nonce }, PROOF_TIMEOUT_MS, false);
-      if (result.networkError || result.status !== 200
-        || !result.body || result.body.ok !== true) {
-        return false;
+      if (result.networkError) {
+        // A refused connection on loopback is a closed app. A
+        // timeout means something accepted the connection and
+        // then did not answer the challenge: unproven, not
+        // closed.
+        return result.timedOut ? "proof-failed" : "unreachable";
+      }
+      if (result.status !== 200 || !result.body || result.body.ok !== true) {
+        return "proof-failed";
       }
       try {
         const key = await cryptoApi.subtle.importKey(
@@ -988,10 +1016,18 @@
           "thunderload-link-challenge-v1:" + nonce);
         const expected = bytesToHex(
           new Uint8Array(await cryptoApi.subtle.sign("HMAC", key, message)));
-        return proofMatches(expected, result.body.proof);
+        return proofMatches(expected, result.body.proof) ? "verified" : "proof-failed";
       } catch (_) {
-        return false;
+        return "unreachable";
       }
+    }
+
+    // The reply for a call the identity check stopped. Nothing
+    // was sent, so this is never outcome-unknown: proof-failed
+    // asks for Connect again, unreachable is the closed app.
+    function unprovenReply(verdict) {
+      const cause = verdict === "proof-failed" ? "proof-failed" : "app-not-running";
+      return { ok: false, cause, error: LINK_STATUS_TEXT[cause] };
     }
 
     // GET /v1/health, no auth. ok means the app answered and
@@ -1012,14 +1048,23 @@
       }
       // A paired browser also needs the identity proof: a
       // squatter can copy the health answer, so health alone
-      // would report connected to the wrong program. Unproven
-      // reads as app-not-running, the same state a closed app
-      // earns, and the pairing is kept for the real app. A
-      // legacy token without a pinned key skips the proof so
-      // the status can ask for pairing instead.
+      // would report connected to the wrong program. Something
+      // answered health but failed the proof, so this is the
+      // proof-failed state, not app-not-running: the pairing
+      // and its pin stay stored, and the UI offers Connect
+      // again, which re-pairs only after an Allow tap in the
+      // app. A legacy token without a pinned key skips the
+      // proof so the status can ask for pairing instead.
       await loadToken();
-      if (isPaired() && !(await verifyServer())) {
-        return { ok: false };
+      if (isPaired()) {
+        const verdict = await verifyServer();
+        if (verdict !== "verified") {
+          return {
+            ok: false,
+            proofFailed: verdict === "proof-failed",
+            version: typeof result.body.version === "string" ? result.body.version : ""
+          };
+        }
       }
       return {
         ok: true,
@@ -1034,7 +1079,13 @@
     // request: the app allows one pending prompt, and a second
     // POST would only earn a pairing_pending refusal. Resolves
     // { ok: true } once the token is stored, or { ok: false,
-    // error, cause } with a plain message.
+    // error, cause } with a plain message. An existing pairing
+    // is replaced only by a successful answer carrying a new
+    // token and proof key: a deny, a timeout, or an answer
+    // without a proof key leaves the old token and pin stored,
+    // so a failed Connect again loses nothing. The Allow tap
+    // in the app is still what approves the new pairing; this
+    // call never clears the pin on its own.
     function pair() {
       if (pairInFlight) return pairInFlight;
       pairInFlight = (async () => {
@@ -1082,11 +1133,12 @@
       // cookie bundle, and the header carries the token. Neither
       // leaves until the app proves it holds the pinned key. A
       // failed proof sent nothing, so even a work-starting
-      // action is a plain app-not-running, never outcome-unknown,
-      // and the pairing stays stored for the real app.
-      if (!(await verifyServer())) {
-        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
-      }
+      // action is a plain proof-failed (or app-not-running when
+      // nothing answered), never outcome-unknown, and the
+      // pairing stays stored until a Connect again re-pairing
+      // succeeds.
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
       if (result.networkError) {
         // A work-starting call that loses its answer, by timeout
@@ -1122,9 +1174,8 @@
       if (!isPaired()) {
         return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
       }
-      if (!(await verifyServer())) {
-        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
-      }
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const result = await http("GET", "/v1/jobs", undefined, 10000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
       if (result.status === 401) {
@@ -1142,9 +1193,8 @@
       if (!isPaired()) {
         return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
       }
-      if (!(await verifyServer())) {
-        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
-      }
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const path = "/v1/jobs/" + encodeURIComponent(jobId) + "/" + controlAction;
       const result = await http("POST", path, {}, 15000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
@@ -1194,8 +1244,10 @@
         // The first frame carries the token, so the server is
         // proven before the socket opens, same as any other
         // authenticated call. Unproven retries on the reconnect
-        // backoff: the real app may simply be closed right now.
-        if (!(await verifyServer())) {
+        // backoff: the real app may simply be closed right now,
+        // or its identity changed and a Connect again re-pairing
+        // is still the user's call to make.
+        if ((await verifyServer()) !== "verified") {
           scheduleReconnect();
           return false;
         }

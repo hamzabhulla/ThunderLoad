@@ -191,9 +191,11 @@ function variantSizeLabel(variant) {
 
 // ThunderLink status and live downloads. The background owns the
 // connection; the popup renders what it reports: connected, app
-// not running, or pairing needed. The Connect button starts
-// pairing in the background, so it completes even if this popup
-// closes when the app window comes forward for the Allow prompt.
+// not running, pairing needed, or proof-failed when the app
+// identity changed. The Connect button (Connect again after a
+// proof failure) starts pairing in the background, so it
+// completes even if this popup closes when the app window comes
+// forward for the Allow prompt.
 const linkStatusEl = document.getElementById("linkStatus");
 const linkJobsEl = document.getElementById("linkJobs");
 let linkStatus = null;
@@ -217,7 +219,7 @@ function renderLinkStatus() {
   }
   linkStatusEl.className = "link-status " + state;
   linkStatusEl.append(el("span", "link-dot"));
-  let text = linkPairError && state === "pairing-needed"
+  let text = linkPairError && (state === "pairing-needed" || state === "proof-failed")
     ? linkPairError
     : (globalThis.ThunderLink?.LINK_STATUS_TEXT[state] || linkStatus.text || "");
   if (state === "app-not-running" && linkOpening) {
@@ -226,8 +228,10 @@ function renderLinkStatus() {
     text = linkOpenError;
   }
   linkStatusEl.append(el("span", "link-text", text));
-  if (state === "pairing-needed") {
-    const button = el("button", "download-btn", "Connect");
+  if (state === "pairing-needed" || state === "proof-failed") {
+    // Proof-failed keeps the old pairing until this re-pairing
+    // succeeds with an Allow tap in the app; the label says so.
+    const button = el("button", "download-btn", state === "proof-failed" ? "Connect again" : "Connect");
     button.addEventListener("click", () => { void connectLink(button); });
     linkStatusEl.append(button);
   } else if (globalThis.ThunderLink?.shouldShowOpenAppButton(state)) {

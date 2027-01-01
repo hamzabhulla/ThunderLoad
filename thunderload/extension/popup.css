@@ -55,7 +55,7 @@ button{cursor:pointer}.secondary{min-height:30px;padding:0 10px;border:1px solid
 .link-status:empty{display:none}
 .link-status .link-dot{flex:none;width:8px;height:8px;border-radius:50%;background:#8b9eb2}
 .link-status.connected .link-dot{background:#30d158}
-.link-status.pairing .link-dot,.link-status.pairing-needed .link-dot{background:#f5c542}
+.link-status.pairing .link-dot,.link-status.pairing-needed .link-dot,.link-status.proof-failed .link-dot{background:#f5c542}
 .link-status .link-text{flex:1}
 .link-jobs{display:grid;gap:6px;margin-bottom:10px}
 .link-jobs[hidden]{display:none}
