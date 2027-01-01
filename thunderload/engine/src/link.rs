@@ -1376,13 +1376,24 @@ fn validate_download(request: &DownloadRequest) -> Result<(), String> {
 }
 
 /// Browser names reach a desktop dialog, so keep them short and
-/// free of anything that can disguise the text whatever the
-/// caller sent: control characters, the bidi embedding, override
-/// and isolate controls (U+202A to U+202E, U+2066 to U+2069),
-/// the directional marks U+200E and U+200F, and the zero-width
-/// characters. Those are format characters, not control
-/// characters, so is_control alone lets a label like
-/// "Chrome" plus U+202E render as different text than it holds.
+/// strip the known invisible and text-direction characters a
+/// caller could hide in one: control characters, the bidi
+/// embedding, override and isolate controls (U+202A to U+202E,
+/// U+2066 to U+2069), the Arabic letter mark U+061C, the
+/// directional marks U+200E and U+200F, the deprecated format
+/// controls U+206A to U+206F, the invisible operators U+2061 to
+/// U+2064, the zero-width characters, the soft hyphen U+00AD,
+/// the combining grapheme joiner U+034F, the Mongolian vowel
+/// separator U+180E, the interlinear annotation anchors U+FFF9
+/// to U+FFFB, variation selectors (U+FE00 to U+FE0F and U+E0100
+/// to U+E01EF), tag characters (U+E0001 and U+E0020 to U+E007F),
+/// and the Hangul fillers U+3164 and U+FFA0. Most of these are
+/// format characters, not control characters, so is_control
+/// alone lets a label like "Chrome" plus U+202E render as
+/// different text than it holds. This is a known set, not a
+/// guarantee: lookalike letters and other disguises can still
+/// pass, which is why the prompt shows the origin id beside the
+/// label instead of calling the label verified.
 fn clean_label(value: &str, max_chars: usize) -> String {
     value
         .chars()
@@ -1390,11 +1401,22 @@ fn clean_label(value: &str, max_chars: usize) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200b}'..='\u{200f}'
+                    '\u{00ad}'
+                        | '\u{034f}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
                         | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{206f}'
+                        | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         })
         .take(max_chars)
@@ -2753,12 +2775,27 @@ mod tests {
 
     #[test]
     fn clean_label_strips_direction_and_zero_width_chars() {
-        for disguise in [
+        let mut disguises: Vec<char> = vec![
             '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
             '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
             '\u{200e}', '\u{200f}', '\u{200b}', '\u{200c}', '\u{200d}',
             '\u{2060}', '\u{feff}', '\u{0007}',
+            '\u{061c}', '\u{180e}', '\u{034f}', '\u{00ad}',
+            '\u{3164}', '\u{ffa0}', '\u{e0001}',
+        ];
+        // Every character in each stripped range, not just the
+        // ends, so a range typo cannot leave a gap.
+        for range in [
+            0x2061..=0x2064,
+            0x206a..=0x206f,
+            0xfff9..=0xfffb,
+            0xfe00..=0xfe0f,
+            0xe0100..=0xe01ef,
+            0xe0020..=0xe007f,
         ] {
+            disguises.extend(range.filter_map(char::from_u32));
+        }
+        for disguise in disguises {
             assert_eq!(
                 clean_label(&format!("Ch{disguise}rome"), 64),
                 "Chrome",
