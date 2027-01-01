@@ -18,7 +18,9 @@
 //! paired extension origin, and can be revoked from Settings. A
 //! caller with no Origin gets its own entry: pairing again under
 //! the same name from a different origin never kills the token an
-//! earlier pairing issued.
+//! earlier pairing issued. Entries paired before origin binding
+//! existed are marked legacy on load, distinct from no-Origin
+//! entries, so the two are never confused for each other.
 //!
 //! Security boundaries, in order:
 //! - The listener binds 127.0.0.1 only, never a routable interface.
@@ -382,6 +384,10 @@ pub struct PairedBrowserView {
     /// Extension id from the pairing Origin header, when one was
     /// sent. None means the pairing identity is unverified.
     pub origin_id: Option<String>,
+    /// Paired before origin binding existed, so no extension id
+    /// was ever recorded for it. Distinct from a caller that
+    /// paired with no Origin after binding existed.
+    pub legacy: bool,
     pub paired_at_ms: u64,
     pub last_seen_ms: u64,
 }
@@ -392,16 +398,38 @@ struct PairedBrowser {
     id: String,
     browser: String,
     extension_version: String,
-    /// Extension id from the pairing Origin header. Entries
-    /// paired before origin binding, and callers that sent no
-    /// Origin, carry None and stay distinct from bound entries.
+    /// Extension id from the pairing Origin header. Legacy
+    /// entries and callers that sent no Origin both carry None;
+    /// the legacy flag below is what tells them apart.
     #[serde(default)]
     origin_id: Option<String>,
+    /// True only for entries paired before origin binding
+    /// existed. Files written back then have no such field, so
+    /// the serde default reads a missing field as legacy, and
+    /// every entry issued since carries an explicit false. A
+    /// no-Origin entry is therefore never mistaken for a legacy
+    /// one, or the other way round.
+    #[serde(default = "legacy_by_default")]
+    legacy: bool,
     /// Hex SHA-256 of the token. The raw token exists only in the
     /// extension's storage and in the one pairing response.
     token_hash: String,
     paired_at_ms: u64,
     last_seen_ms: u64,
+}
+
+fn legacy_by_default() -> bool {
+    true
+}
+
+impl PairedBrowser {
+    /// A pre-origin-binding entry. The origin check matters for
+    /// stores written while binding existed but this marker did
+    /// not: those origin-bound entries load with the default
+    /// true, yet they are bound, not legacy.
+    fn is_legacy(&self) -> bool {
+        self.legacy && self.origin_id.is_none()
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -474,22 +502,36 @@ impl TokenStore {
         // gets its own entry, so an unrelated extension or local
         // program claiming to be "Chrome" cannot silently unpair
         // the real browser. A caller with no Origin replaces only
-        // an earlier no-Origin entry under the same label; its
-        // entry stays distinct from every origin-bound one, and
-        // entries paired before origin binding (no origin on
-        // file) are left for the user to remove in Settings
-        // rather than killed by a pairing that cannot prove it
-        // is the same browser.
+        // an earlier no-Origin entry under the same label, never
+        // a legacy entry: it has proven nothing about who it is,
+        // so it must not kill a pairing from before binding.
+        //
+        // An origin pairing does retire a legacy entry under the
+        // same label. It cannot prove it is the same browser the
+        // legacy entry came from, but the user just tapped Allow
+        // for this origin under this label, and the alternative
+        // is worse: the legacy token, issued when any local
+        // caller could claim the label, would stay valid
+        // indefinitely beside the bound entry, with nothing ever
+        // prompting its holder to re-pair. A legacy entry under
+        // a different label is untouched, and a browser whose
+        // legacy token dies this way simply pairs again.
         let previous = self.browsers.clone();
         self.browsers.retain(|entry| match origin_id {
-            Some(origin) => entry.origin_id.as_deref() != Some(origin),
-            None => !(entry.origin_id.is_none() && entry.browser == browser),
+            Some(origin) => {
+                entry.origin_id.as_deref() != Some(origin)
+                    && !(entry.is_legacy() && entry.browser == browser)
+            }
+            None => {
+                !(entry.origin_id.is_none() && !entry.is_legacy() && entry.browser == browser)
+            }
         });
         self.browsers.push(PairedBrowser {
             id: id.clone(),
             browser: browser.to_string(),
             extension_version: extension_version.to_string(),
             origin_id: origin_id.map(str::to_string),
+            legacy: false,
             token_hash: hash_token(&token),
             paired_at_ms: now,
             last_seen_ms: now,
@@ -558,6 +600,7 @@ impl TokenStore {
                 browser: entry.browser.clone(),
                 extension_version: entry.extension_version.clone(),
                 origin_id: entry.origin_id.clone(),
+                legacy: entry.is_legacy(),
                 paired_at_ms: entry.paired_at_ms,
                 last_seen_ms: entry.last_seen_ms,
             })
@@ -2307,6 +2350,108 @@ mod tests {
         );
         assert_eq!(jobs_status(handle.port(), &first).await, 200, "extension token survives");
         assert_eq!(jobs_status(handle.port(), &second).await, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_entries_are_distinct_from_no_origin_entries() {
+        // A store file from before origin binding: no originId
+        // field, no legacy marker. Both entries must load as
+        // legacy, with their tokens still valid.
+        let dir = std::env::temp_dir().join(format!(
+            "thunderlink-legacy-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("link-tokens.json");
+        let old_file = json!({
+            "browsers": [
+                {
+                    "id": "legacy-chrome",
+                    "browser": "Chrome",
+                    "extensionVersion": "0.3.15",
+                    "tokenHash": hash_token("legacy-chrome-token"),
+                    "pairedAtMs": 1,
+                    "lastSeenMs": 1
+                },
+                {
+                    "id": "legacy-firefox",
+                    "browser": "Firefox",
+                    "extensionVersion": "0.3.15",
+                    "tokenHash": hash_token("legacy-firefox-token"),
+                    "pairedAtMs": 1,
+                    "lastSeenMs": 1
+                }
+            ]
+        });
+        std::fs::write(&path, old_file.to_string()).expect("write old store");
+        let mut store = TokenStore::load(path.clone());
+        let views = store.views();
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|view| view.legacy), "old entries load as legacy");
+        assert!(views.iter().all(|view| view.origin_id.is_none()));
+        assert_eq!(store.verify("legacy-chrome-token").as_deref(), Some("legacy-chrome"));
+
+        // A no-Origin pairing under the same label gets its own
+        // entry and must not kill the legacy one. Repeating it
+        // replaces only the earlier no-Origin entry.
+        let (_id, first_no_origin) =
+            store.issue("Chrome", "0.3.16", None).expect("no-origin issue");
+        assert_eq!(store.views().len(), 3);
+        assert_eq!(
+            store.verify("legacy-chrome-token").as_deref(),
+            Some("legacy-chrome"),
+            "no-Origin pairing leaves the legacy token valid"
+        );
+        let (_id, second_no_origin) =
+            store.issue("Chrome", "0.3.16", None).expect("no-origin reissue");
+        assert_eq!(store.views().len(), 3, "no-Origin entry replaced, legacy kept");
+        assert_eq!(store.verify(&first_no_origin), None);
+        assert!(store.verify(&second_no_origin).is_some());
+        assert_eq!(store.verify("legacy-chrome-token").as_deref(), Some("legacy-chrome"));
+        let no_origin_view = store
+            .views()
+            .into_iter()
+            .find(|view| view.origin_id.is_none() && !view.legacy)
+            .expect("no-Origin entry is not legacy");
+        assert_eq!(no_origin_view.browser, "Chrome");
+
+        // The real extension re-pairing from its origin retires
+        // the legacy entry under the same label, so the old
+        // token does not stay valid beside the bound one. The
+        // no-Origin entry and the other label's legacy entry
+        // are untouched.
+        let (_id, bound) = store
+            .issue(
+                "Chrome",
+                "0.3.16",
+                Some("abcdefghijklmnopabcdefghijklmnop"),
+            )
+            .expect("origin issue");
+        assert_eq!(store.verify("legacy-chrome-token"), None, "legacy token retired");
+        assert!(store.verify(&bound).is_some());
+        assert!(store.verify(&second_no_origin).is_some(), "no-Origin entry kept");
+        assert_eq!(
+            store.verify("legacy-firefox-token").as_deref(),
+            Some("legacy-firefox"),
+            "a different label's legacy entry is untouched"
+        );
+        let views = store.views();
+        assert_eq!(views.len(), 3);
+        assert_eq!(views.iter().filter(|view| view.legacy).count(), 1);
+
+        // The marker persists: reloading keeps legacy and
+        // no-Origin entries distinct.
+        let reloaded = TokenStore::load(path);
+        let views = reloaded.views();
+        assert_eq!(views.iter().filter(|view| view.legacy).count(), 1);
+        assert_eq!(
+            views
+                .iter()
+                .filter(|view| view.origin_id.is_none() && !view.legacy)
+                .count(),
+            1
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

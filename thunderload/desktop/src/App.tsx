@@ -70,7 +70,7 @@ function jobStoreErrorText(error: JobStoreError): string {
     + "this warning is the history itself.";
 }
 // ThunderLink: the local server the extension connects to directly.
-type PairedBrowser = { id: string; browser: string; extensionVersion: string; originId?: string | null; pairedAtMs: number; lastSeenMs: number };
+type PairedBrowser = { id: string; browser: string; extensionVersion: string; originId?: string | null; legacy?: boolean; pairedAtMs: number; lastSeenMs: number };
 type LinkStatus = { listening: boolean; port: number; error?: string | null; pairedBrowsers: PairedBrowser[] };
 // One pairing prompt waiting for Allow or Deny. Several can wait
 // at once; the dialog answers them in arrival order.
@@ -3208,7 +3208,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             </div>
             {linkStatus?.pairedBrowsers.map((item) => (
               <div className="setting-row" key={item.id}>
-                <div><strong>{item.browser}</strong><small>Paired {new Date(item.pairedAtMs).toLocaleDateString()}{item.extensionVersion ? " · extension " + item.extensionVersion : ""}{item.originId ? " · extension ID " + item.originId : " · identity unverified"}</small></div>
+                <div><strong>{item.browser}</strong><small>Paired {new Date(item.pairedAtMs).toLocaleDateString()}{item.extensionVersion ? " · extension " + item.extensionVersion : ""}{item.originId ? " · extension ID " + item.originId : item.legacy ? " · paired before extension IDs were recorded" : " · identity unverified"}</small></div>
                 <button className="quiet-button" disabled={revokingLinkBrowser !== null} onClick={() => void revokeLinkBrowser(item.id)}>{revokingLinkBrowser === item.id ? "Removing…" : "Remove"}</button>
               </div>
             ))}
