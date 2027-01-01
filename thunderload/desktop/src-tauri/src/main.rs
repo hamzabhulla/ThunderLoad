@@ -4519,7 +4519,7 @@ fn main() {
                         }
                         Err(error) => {
                             let message = format!(
-                                "The browser link could not start on port {LINK_PORT}: {error}. Another program may be using that port."
+                                "The browser link could not start on port {LINK_PORT}: {error}."
                             );
                             eprintln!("ThunderLoad link server: {message}");
                             let _ = LINK_ERROR.set(message);

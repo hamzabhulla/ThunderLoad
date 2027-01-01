@@ -3,8 +3,14 @@
 // 127.0.0.1:47823; this module talks to it over HTTP and a
 // WebSocket, pairs once with an Allow prompt in the app, and then
 // carries inspect, download, subtitles, yt-dlp tool actions and
-// job control with the pairing token. The choice logic lives here
-// so it can be tested on its own (link.test.mjs).
+// job control with the pairing token. Pairing also pins a server
+// proof key the app derives from its persistent identity, and
+// before any token or session cookies are sent the app must
+// answer a fresh-nonce challenge under that key, so a program
+// squatting on the port gets neither. The first pairing itself
+// is trust on first use: whatever answers the pair call that day
+// is what gets pinned. The choice logic lives here so it can be
+// tested on its own (link.test.mjs).
 //
 // This file is loaded three ways: importScripts in the Chrome
 // service worker, a background script before background.js in
@@ -25,6 +31,10 @@
   // The app waits 60 s for the Allow tap; the pair call waits a
   // little longer so the app's own timeout answer wins.
   const PAIR_TIMEOUT_MS = 70000;
+  // The identity challenge gates every authenticated call, so it
+  // gets a short leash like health: the real app answers at once,
+  // and a squatter that hangs only delays the fallback briefly.
+  const PROOF_TIMEOUT_MS = 3000;
 
   // Plain status lines. Each state names what is true and what to
   // do next; there is no generic "not connected" line. The popup
@@ -806,6 +816,32 @@
     return "Download all: " + parts.join(", ") + ".";
   }
 
+  // Server proof keys and proofs are 32 bytes of hex. Anything
+  // else is not a key this client pinned, whatever sent it.
+  function isProofHex(value) {
+    return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+  }
+  function hexToBytes(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return bytes;
+  }
+  function bytesToHex(bytes) {
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function proofMatches(expected, actual) {
+    if (!isProofHex(expected) || !isProofHex(actual)) return false;
+    let diff = 0;
+    const a = expected.toLowerCase();
+    const b = actual.toLowerCase();
+    for (let index = 0; index < a.length; index += 1) {
+      diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
+    }
+    return diff === 0;
+  }
+
   // The client. All platform pieces are injected:
   //   fetchFn(url, options)      fetch-compatible
   //   WebSocketCtor              WebSocket constructor
@@ -822,8 +858,11 @@
     const baseUrl = options.baseUrl || LINK_BASE_URL;
     const wsUrl = options.wsUrl || LINK_WS_URL;
     let token = null;
+    let browserId = null;
+    let serverProofKey = null;
     let tokenLoaded = false;
     let socket = null;
+    let socketConnecting = false;
     let socketAuthed = false;
     let socketWanted = false;
     let reconnectTimer = null;
@@ -837,23 +876,43 @@
         const stored = await storage.get(LINK_TOKEN_KEY);
         const value = stored && typeof stored === "object" ? stored[LINK_TOKEN_KEY] : stored;
         token = value && typeof value.token === "string" && value.token ? value.token : null;
+        browserId = value && typeof value.browserId === "string" && value.browserId
+          ? value.browserId : null;
+        serverProofKey = value && isProofHex(value.serverProofKey)
+          ? value.serverProofKey.toLowerCase() : null;
       } catch (_) {
         token = null;
+        browserId = null;
+        serverProofKey = null;
       }
       return token;
     }
 
-    async function saveToken(nextToken, browserId) {
+    // Paired means a token and the pinned proof key beside it. A
+    // token stored before proof keys existed has no key, so it
+    // never sends again: the status reads pairing-needed and the
+    // next Connect re-pairs and pins one. There is no silent
+    // migration, because nothing the old token could be shown to
+    // would prove the answering program is the app.
+    function isPaired() {
+      return !!(token && browserId && serverProofKey);
+    }
+
+    async function saveToken(nextToken, nextBrowserId, nextProofKey) {
       token = nextToken;
+      browserId = nextBrowserId || null;
+      serverProofKey = isProofHex(nextProofKey) ? nextProofKey.toLowerCase() : null;
       tokenLoaded = true;
       try {
-        await storage.set({ [LINK_TOKEN_KEY]: { token: nextToken, browserId: browserId || null, pairedAt: Date.now() } });
-      } catch (_) { /* The token still works for this worker's life. */ }
+        await storage.set({ [LINK_TOKEN_KEY]: { token: nextToken, browserId, serverProofKey, pairedAt: Date.now() } });
+      } catch (_) { /* The pairing still works for this worker's life. */ }
     }
 
     async function clearToken() {
       const had = !!token;
       token = null;
+      browserId = null;
+      serverProofKey = null;
       tokenLoaded = true;
       try { await storage.remove(LINK_TOKEN_KEY); } catch (_) { /* Best effort. */ }
       closeSocket();
@@ -862,7 +921,8 @@
     }
 
     async function hasToken() {
-      return !!(await loadToken());
+      await loadToken();
+      return isPaired();
     }
 
     // One HTTP call with a hard timeout. Network failure (nothing
@@ -893,6 +953,47 @@
       }
     }
 
+    // Prove the program on the port is the app this browser
+    // paired with, before any token or session bundle is sent.
+    // The challenge carries a fresh nonce and the pairing id,
+    // never the token; the app answers HMAC-SHA256 of the nonce
+    // under the proof key pinned at pairing. A squatter does not
+    // hold the app identity the key was derived from and cannot
+    // answer. Every failure, including no WebCrypto to check
+    // with, reads as unproven: fail closed, send nothing.
+    async function verifyServer() {
+      await loadToken();
+      if (!isPaired()) return false;
+      const cryptoApi = options.crypto || globalThis.crypto;
+      if (!cryptoApi || !cryptoApi.subtle || typeof cryptoApi.getRandomValues !== "function") {
+        return false;
+      }
+      let nonce;
+      try {
+        nonce = bytesToHex(cryptoApi.getRandomValues(new Uint8Array(32)));
+      } catch (_) {
+        return false;
+      }
+      const result = await http("POST", "/v1/challenge",
+        { browserId, nonce }, PROOF_TIMEOUT_MS, false);
+      if (result.networkError || result.status !== 200
+        || !result.body || result.body.ok !== true) {
+        return false;
+      }
+      try {
+        const key = await cryptoApi.subtle.importKey(
+          "raw", hexToBytes(serverProofKey),
+          { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const message = new TextEncoder().encode(
+          "thunderload-link-challenge-v1:" + nonce);
+        const expected = bytesToHex(
+          new Uint8Array(await cryptoApi.subtle.sign("HMAC", key, message)));
+        return proofMatches(expected, result.body.proof);
+      } catch (_) {
+        return false;
+      }
+    }
+
     // GET /v1/health, no auth. ok means the app answered and
     // identified itself; anything else on the port (another
     // program, a stale proxy answer) is not the app.
@@ -907,6 +1008,17 @@
       // protocol field is tolerated; the server has always
       // sent it.
       if (typeof result.body.protocol === "number" && result.body.protocol !== 1) {
+        return { ok: false };
+      }
+      // A paired browser also needs the identity proof: a
+      // squatter can copy the health answer, so health alone
+      // would report connected to the wrong program. Unproven
+      // reads as app-not-running, the same state a closed app
+      // earns, and the pairing is kept for the real app. A
+      // legacy token without a pinned key skips the proof so
+      // the status can ask for pairing instead.
+      await loadToken();
+      if (isPaired() && !(await verifyServer())) {
         return { ok: false };
       }
       return {
@@ -933,7 +1045,19 @@
           return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
         }
         if (result.status === 200 && result.body && result.body.ok && typeof result.body.token === "string" && result.body.token) {
-          await saveToken(result.body.token, result.body.browserId);
+          // No proof key, no pairing: an app too old to prove
+          // itself later, or a squatter that does not know the
+          // protocol, must not leave a token this client would
+          // send session cookies with.
+          if (!isProofHex(result.body.serverProofKey)
+            || typeof result.body.browserId !== "string" || !result.body.browserId) {
+            return {
+              ok: false,
+              cause: "pairing-failed",
+              error: "The ThunderLoad app did not prove its identity. Update the app, then tap Connect again."
+            };
+          }
+          await saveToken(result.body.token, result.body.browserId, result.body.serverProofKey);
           return { ok: true };
         }
         const code = result.body && typeof result.body.code === "string" ? result.body.code : "";
@@ -951,6 +1075,18 @@
     // and keeping it would fail every later call the same way.
     async function requestMapped(action, mapped, timeoutMs) {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      // Identity first: the mapped body can carry the session
+      // cookie bundle, and the header carries the token. Neither
+      // leaves until the app proves it holds the pinned key. A
+      // failed proof sent nothing, so even a work-starting
+      // action is a plain app-not-running, never outcome-unknown,
+      // and the pairing stays stored for the real app.
+      if (!(await verifyServer())) {
+        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+      }
       const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
       if (result.networkError) {
         // A work-starting call that loses its answer, by timeout
@@ -983,6 +1119,12 @@
 
     async function listJobs() {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      if (!(await verifyServer())) {
+        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+      }
       const result = await http("GET", "/v1/jobs", undefined, 10000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
       if (result.status === 401) {
@@ -997,6 +1139,12 @@
 
     async function controlJob(jobId, controlAction) {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      if (!(await verifyServer())) {
+        return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
+      }
       const path = "/v1/jobs/" + encodeURIComponent(jobId) + "/" + controlAction;
       const result = await http("POST", path, {}, 15000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
@@ -1038,55 +1186,72 @@
     async function connectEvents() {
       socketWanted = true;
       if (socket && (socket.readyState === 0 || socket.readyState === 1)) return socketAuthed;
-      await loadToken();
-      if (!token || typeof WebSocketCtor !== "function") return false;
-      let ws;
+      if (socketConnecting) return false;
+      socketConnecting = true;
       try {
-        ws = new WebSocketCtor(wsUrl);
-      } catch (_) {
-        scheduleReconnect();
-        return false;
-      }
-      socket = ws;
-      socketAuthed = false;
-      ws.onopen = () => {
-        // First frame carries the token; the server refuses a
-        // token in the URL query string.
-        try { ws.send(JSON.stringify({ type: "auth", token })); } catch (_) { /* Close handler retries. */ }
-      };
-      ws.onmessage = (message) => {
-        let frame = null;
-        try { frame = JSON.parse(typeof message.data === "string" ? message.data : ""); } catch (_) { return; }
-        if (!frame || typeof frame.type !== "string") return;
-        if (frame.type === "auth-ok") {
-          socketAuthed = true;
-          reconnectDelayMs = 1000;
-          if (typeof options.onSocketState === "function") options.onSocketState(true);
-          return;
+        await loadToken();
+        if (!isPaired() || typeof WebSocketCtor !== "function") return false;
+        // The first frame carries the token, so the server is
+        // proven before the socket opens, same as any other
+        // authenticated call. Unproven retries on the reconnect
+        // backoff: the real app may simply be closed right now.
+        if (!(await verifyServer())) {
+          scheduleReconnect();
+          return false;
         }
-        if (frame.type === "auth-failed") {
-          socketWanted = false;
-          void clearToken();
-          return;
+        if (!socketWanted) return false;
+        if (socket && (socket.readyState === 0 || socket.readyState === 1)) return socketAuthed;
+        let ws;
+        try {
+          ws = new WebSocketCtor(wsUrl);
+        } catch (_) {
+          scheduleReconnect();
+          return false;
         }
-        if (frame.type === "resync") {
-          if (typeof options.onResync === "function") options.onResync();
-          return;
-        }
-        const event = normalizeLinkEvent(frame);
-        if (event && typeof options.onEvent === "function") options.onEvent(event);
-      };
-      ws.onclose = () => {
-        if (socket === ws) socket = null;
-        const wasAuthed = socketAuthed;
+        socket = ws;
         socketAuthed = false;
-        if (wasAuthed && typeof options.onSocketState === "function") options.onSocketState(false);
-        scheduleReconnect();
-      };
-      ws.onerror = () => {
-        try { ws.close(); } catch (_) { /* Close handler retries. */ }
-      };
-      return false;
+        ws.onopen = () => {
+          // First frame carries the token; the server refuses a
+          // token in the URL query string.
+          try { ws.send(JSON.stringify({ type: "auth", token })); } catch (_) { /* Close handler retries. */ }
+        };
+        ws.onmessage = (message) => {
+          let frame = null;
+          try { frame = JSON.parse(typeof message.data === "string" ? message.data : ""); } catch (_) { return; }
+          if (!frame || typeof frame.type !== "string") return;
+          if (frame.type === "auth-ok") {
+            socketAuthed = true;
+            reconnectDelayMs = 1000;
+            if (typeof options.onSocketState === "function") options.onSocketState(true);
+            return;
+          }
+          if (frame.type === "auth-failed") {
+            socketWanted = false;
+            void clearToken();
+            return;
+          }
+          if (frame.type === "resync") {
+            if (typeof options.onResync === "function") options.onResync();
+            return;
+          }
+          const event = normalizeLinkEvent(frame);
+          if (event && typeof options.onEvent === "function") options.onEvent(event);
+        };
+        ws.onclose = () => {
+          if (socket === ws) socket = null;
+          const wasAuthed = socketAuthed;
+          socketAuthed = false;
+          if (wasAuthed && typeof options.onSocketState === "function") options.onSocketState(false);
+          scheduleReconnect();
+        };
+        ws.onerror = () => {
+          try { ws.close(); } catch (_) { /* Close handler retries. */ }
+        };
+
+        return false;
+      } finally {
+        socketConnecting = false;
+      }
     }
 
     function disconnectEvents() {

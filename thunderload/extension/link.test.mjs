@@ -5,6 +5,7 @@
 // runs everything and exits non-zero on the first failure count.
 // This file is not in the packaging allowlist and never ships.
 import { createRequire } from "node:module";
+import { createHmac } from "node:crypto";
 
 const require = createRequire(import.meta.url);
 const ThunderLink = require("./link.js");
@@ -223,27 +224,49 @@ check("visible jobs capped active first",
 check("visible jobs empty input", ThunderLink.visibleLinkJobs(null, NOW), []);
 
 // Client level: health protocol gate and start timeout outcome.
-const memStore = new Map();
-const memStorage = {
-  get: async (key) => ({ [key]: memStore.get(key) }),
-  set: async (object) => { for (const [k, v] of Object.entries(object)) memStore.set(k, v); },
-  remove: async (key) => { memStore.delete(key); }
-};
-function stubClient(fetchFn) {
+// The client is paired, token and pinned proof key stored, and
+// fetch stubs answer the identity challenge before the action
+// under test, the way the real app does.
+const STUB_PROOF_KEY = "cd".repeat(32);
+function stubStorage(paired = true) {
+  const map = new Map();
+  if (paired) {
+    map.set(ThunderLink.LINK_TOKEN_KEY,
+      { token: "stub-token", browserId: "browser-1", serverProofKey: STUB_PROOF_KEY });
+  }
+  return {
+    get: async (key) => ({ [key]: map.get(key) }),
+    set: async (object) => { for (const [k, v] of Object.entries(object)) map.set(k, v); },
+    remove: async (key) => { map.delete(key); }
+  };
+}
+function stubClient(fetchFn, paired = true) {
   return ThunderLink.createLinkClient({
-    fetchFn, WebSocketCtor: null, storage: memStorage,
+    fetchFn, WebSocketCtor: null, storage: stubStorage(paired),
     browserLabel: async () => "Chrome", extensionVersion: () => "0.0.0"
   });
+}
+// Wraps an action fetch stub with a correct challenge answer.
+function provenFetch(actionFetch) {
+  return async (url, options) => {
+    if (url.endsWith("/v1/challenge")) {
+      const { nonce } = JSON.parse(options.body);
+      const proof = createHmac("sha256", Buffer.from(STUB_PROOF_KEY, "hex"))
+        .update("thunderload-link-challenge-v1:" + nonce).digest("hex");
+      return { status: 200, json: async () => ({ ok: true, proof }) };
+    }
+    return actionFetch(url, options);
+  };
 }
 const healthReply = (protocol) => async () => ({
   status: 200,
   json: async () => ({ app: "ThunderLoad", version: "1", protocol, pairedBrowsers: 0, pairingRequired: true })
 });
-check("health protocol 1 ok", (await stubClient(healthReply(1)).health()).ok, true);
-check("health protocol 2 not the link", (await stubClient(healthReply(2)).health()).ok, false);
-const hangingFetch = (url, options) => new Promise((resolve, reject) => {
+check("health protocol 1 ok", (await stubClient(healthReply(1), false).health()).ok, true);
+check("health protocol 2 not the link", (await stubClient(healthReply(2), false).health()).ok, false);
+const hangingFetch = provenFetch((url, options) => new Promise((resolve, reject) => {
   options.signal.addEventListener("abort", () => reject(new Error("aborted")));
-});
+}));
 const startTimeout = await stubClient(hangingFetch).requestMapped("download.start",
   ThunderLink.mapActionToLink("download.start", { url: "https://x.test/f.mp4" }), 30);
 check("start timeout outcome unknown", startTimeout.cause, "outcome-unknown");
@@ -258,7 +281,7 @@ check("inspect timeout stays app-not-running", inspectTimeout.cause, "app-not-ru
 // caller may fall back to a browser copy. A closed app is
 // caught by the health check before any start is sent, which
 // is where app-not-running (and the fallback) comes from.
-const droppedFetch = async () => { throw new TypeError("Failed to fetch"); };
+const droppedFetch = provenFetch(async () => { throw new TypeError("Failed to fetch"); });
 for (const action of ["download.start", "video.download", "dash.download", "ytdlp.download"]) {
   const dropped = await stubClient(droppedFetch)
     .requestMapped(action, ThunderLink.mapActionToLink(action, { url: "https://x.test/f.mp4" }), 1000);
@@ -383,7 +406,7 @@ function fakeClock() {
       transportCalls.push(url);
       return { status: 200, json: async () => ({ app: "ThunderLoad", version: "1", protocol: 1, pairedBrowsers: 0, pairingRequired: true }) };
     },
-    WebSocketCtor: null, storage: memStorage,
+    WebSocketCtor: null, storage: stubStorage(false),
     browserLabel: async () => "Chrome", extensionVersion: () => "0.0.0"
   });
   const result = await ThunderLink.pollForApp({
@@ -639,6 +662,172 @@ check("empty decision input leaves the navigation",
   ThunderLink.mediaNavigationDecision(), "leave");
 check("media file address check", ThunderLink.isMediaFileUrl("https://cdn.test/song.flac"), true);
 check("playlist is not a media file address", ThunderLink.isMediaFileUrl("https://cdn.test/stream.m3u8"), false);
+
+// Server identity: the extension pins the proof key from pairing
+// and verifies the app with a fresh nonce before any token or
+// session bundle is sent. A program squatting on the port cannot
+// answer the challenge, so nothing authenticated reaches it.
+{
+  const PROOF_KEY = "ab".repeat(32);
+  const proofFor = (nonce, key = PROOF_KEY) => createHmac("sha256", Buffer.from(key, "hex"))
+    .update("thunderload-link-challenge-v1:" + nonce).digest("hex");
+  function seededStorage(value) {
+    const map = new Map();
+    if (value) map.set(ThunderLink.LINK_TOKEN_KEY, value);
+    return {
+      map,
+      get: async (key) => ({ [key]: map.get(key) }),
+      set: async (object) => { for (const [k, v] of Object.entries(object)) map.set(k, v); },
+      remove: async (key) => { map.delete(key); }
+    };
+  }
+  function proofClient(fetchFn, storage, WebSocketCtor = null) {
+    return ThunderLink.createLinkClient({
+      fetchFn, WebSocketCtor, storage,
+      browserLabel: async () => "Chrome", extensionVersion: () => "0.0.0"
+    });
+  }
+  const session = { cookies: [{ name: "sid", value: "secret" }] };
+  const inspectMapped = () => ThunderLink.mapActionToLink("video.inspect",
+    { url: "https://x.test/v.m3u8", session });
+
+  // A token paired before proof keys existed never sends again:
+  // it must re-pair, and no request leaves at all meanwhile.
+  {
+    const calls = [];
+    const storage = seededStorage({ token: "old-token", browserId: "browser-1" });
+    const client = proofClient(async (url) => {
+      calls.push(url);
+      return { status: 200, json: async () => ({ ok: true, data: {} }) };
+    }, storage);
+    check("legacy token without proof key is not paired", await client.hasToken(), false);
+    const reply = await client.requestMapped("video.inspect", inspectMapped(), 1000);
+    check("legacy token asks for pairing again", reply.cause, "pairing-needed");
+    check("legacy token sent nothing", calls, []);
+  }
+
+  // A squatter that cannot prove the pinned key gets no token,
+  // no session, and the pairing is kept for the real app.
+  {
+    const calls = [];
+    const storage = seededStorage(
+      { token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+    const client = proofClient(async (url, options) => {
+      calls.push({ url, headers: options.headers, body: options.body });
+      if (url.endsWith("/v1/challenge")) {
+        return { status: 200, json: async () => ({ ok: true, proof: "00".repeat(32) }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, jobId: "job-1", jobs: [] }) };
+    }, storage);
+    const reply = await client.requestMapped("video.inspect", inspectMapped(), 1000);
+    check("unproven server reads as app not running", reply.cause, "app-not-running");
+    check("unproven server only saw the challenge",
+      calls.map((call) => call.url.split("/").pop()), ["challenge"]);
+    check("challenge carried no token",
+      calls[0].headers.Authorization, undefined);
+    check("pairing kept after a failed proof",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY).token, "tok");
+    const jobs = await client.listJobs();
+    check("job list also refuses an unproven server", jobs.cause, "app-not-running");
+    const control = await client.controlJob("job-1", "pause");
+    check("job control also refuses an unproven server", control.cause, "app-not-running");
+    check("still nothing but challenges was sent",
+      calls.every((call) => call.url.endsWith("/v1/challenge")), true);
+    const health = await client.health();
+    check("health fails when the proof fails", health.ok, false);
+  }
+
+  // The real app answers the challenge, then the action runs
+  // with the token and session, in that order.
+  {
+    const calls = [];
+    const storage = seededStorage(
+      { token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+    const client = proofClient(async (url, options) => {
+      calls.push({ url, headers: options.headers, body: JSON.parse(options.body || "{}") });
+      if (url.endsWith("/v1/challenge")) {
+        return { status: 200, json: async () => ({ ok: true, proof: proofFor(calls[calls.length - 1].body.nonce) }) };
+      }
+      if (url.endsWith("/v1/health")) {
+        return { status: 200, json: async () => ({ app: "ThunderLoad", version: "1", protocol: 1, pairedBrowsers: 1, pairingRequired: false }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, data: { variants: [] } }) };
+    }, storage);
+    check("health passes with a good proof", (await client.health()).ok, true);
+    const reply = await client.requestMapped("video.inspect", inspectMapped(), 1000);
+    check("proven server runs the action", reply.ok, true);
+    check("challenge ran before the action",
+      calls.map((call) => call.url.split("/").pop()),
+      ["health", "challenge", "challenge", "inspect"]);
+    check("action carried the token",
+      calls[3].headers.Authorization, "Bearer tok");
+    check("action carried the session", calls[3].body.session, session);
+    const nonces = calls.filter((call) => call.url.endsWith("/v1/challenge"))
+      .map((call) => call.body.nonce);
+    check("each challenge used a fresh nonce",
+      nonces.length === 2 && nonces[0] !== nonces[1]
+        && nonces.every((nonce) => /^[0-9a-f]{64}$/.test(nonce)), true);
+  }
+
+  // Pairing without a proof key (an old app, or a squatter that
+  // does not know the protocol) stores nothing.
+  {
+    const storage = seededStorage(null);
+    const client = proofClient(async () => ({
+      status: 200,
+      json: async () => ({ ok: true, token: "tok", browserId: "browser-1" })
+    }), storage);
+    const paired = await client.pair();
+    check("pairing without a proof key fails", paired.ok, false);
+    check("pairing without a proof key stores nothing", storage.map.size, 0);
+    check("pairing without a proof key is not paired", await client.hasToken(), false);
+  }
+
+  // Pairing with a proof key pins it beside the token.
+  {
+    const storage = seededStorage(null);
+    const client = proofClient(async () => ({
+      status: 200,
+      json: async () => ({
+        ok: true, token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY
+      })
+    }), storage);
+    check("pairing with a proof key succeeds", (await client.pair()).ok, true);
+    check("proof key pinned beside the token",
+      storage.map.get(ThunderLink.LINK_TOKEN_KEY).serverProofKey, PROOF_KEY);
+    check("paired after pinning", await client.hasToken(), true);
+  }
+
+  // The event stream proves the server before the token rides
+  // the first frame.
+  {
+    const sockets = [];
+    class FakeSocket {
+      constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
+      send(data) { this.sent.push(data); }
+      close() { this.readyState = 3; }
+    }
+    const storage = seededStorage(
+      { token: "tok", browserId: "browser-1", serverProofKey: PROOF_KEY });
+    const squatter = proofClient(async () => ({
+      status: 200, json: async () => ({ ok: true, proof: "00".repeat(32) })
+    }), storage, FakeSocket);
+    await squatter.connectEvents();
+    check("no socket to an unproven server", sockets.length, 0);
+    squatter.disconnectEvents();
+
+    const real = proofClient(async (url, options) => ({
+      status: 200,
+      json: async () => ({ ok: true, proof: proofFor(JSON.parse(options.body).nonce) })
+    }), storage, FakeSocket);
+    await real.connectEvents();
+    check("socket opens to a proven server", sockets.length, 1);
+    sockets[0].onopen();
+    check("auth frame carries the token after proof",
+      JSON.parse(sockets[0].sent[0]), { type: "auth", token: "tok" });
+    real.disconnectEvents();
+  }
+}
 
 console.log(passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

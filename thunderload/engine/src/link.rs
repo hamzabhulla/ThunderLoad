@@ -29,14 +29,25 @@
 //!   moz-extension://, safari-web-extension://) or no Origin at all
 //!   are accepted, and no CORS headers are ever sent, so a website
 //!   cannot read responses even if it can reach the port.
-//! - Everything except GET /v1/health and POST /v1/pair needs a
-//!   valid pairing token. The token is never accepted in a URL
+//! - Everything except GET /v1/health, POST /v1/pair and
+//!   POST /v1/challenge needs a valid pairing token. The token is
+//!   never accepted in a URL
 //!   query string. The WebSocket event stream authenticates with a
 //!   first message after connect, because a browser WebSocket
 //!   cannot set an Authorization header.
 //! - Pairing prompts are rate limited: one pending prompt at a
 //!   time, and a cooldown after a deny or timeout, so a local
 //!   process cannot spam Allow dialogs.
+//! - The app proves it is the app the extension paired with. It
+//!   holds a persistent identity secret beside the token store
+//!   and hands each pairing a proof key derived from it; the
+//!   extension pins that key and, before sending any token or
+//!   session cookies, asks POST /v1/challenge to answer a fresh
+//!   nonce with an HMAC under the pinned key. A program squatting
+//!   on the port cannot answer, so it never receives either. The
+//!   first pairing itself is trust on first use: whatever answers
+//!   the pair call that day is what gets pinned, and only the
+//!   Allow prompt in the real app guards that moment.
 //!
 //! The server itself owns no download logic. The desktop crate
 //! supplies a `LinkHost` that executes inspect, download and job
@@ -566,12 +577,120 @@ fn new_token() -> String {
 }
 
 fn hash_token(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    hex_encode(&Sha256::digest(token.as_bytes()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         hex.push_str(&format!("{byte:02x}"));
     }
     hex
+}
+
+fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// HMAC-SHA256 (RFC 2104) over the sha2 crate the engine already
+/// carries, so server proofs need no new dependency.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerIdentityFile {
+    secret_hash: String,
+}
+
+/// The app's persistent identity key, generated once and kept in
+/// link-server-identity.json beside the token store. Like the
+/// token store it holds a SHA-256 hash, never the generated
+/// secret itself; the digest is the key every pairing proof key
+/// is derived from, so the file is key material and is written
+/// owner-only where the platform supports it. A missing file is
+/// a first run and mints a fresh identity. A corrupt file is an
+/// error, never a silent re-mint: quietly changing identity
+/// would leave every paired extension unable to verify the app
+/// with no sign of why.
+fn load_server_identity(token_store_path: &std::path::Path) -> io::Result<[u8; 32]> {
+    let path = token_store_path.with_file_name("link-server-identity.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let file: ServerIdentityFile = serde_json::from_str(&text).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("server identity file {} is unreadable: {error}", path.display()),
+                )
+            })?;
+            hex_decode_32(&file.secret_hash).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("server identity file {} is corrupt", path.display()),
+                )
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let identity: [u8; 32] = Sha256::digest(new_token().as_bytes()).into();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = ServerIdentityFile { secret_hash: hex_encode(&identity) };
+            let text = serde_json::to_string_pretty(&file)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let temporary = path.with_extension("json.tmp");
+            {
+                use std::io::Write;
+                let mut out = std::fs::File::create(&temporary)?;
+                out.write_all(text.as_bytes())?;
+                // The identity must survive a crash right after
+                // pairing, or the extension pins a key the app
+                // forgets. Sync before the rename.
+                out.sync_all()?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &temporary,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            std::fs::rename(&temporary, &path)?;
+            Ok(identity)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The proof key one pairing pins. Derived from the identity and
+/// the pairing id, so the app stores nothing per pairing and a
+/// key handed to one browser proves nothing about another.
+fn pairing_proof_key(identity: &[u8; 32], browser_id: &str) -> [u8; 32] {
+    hmac_sha256(
+        identity,
+        format!("thunderload-link-pairing-v1:{browser_id}").as_bytes(),
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -592,6 +711,7 @@ struct PairState {
 
 struct ServerState {
     host: Arc<dyn LinkHost>,
+    identity: [u8; 32],
     tokens: Mutex<TokenStore>,
     pair_state: Mutex<PairState>,
     events: broadcast::Sender<Value>,
@@ -644,6 +764,10 @@ pub fn start_link_server(
     config: LinkServerConfig,
     host: Arc<dyn LinkHost>,
 ) -> io::Result<LinkHandle> {
+    // Identity first: a corrupt identity file fails startup
+    // loudly for Settings instead of the app answering health
+    // checks it can never prove.
+    let identity = load_server_identity(&config.token_store_path)?;
     let listener = std::net::TcpListener::bind(("127.0.0.1", config.port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -651,6 +775,7 @@ pub fn start_link_server(
     let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     let state = Arc::new(ServerState {
         host,
+        identity,
         tokens: Mutex::new(TokenStore::load(config.token_store_path)),
         pair_state: Mutex::new(PairState { pending: false, cooldown_until: None }),
         events,
@@ -996,6 +1121,7 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
             }))
         }
         ("POST", "/v1/pair") => handle_pair(&request, state).await,
+        ("POST", "/v1/challenge") => handle_challenge(&request, state),
         ("POST", "/v1/inspect") => {
             if let Err(response) = authenticate(&request, state) {
                 return response;
@@ -1116,7 +1242,8 @@ async fn route_http(request: HttpRequest, state: &Arc<ServerState>) -> HttpRespo
         _ => {
             let known = matches!(
                 request.path.as_str(),
-                "/v1/health" | "/v1/pair" | "/v1/inspect" | "/v1/download" | "/v1/subtitles"
+                "/v1/health" | "/v1/pair" | "/v1/challenge" | "/v1/inspect" | "/v1/download"
+                    | "/v1/subtitles"
                     | "/v1/tools/status" | "/v1/tools/ensure" | "/v1/tools/check-update"
                     | "/v1/jobs" | "/v1/events"
             ) || request.path.starts_with("/v1/jobs/");
@@ -1276,10 +1403,23 @@ async fn handle_pair(request: &HttpRequest, state: &Arc<ServerState>) -> HttpRes
             let issued =
                 lock(&state.tokens).issue(&browser, &extension_version, origin_id.as_deref());
             match issued {
-                Ok((id, token)) => (
-                    HttpResponse::ok(json!({ "ok": true, "browserId": id, "token": token })),
-                    PAIR_COOLDOWN_AFTER_ALLOW,
-                ),
+                Ok((id, token)) => {
+                    // The extension pins this proof key beside the
+                    // token and challenges the app with it before
+                    // trusting the port again. First pairing is
+                    // trust on first use: this key is only as
+                    // trustworthy as the Allow tap that issued it.
+                    let proof_key = pairing_proof_key(&state.identity, &id);
+                    (
+                        HttpResponse::ok(json!({
+                            "ok": true,
+                            "browserId": id,
+                            "token": token,
+                            "serverProofKey": hex_encode(&proof_key),
+                        })),
+                        PAIR_COOLDOWN_AFTER_ALLOW,
+                    )
+                }
                 Err(error) => (
                     HttpResponse::error(
                         500,
@@ -1313,6 +1453,51 @@ async fn handle_pair(request: &HttpRequest, state: &Arc<ServerState>) -> HttpRes
         pair_state.cooldown_until = Some(Instant::now() + cooldown);
     }
     response
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChallengeRequest {
+    browser_id: String,
+    nonce: String,
+}
+
+/// Answer one server-identity challenge: HMAC of the caller's
+/// fresh nonce under the proof key derived for that pairing id.
+/// No token is asked for or accepted here, because the whole
+/// point is proving the app before the extension sends one. Any
+/// well-formed pairing id gets its derived answer, paired or
+/// revoked: a revoked browser still needs to learn it is talking
+/// to the real app so its next authenticated call earns the 401
+/// that sends it back to pairing, and the answer for one id
+/// proves nothing about any other.
+fn handle_challenge(request: &HttpRequest, state: &Arc<ServerState>) -> HttpResponse {
+    let challenge: ChallengeRequest = match parse_body(request) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let id_ok = !challenge.browser_id.is_empty()
+        && challenge.browser_id.len() <= 128
+        && challenge
+            .browser_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let nonce_ok = (32..=128).contains(&challenge.nonce.len())
+        && challenge.nonce.len() % 2 == 0
+        && challenge.nonce.chars().all(|c| c.is_ascii_hexdigit());
+    if !id_ok || !nonce_ok {
+        return HttpResponse::error(
+            400,
+            "invalid_request",
+            "A pairing id and a hex nonce are required",
+        );
+    }
+    let proof_key = pairing_proof_key(&state.identity, &challenge.browser_id);
+    let proof = hmac_sha256(
+        &proof_key,
+        format!("thunderload-link-challenge-v1:{}", challenge.nonce).as_bytes(),
+    );
+    HttpResponse::ok(json!({ "ok": true, "proof": hex_encode(&proof) }))
 }
 
 async fn handle_websocket(stream: TcpStream, state: Arc<ServerState>) {
@@ -2291,6 +2476,132 @@ mod tests {
         assert_eq!(body["error"], "This page needs a login");
         assert_eq!(body["detail"], "HTTP 403 from the page");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn hex_decode(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    // Independent HMAC-SHA256 for checking server proofs, written
+    // from RFC 2104 so the test does not just mirror the code
+    // under test.
+    fn test_hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut block = [0u8; 64];
+        if key.len() > 64 {
+            block[..32].copy_from_slice(&Sha256::digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).collect();
+        let outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).collect();
+        let inner_hash = Sha256::digest([inner.as_slice(), message].concat());
+        Sha256::digest([outer.as_slice(), inner_hash.as_slice()].concat()).to_vec()
+    }
+
+    async fn challenge(port: u16, browser_id: &str, nonce: &str) -> (u16, Value) {
+        http(
+            port,
+            &post(
+                "/v1/challenge",
+                &json!({ "browserId": browser_id, "nonce": nonce }),
+                "Origin: chrome-extension://abcdefghijklmnopabcdefghijklmnop\r\n",
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn pair_proof_key_answers_the_challenge() {
+        let (handle, _host, dir) = start(ApproveMode::Allow).await;
+        let (status, body) = pair_as(
+            handle.port(),
+            "Chrome",
+            Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"),
+        )
+        .await;
+        assert_eq!(status, 200, "pair body: {body}");
+        let browser_id = body["browserId"].as_str().expect("browser id").to_string();
+        let proof_key = body["serverProofKey"]
+            .as_str()
+            .expect("pairing returns a server proof key")
+            .to_string();
+        assert_eq!(proof_key.len(), 64, "proof key is 32 bytes of hex");
+
+        let nonce = "0123456789abcdef".repeat(4);
+        let (status, answer) = challenge(handle.port(), &browser_id, &nonce).await;
+        assert_eq!(status, 200, "challenge body: {answer}");
+        let expected = hex_encode(&test_hmac_sha256(
+            &hex_decode(&proof_key),
+            format!("thunderload-link-challenge-v1:{nonce}").as_bytes(),
+        ));
+        assert_eq!(answer["proof"], expected);
+
+        // A fresh nonce earns a fresh proof, and another pairing
+        // id cannot produce this pairing's proof.
+        let other_nonce = "fedcba9876543210".repeat(4);
+        let (_status, other) = challenge(handle.port(), &browser_id, &other_nonce).await;
+        assert_ne!(other["proof"], expected);
+        let (_status, stranger) =
+            challenge(handle.port(), "123e4567-e89b-12d3-a456-426614174000", &nonce).await;
+        assert_ne!(stranger["proof"], expected);
+
+        // A malformed nonce is refused, never answered.
+        let (status, _answer) = challenge(handle.port(), &browser_id, "not-hex").await;
+        assert_eq!(status, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn server_identity_survives_a_restart() {
+        let (handle, _host, dir) = start(ApproveMode::Allow).await;
+        let (status, body) = pair_as(
+            handle.port(),
+            "Chrome",
+            Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"),
+        )
+        .await;
+        assert_eq!(status, 200, "pair body: {body}");
+        let browser_id = body["browserId"].as_str().expect("browser id").to_string();
+        let proof_key = body["serverProofKey"].as_str().expect("proof key").to_string();
+        let nonce = "0123456789abcdef".repeat(4);
+        let (_status, before) = challenge(handle.port(), &browser_id, &nonce).await;
+
+        // A second server over the same store files is the app
+        // after a restart: same identity, same proof, and the
+        // identity file beside the token store holds no proof key.
+        let identity_file = dir.join("link-server-identity.json");
+        let stored = std::fs::read_to_string(&identity_file).expect("identity file");
+        assert!(stored.contains("secretHash"), "identity stored hashed: {stored}");
+        assert!(!stored.contains(&proof_key), "proof key is derived, not stored");
+        let config = LinkServerConfig {
+            port: 0,
+            token_store_path: dir.join("link-tokens.json"),
+            app_version: "0.3.16-test".to_string(),
+            pair_timeout: Duration::from_secs(5),
+        };
+        let restarted =
+            start_link_server(config, StubHost::new(ApproveMode::Allow)).expect("server binds");
+        let (status, after) = challenge(restarted.port(), &browser_id, &nonce).await;
+        assert_eq!(status, 200);
+        assert_eq!(after["proof"], before["proof"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_rfc_vector() {
+        // RFC 4231 test case 1.
+        let proof = hmac_sha256(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            hex_encode(&proof),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
     }
 
     #[test]

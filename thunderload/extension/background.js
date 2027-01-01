@@ -420,7 +420,12 @@ if (ThunderLink) {
     if (area !== "local" || !changes
       || !Object.prototype.hasOwnProperty.call(changes, ThunderLink.LINK_TOKEN_KEY)) return;
     const stored = changes[ThunderLink.LINK_TOKEN_KEY].newValue;
-    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token));
+    // Paired means the pinned server proof key is stored beside
+    // the token; a token alone, paired before proof keys
+    // existed, must re-pair before anything is sent with it.
+    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token
+      && typeof stored.browserId === "string" && stored.browserId
+      && typeof stored.serverProofKey === "string" && stored.serverProofKey));
   });
 }
 
