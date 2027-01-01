@@ -3255,7 +3255,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             {ytdlpUpdateStatus && <div className="notice settings-notice">{ytdlpUpdateStatus}</div>}
             <p className="footnote">YouTube changes often, so an extractor error usually means yt-dlp or Deno needs an update. Update checks the latest release and installs it only after it verifies; if the installed copy is already current, nothing is downloaded.</p>
             <div className="setting-row">
-              <div><strong>Download it yourself instead</strong><small>Drop the file in the tools folder. ThunderLoad picks it up automatically.</small></div>
+              <div><strong>Download it yourself instead</strong><small>Only the pinned yt-dlp release dropped in the tools folder is picked up. Other copies are not run until ThunderLoad downloads and verifies them here.</small></div>
               <div style={{ display: "flex", gap: "8px" }}>
                 <button className="secondary-button" onClick={() => void invoke("open_ytdlp_release_page", { tool: "ytdlp" }).catch((error) => setYtdlpUpdateStatus("Could not open the yt-dlp release page: " + String(error)))}>yt-dlp release page</button>
                 <button className="secondary-button" onClick={() => void invoke("open_ytdlp_release_page", { tool: "deno" }).catch((error) => setYtdlpUpdateStatus("Could not open the Deno release page: " + String(error)))}>Deno release page</button>

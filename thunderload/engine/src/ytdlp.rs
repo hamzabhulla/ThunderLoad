@@ -48,12 +48,15 @@ use tokio::sync::{mpsc, watch};
 
 /// Pinned yt-dlp release. Never float to "latest" at build time — a
 /// release must be reproducible. The pin is a compile-time const: the
-/// updater (check_ytdlp_update) does NOT move it — `yt-dlp -U`
-/// replaces the binary on disk, and the on-disk binary's hash is then
-/// recorded in its sidecar file (see verify_tool_on_disk). The pin
-/// moves the download URL and the expected hash of a FRESH download;
-/// after an update, the on-disk version (from `yt-dlp --version`) and
-/// the sidecar are authoritative, not this const.
+/// updater (check_ytdlp_update) does NOT move it. It downloads the
+/// latest release itself and verifies it against that release's
+/// published SHA2-256SUMS before installing, the same way the Deno
+/// updater verifies against the published .sha256sum; the installed
+/// hash is then recorded in the sidecar (see verify_tool_on_disk).
+/// The pin moves the download URL and the expected hash of a FRESH
+/// download; after an update, the on-disk version (from
+/// `yt-dlp --version`) and the sidecar are authoritative, not this
+/// const.
 pub const YTDLP_VERSION: &str = "2026.10.26";
 /// SHA256 of yt-dlp.exe 2026.10.26 (Windows x64 standalone), from the
 /// release's published SHA2-256SUMS — verified live 2026-11-17.
@@ -204,11 +207,12 @@ impl YtDlpTool {
     /// downloaded from its GitHub Release and hashed — the hashes
     /// match the releases' published .sha256sum files). A first
     /// install is therefore verified against the release hash on
-    /// every platform, never trusted on first use. (The one
-    /// remaining trust-on-first-use case is Deno's EXTRACTED exe:
-    /// its pin is the ZIP's hash, never the exe's, so a manual
-    /// Deno drop with no sidecar is still recorded at first use —
-    /// see `read_expected_tool_hash`.) A platform pin must never be
+    /// every platform, never trusted on first use. Deno's pin is
+    /// the ZIP's hash, never the extracted exe's, so an installed
+    /// Deno verifies against the sidecar recorded when the verified
+    /// zip was unpacked; a Deno file with no sidecar is unverified
+    /// and refused (see `read_expected_tool_hash`). A platform pin
+    /// must never be
     /// "borrowed" for another platform's asset: the bytes differ,
     /// so the check would fail every download on that platform.
     /// `None` is only the fallback for a future platform with no
@@ -272,9 +276,11 @@ impl std::fmt::Display for ToolsMissing {
 impl std::error::Error for ToolsMissing {}
 
 /// Where on-demand tools live: `%LOCALAPPDATA%\ThunderLoad\tools` on
-/// Windows, `~/.local/share/ThunderLoad/tools` elsewhere. A user who
-/// downloads a tool themselves drops the file here and the app picks
-/// it up — that is the manual alternative behind the download button.
+/// Windows, `~/.local/share/ThunderLoad/tools` elsewhere. Only a
+/// tool ThunderLoad downloaded and verified, or the exact pinned
+/// yt-dlp, is picked up from here: anything else in the folder is
+/// unverified and never executed, so a swapped or planted binary
+/// cannot run through an inspect or download.
 /// `THUNDERLOAD_TOOLS_DIR` overrides the location (tests use it).
 pub fn tools_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("THUNDERLOAD_TOOLS_DIR") {
@@ -527,7 +533,7 @@ impl ToolSpeedTracker {
 
 /// Check a downloaded tool file against the SHA256 it must match
 /// before it is installed: the compile-time pin for a first install,
-/// the release's published .sha256sum for a Deno update. A mismatch
+/// the checksum published with the release for an update. A mismatch
 /// refuses the file outright: the temp file is discarded by the
 /// caller, nothing is installed, and any tool already in place is
 /// untouched. `None` is only the fallback for a future platform
@@ -553,14 +559,16 @@ fn verify_tool_digest(tool: YtDlpTool, digest: &str, expected: Option<&str>) -> 
 /// re-hashes the file before it is executed (cheap: ~50 ms for the
 /// 23 MB yt-dlp, ~200 ms for the 100 MB Deno) and compares it with
 /// the expected hash:
-/// - a `.sha256` sidecar next to the tool (written at download time,
-///   and rewritten by the updater after `yt-dlp -U`), if one exists;
+/// - a `.sha256` sidecar next to the tool (written when a verified
+///   download or update is installed), if one exists;
 /// - else the pinned hash for yt-dlp (recorded for every platform —
 ///   a yt-dlp file with no sidecar is checked against the pin);
 /// - Deno has no pinned hash for the extracted exe (the pin is the
-///   ZIP's hash), so a Deno file with no sidecar is trusted on FIRST
-///   use and its hash is recorded in a sidecar then — a later swap
-///   is still caught.
+///   ZIP's hash), so a Deno file with no sidecar has no expected
+///   hash and is refused. Recording whatever hash happens to be on
+///   disk would verify the file against itself, so there is no
+///   trust on first use: the copy is replaced by a verified
+///   download from Settings instead.
 fn tool_hash_sidecar_path(tool: YtDlpTool) -> PathBuf {
     tools_dir().join(format!(".{}.sha256", tool.file_name()))
 }
@@ -632,12 +640,10 @@ async fn verify_tool_on_disk(tool: YtDlpTool) -> Result<()> {
             "The {} in your tools folder failed verification (SHA256 mismatch) — it may have been replaced. Re-download it from Settings.",
             tool.display_name()
         )),
-        None => {
-            // Deno, no sidecar yet: trust on first use, then record
-            // the hash so any later swap is caught.
-            let _ = write_tool_hash_sidecar(tool, &hash);
-            Ok(())
-        }
+        None => Err(anyhow!(
+            "The {} in your tools folder could not be verified (no recorded SHA256), so it was not run. Re-download it from Settings.",
+            tool.display_name()
+        )),
     }
 }
 
@@ -940,7 +946,7 @@ fn sweep_tool_backups(tool: YtDlpTool) {
 
 /// Download one tool release file, verify it against
 /// `expected_sha256` (the compile-time pin for a first install, the
-/// release's published .sha256sum for a Deno update), and install
+/// checksum published with the release for an update), and install
 /// it. The caller holds the tool's download lock. Nothing already
 /// installed is touched until the new file is downloaded and
 /// verified, so an offline or partial download leaves the current
@@ -1281,6 +1287,81 @@ fn parse_sha256sum(text: &str) -> Option<String> {
     found
 }
 
+/// The yt-dlp release asset for this platform, the same file the
+/// pinned download URL names.
+fn ytdlp_asset_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else {
+        "yt-dlp_linux"
+    }
+}
+
+/// Read the latest yt-dlp release from the GitHub API reply: a
+/// strict dotted-numeric tag (2026.10.26, with an optional fourth
+/// hotfix part) and both this platform's binary and the release's
+/// SHA2-256SUMS among the assets. Anything else is refused before
+/// a byte is downloaded, and the download URLs are built from the
+/// validated tag here, never taken from the reply.
+fn parse_ytdlp_latest_release(reply: &serde_json::Value) -> Result<(String, Vec<u64>)> {
+    let tag = reply["tag_name"].as_str().unwrap_or_default();
+    let parts: Vec<u64> = tag
+        .split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(anyhow!("unexpected yt-dlp release tag {tag:?}"));
+            }
+            part.parse::<u64>()
+                .map_err(|_| anyhow!("unexpected yt-dlp release tag {tag:?}"))
+        })
+        .collect::<Result<Vec<u64>>>()?;
+    if !(3..=4).contains(&parts.len()) {
+        return Err(anyhow!("unexpected yt-dlp release tag {tag:?}"));
+    }
+    let asset = ytdlp_asset_name();
+    let names: Vec<&str> = reply["assets"]
+        .as_array()
+        .map(|assets| assets.iter().filter_map(|item| item["name"].as_str()).collect())
+        .unwrap_or_default();
+    if !names.contains(&asset) || !names.contains(&"SHA2-256SUMS") {
+        return Err(anyhow!(
+            "The latest yt-dlp release ({tag}) has no {asset} with published checksums for this platform"
+        ));
+    }
+    Ok((tag.to_string(), parts))
+}
+
+/// The SHA256 recorded for one asset in a release SHA2-256SUMS
+/// file: "<hash>  <filename>" lines, one per release file. The
+/// asset must appear exactly once with a well-formed hash; a
+/// missing, duplicated, or malformed line means the file is not
+/// what it claims to be, and the update stops.
+fn parse_ytdlp_sha256sums(text: &str, asset: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if name.trim_start_matches('*') != asset {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hash = hash.to_ascii_lowercase();
+        match &found {
+            Some(existing) if *existing != hash => return None,
+            Some(_) => return None,
+            None => found = Some(hash),
+        }
+    }
+    found
+}
+
 /// Fetch one small text file for the update check, with a size cap
 /// so a wrong or hostile reply cannot stream forever.
 async fn fetch_update_text(url: &str, cap: usize) -> Result<String> {
@@ -1311,7 +1392,7 @@ async fn fetch_update_text(url: &str, cap: usize) -> Result<String> {
 /// Update Deno to the latest stable release, or install it when it
 /// is missing or fails verification. A first install stays on the
 /// pinned release (`ensure_tool_report`); this is the explicit
-/// update tap, the Deno counterpart of `yt-dlp -U`: the latest
+/// update tap, the Deno counterpart of the yt-dlp updater: the latest
 /// release is looked up, its zip is downloaded with progress and
 /// verified against the .sha256sum published with that release
 /// (the same checksum source the pins were taken from), and the
@@ -1389,78 +1470,77 @@ pub async fn update_deno(
     })
 }
 
-/// Check whether yt-dlp has a newer release than the pin, and apply
-/// it with yt-dlp's own self-update (`yt-dlp -U` works for the
-/// standalone exe). The pin does NOT move: it is a compile-time const.
-/// What moves is the binary on disk — after a successful update its
-/// new hash is recorded in the sidecar, and the message reports the
-/// ON-DISK version from `yt-dlp --version`, never the stale const.
-/// Returns a short human-readable result.
+/// Update yt-dlp to the latest release, or replace a copy that
+/// fails verification. The pin does NOT move: it is a compile-time
+/// const. What moves is the binary on disk, and only after the new
+/// one verifies against an independent source: the latest release
+/// is looked up, its SHA2-256SUMS is fetched, and the binary is
+/// downloaded and checked against the hash published there before
+/// the swap, exactly like the Deno updater. yt-dlp's own `-U` is
+/// not used: it replaced the binary first and left nothing to
+/// verify the result against but the hash of whatever landed.
+/// Already current, offline, a failed or partial download, and a
+/// checksum mismatch all leave the installed yt-dlp untouched and
+/// say so. Returns the message for the UI, which claims an update
+/// only when one happened.
 pub async fn check_ytdlp_update() -> Result<String> {
     let _guard = tool_download_lock(YtDlpTool::YtDlp).lock().await;
     if !tool_present(YtDlpTool::YtDlp) {
         return Err(anyhow!("yt-dlp is not installed yet. Download it first."));
     }
-    // Verify before executing: a swapped binary must not run -U.
-    verify_tool_on_disk(YtDlpTool::YtDlp).await?;
-    let before = run_tool_version(YtDlpTool::YtDlp)
-        .await
-        .as_deref()
-        .map(version_label);
-    // -U downloads a new binary, so this gets a generous timeout
-    // instead of hanging the caller forever on a stalled network.
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        hidden_tokio_command(tool_path(YtDlpTool::YtDlp)).arg("-U").output(),
+    // Never execute an unverified copy, not even for --version: a
+    // swapped binary is replaced by the verified download below
+    // instead of being run to ask its version.
+    let verified = verify_tool_on_disk(YtDlpTool::YtDlp).await.is_ok();
+    let installed = if verified {
+        run_tool_version(YtDlpTool::YtDlp).await
+    } else {
+        None
+    };
+    let installed_parts = installed.as_deref().and_then(parse_dotted_version);
+    let unchanged = " The installed yt-dlp was not changed.";
+    let reply = fetch_update_text(
+        "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+        1024 * 1024,
     )
     .await
-    .map_err(|_| anyhow!("The yt-dlp update timed out after 120 seconds"))?
-    .context("Could not run the yt-dlp updater")?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let trimmed = text.trim().to_string();
-    if output.status.success() {
-        // -U replaced the binary on disk: record its new hash so
-        // later launches still verify, and report the version that
-        // is actually installed now. Re-verify the new binary against
-        // the hash just recorded before running it — the update
-        // itself is the window a swap would use. The binary itself
-        // is already replaced at this point, so a hashing or
-        // recording failure must say so instead of reporting the
-        // update as failed.
-        let hash = hash_tool_file(YtDlpTool::YtDlp).await.context(
-            "Could not hash the updated yt-dlp binary; the binary itself may already be updated",
-        )?;
-        write_tool_hash_sidecar(YtDlpTool::YtDlp, &hash).context(
-            "Could not record the hash of the updated yt-dlp binary; the binary itself may already be updated",
-        )?;
-        verify_tool_on_disk(YtDlpTool::YtDlp).await
-            .context("The yt-dlp update produced a binary that failed verification")?;
-        let on_disk = run_tool_version(YtDlpTool::YtDlp)
-            .await
-            .as_deref()
-            .map(version_label);
-        // Say "updated" only when the version on disk actually
-        // moved; -U also succeeds when there was nothing to do.
-        Ok(match (before, on_disk) {
-            (Some(before), Some(after)) if before == after => {
-                format!("yt-dlp is already up to date ({after}). Nothing was downloaded.")
-            }
-            (Some(before), Some(after)) => {
-                format!("yt-dlp updated from {before} to {after} and verified.")
-            }
-            (_, Some(after)) => format!("yt-dlp {after} is installed and verified."),
-            _ => "yt-dlp update finished, but its version could not be read.".to_string(),
-        })
-    } else {
-        Err(anyhow!(
-            "The yt-dlp update failed: {}",
-            trimmed.lines().last().unwrap_or("unknown error")
-        ))
+    .map_err(|error| anyhow!("Could not check for yt-dlp updates: {error}.{unchanged}"))?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)
+        .map_err(|error| anyhow!("Could not check for yt-dlp updates: {error}.{unchanged}"))?;
+    let (latest, latest_parts) = parse_ytdlp_latest_release(&reply)
+        .map_err(|error| anyhow!("Could not check for yt-dlp updates: {error}.{unchanged}"))?;
+    if let Some(current) = &installed_parts {
+        if compare_versions(current, &latest_parts) != std::cmp::Ordering::Less {
+            return Ok(format!(
+                "yt-dlp is already up to date ({}). Nothing was downloaded.",
+                version_label(installed.as_deref().unwrap_or_default())
+            ));
+        }
     }
+    let asset = ytdlp_asset_name();
+    let base = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{latest}");
+    let sums = fetch_update_text(&format!("{base}/SHA2-256SUMS"), 64 * 1024)
+        .await
+        .map_err(|error| anyhow!("Could not fetch the yt-dlp {latest} checksums: {error}.{unchanged}"))?;
+    let expected = parse_ytdlp_sha256sums(&sums, asset).ok_or_else(|| {
+        anyhow!("The published checksum for yt-dlp {latest} could not be read.{unchanged}")
+    })?;
+    install_tool_from(
+        YtDlpTool::YtDlp,
+        &format!("{base}/{asset}"),
+        Some(&expected),
+        Some(&latest_parts),
+        None,
+    )
+    .await
+    .map_err(|error| anyhow!("{error}{unchanged}"))?;
+    Ok(if !verified {
+        format!("yt-dlp {latest} downloaded and verified, replacing the copy that failed verification.")
+    } else if let Some(before) = installed.as_deref().map(version_label) {
+        format!("yt-dlp updated from {before} to {latest} and verified.")
+    } else {
+        format!("yt-dlp {latest} downloaded and verified.")
+    })
 }
 
 /// The yt-dlp format selector for one panel variant: `video+audio`
@@ -1672,16 +1752,146 @@ impl Drop for TempCookiesFile {
     }
 }
 
-/// Extra PATH for yt-dlp child processes: the tools dir first, so a
-/// downloaded Deno is found as the JS runtime without any
-/// --js-runtimes syntax (yt-dlp looks `deno` up on PATH).
-fn child_path_with_tools() -> String {
-    let tools = tools_dir().to_string_lossy().to_string();
-    let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
-    match std::env::var("PATH") {
-        Ok(path) if !path.is_empty() => format!("{tools}{sep}{path}"),
-        _ => tools,
+/// Find a helper binary on the inherited PATH, never in the tools
+/// dir. The tools dir used to be prepended to the yt-dlp child's
+/// PATH so Deno was found as the JS runtime, but that also exposed
+/// every other file planted there (ffmpeg, node, bun) to yt-dlp's
+/// helper lookups, unverified. Helpers are now named by explicit
+/// path instead: the verified tools Deno, a system Deno or ffmpeg
+/// from PATH outside the tools dir, or nothing. Relative PATH
+/// entries are skipped, since they resolve against a working
+/// directory this code does not control.
+fn find_on_path_outside_tools(file_name: &str) -> Option<PathBuf> {
+    let tools = tools_dir();
+    let tools_canon = std::fs::canonicalize(&tools).ok();
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if !dir.is_absolute() || dir == tools {
+            continue;
+        }
+        if let (Some(canon), Some(tools_canon)) =
+            (std::fs::canonicalize(&dir).ok(), &tools_canon)
+        {
+            if &canon == tools_canon {
+                continue;
+            }
+        }
+        let candidate = dir.join(file_name);
+        if !candidate.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::metadata(&candidate)
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if !executable {
+                continue;
+            }
+        }
+        // A symlink from a PATH dir into the tools dir is still a
+        // tools-dir binary, with no verification behind it.
+        if let (Some(canon), Some(tools_canon)) =
+            (std::fs::canonicalize(&candidate).ok(), &tools_canon)
+        {
+            if canon.parent() == Some(tools_canon.as_path()) {
+                continue;
+            }
+        }
+        return Some(candidate);
     }
+    None
+}
+
+/// The JS runtime yt-dlp may use for this run. A Deno in the tools
+/// dir must verify against its recorded sidecar hash before the
+/// run starts; a swapped or unrecorded copy refuses the whole
+/// inspect or download instead of executing. With no tools Deno, a
+/// system Deno on PATH outside the tools dir is used, as before.
+/// None means yt-dlp runs with no JS runtime and falls back to
+/// the player clients that need none.
+async fn js_runtime_path() -> Result<Option<PathBuf>> {
+    if tool_present(YtDlpTool::Deno) {
+        verify_tool_on_disk(YtDlpTool::Deno).await?;
+        return Ok(Some(tool_path(YtDlpTool::Deno)));
+    }
+    Ok(find_on_path_outside_tools(YtDlpTool::Deno.file_name()))
+}
+
+fn ffmpeg_file_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
+/// The ffmpeg yt-dlp may use: the user's configured path, else a
+/// system ffmpeg on PATH outside the tools dir. A planted ffmpeg
+/// next to yt-dlp is never picked up.
+fn ffmpeg_location() -> Option<PathBuf> {
+    crate::video::configured_ffmpeg_path()
+        .or_else(|| find_on_path_outside_tools(ffmpeg_file_name()))
+}
+
+/// Whether the ffmpeg at `location` runs. The location may name
+/// the binary or its containing directory, the two forms
+/// --ffmpeg-location accepts. None never runs anything: a bare
+/// `ffmpeg` lookup would search PATH, which is exactly the lookup
+/// the explicit location exists to replace.
+async fn ffmpeg_runs(location: Option<&Path>) -> bool {
+    let Some(location) = location else {
+        return false;
+    };
+    let executable = if location.is_dir() {
+        location.join(ffmpeg_file_name())
+    } else {
+        location.to_path_buf()
+    };
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        hidden_tokio_command(executable).arg("-version").output(),
+    )
+    .await;
+    matches!(output, Ok(Ok(output)) if output.status.success())
+}
+
+/// Pin every helper yt-dlp might execute to a path this code chose.
+/// --ignore-config stops a yt-dlp.conf planted beside the binary
+/// (the portable config location) from adding its own options,
+/// --no-plugin-dirs stops planted plugins loading, the JS runtime
+/// list is cleared and rebuilt with only the verified Deno, and
+/// ffmpeg is named explicitly. With no ffmpeg, the location points
+/// at a path that does not exist outside the tools dir, so yt-dlp
+/// carries on without ffmpeg instead of finding a planted one
+/// beside itself. The child PATH is inherited unchanged: the
+/// tools dir is never added to it.
+fn add_helper_args(
+    command: &mut TokioCommand,
+    deno: Option<&Path>,
+    ffmpeg: Option<&Path>,
+) {
+    command.arg("--ignore-config").arg("--no-plugin-dirs");
+    command.arg("--no-js-runtimes");
+    if let Some(deno) = deno {
+        command
+            .arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()));
+    }
+    let missing_ffmpeg;
+    let ffmpeg = match ffmpeg {
+        Some(path) => path,
+        None => {
+            missing_ffmpeg = if cfg!(target_os = "windows") {
+                PathBuf::from(r"C:\ThunderLoad-no-ffmpeg\ffmpeg.exe")
+            } else {
+                PathBuf::from("/nonexistent/thunderload-ffmpeg")
+            };
+            &missing_ffmpeg
+        }
+    };
+    command.arg("--ffmpeg-location").arg(ffmpeg);
 }
 
 /// Inspect cap (default 60 s). Overridable for tests via
@@ -1725,12 +1935,16 @@ pub async fn inspect_page_with(
     crate::session::validate_public_http_url(url).context("Invalid page URL")?;
     // Verified before executing: missing → ToolsMissing (consent UI),
     // swapped → a plain refusal. Never run an unverified binary.
+    // The Deno yt-dlp would invoke as its JS runtime is verified
+    // the same way before the run can reach it.
     verify_tool_on_disk(YtDlpTool::YtDlp).await?;
+    let deno = js_runtime_path().await?;
     let cookies = match session {
         Some(session) => TempCookiesFile::write(session, url).await?,
         None => None,
     };
     let mut command = hidden_tokio_command(tool_path(YtDlpTool::YtDlp));
+    add_helper_args(&mut command, deno.as_deref(), ffmpeg_location().as_deref());
     command
         .arg("-j")
         .arg("--no-download")
@@ -1757,7 +1971,6 @@ pub async fn inspect_page_with(
         }
     }
     command.arg("--").arg(url);
-    command.env("PATH", child_path_with_tools());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     let mut child = command.spawn().context("Could not run yt-dlp")?;
@@ -1985,7 +2198,7 @@ pub async fn map_formats(info: &serde_json::Value) -> Vec<VideoVariant> {
             muxed.push(fmt);
         }
     }
-    let ffmpeg_missing = !crate::video::ffmpeg_available().await;
+    let ffmpeg_missing = !ffmpeg_runs(ffmpeg_location().as_deref()).await;
     // Size for one format: the real filesize when the source reports
     // one, else bitrate x duration (the m3u8 case, 628 has no
     // filesize, only tbr 43355.914 kbps x 1818 s). Returns the size
@@ -2650,7 +2863,11 @@ pub async fn download_page(
     }
     // Verified before executing: missing → ToolsMissing (consent UI),
     // swapped → a plain refusal. Never run an unverified binary.
+    // The Deno yt-dlp would invoke as its JS runtime is verified
+    // the same way before the run can reach it.
     verify_tool_on_disk(YtDlpTool::YtDlp).await?;
+    let deno = js_runtime_path().await?;
+    let ffmpeg = ffmpeg_location();
     let cookies = match session {
         Some(session) => TempCookiesFile::write(session, url).await?,
         None => None,
@@ -2686,7 +2903,7 @@ pub async fn download_page(
         // for that.
         .arg("--concurrent-fragments")
         .arg("8");
-    let has_ffmpeg = crate::video::ffmpeg_available().await;
+    let has_ffmpeg = ffmpeg_runs(ffmpeg.as_deref()).await;
     if !is_audio_only_selector(trimmed_selector) && has_ffmpeg {
         command
             .arg("--merge-output-format")
@@ -2696,9 +2913,6 @@ pub async fn download_page(
         if target_is_mp4 {
             command.arg("--remux-video").arg("mp4");
         }
-    }
-    if let Some(ffmpeg_path) = crate::video::configured_ffmpeg_path() {
-        command.arg("--ffmpeg-location").arg(ffmpeg_path);
     }
     if is_youtube_url(url) {
         command.arg("--extractor-args");
@@ -2717,8 +2931,8 @@ pub async fn download_page(
             }
         }
     }
+    add_helper_args(&mut command, deno.as_deref(), ffmpeg.as_deref());
     command.arg("--").arg(url);
-    command.env("PATH", child_path_with_tools());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     // A pause/cancel that arrived while the tool was being verified
@@ -3974,6 +4188,120 @@ exec sleep 30
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    fn write_deno_with_sidecar(dir: &std::path::Path, contents: &[u8], sidecar_for: &[u8]) {
+        std::fs::write(dir.join(YtDlpTool::Deno.file_name()), contents).unwrap();
+        let hash = format!("{:x}", Sha256::digest(sidecar_for));
+        std::fs::write(
+            dir.join(format!(".{}.sha256", YtDlpTool::Deno.file_name())),
+            hash,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn inspect_refuses_swapped_deno_without_running_ytdlp() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-inspect-swapped-deno-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let info = serde_json::to_string(&sample_info()).unwrap();
+        write_verified_fake_ytdlp(
+            &dir,
+            &format!(
+                "#!/bin/sh\ntouch '{}/ran'\nprintf '%s' '{info}'\n",
+                dir.display()
+            ),
+        );
+        write_deno_with_sidecar(&dir, b"swapped-deno", b"installed-deno");
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        let error = inspect_page("https://www.youtube.com/watch?v=aqz-KE-bpKQ", None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Deno"), "{error}");
+        assert!(!dir.join("ran").exists(), "yt-dlp ran with a swapped Deno");
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn download_refuses_swapped_deno_without_running_ytdlp() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-download-swapped-deno-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        write_verified_fake_ytdlp(
+            &dir,
+            &format!("#!/bin/sh\ntouch '{}/ran'\nexit 0\n", dir.display()),
+        );
+        write_deno_with_sidecar(&dir, b"swapped-deno", b"installed-deno");
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        let (_tx, rx) = watch::channel(DownloadControl::Running);
+        let (progress_tx, _rx) = mpsc::unbounded_channel();
+        let error = download_page(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "248+251",
+            &dir.join("video.mp4"),
+            None,
+            rx,
+            progress_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Deno"), "{error}");
+        assert!(!dir.join("ran").exists(), "yt-dlp ran with a swapped Deno");
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn inspect_exposes_only_the_verified_deno_by_path() {
+        let _guard = TOOLS_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("thunderload-inspect-tool-args-test");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let info = serde_json::to_string(&sample_info()).unwrap();
+        write_verified_fake_ytdlp(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args.txt'\nprintf '%s' \"$PATH\" > '{0}/path.txt'\nprintf '%s' '{info}'\n",
+                dir.display()
+            ),
+        );
+        write_deno_with_sidecar(&dir, b"installed-deno", b"installed-deno");
+        for planted in ["ffmpeg", "ffprobe", "node", "bun", "quickjs"] {
+            std::fs::write(dir.join(planted), b"planted").unwrap();
+        }
+        std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
+        inspect_page("https://www.youtube.com/watch?v=aqz-KE-bpKQ", None)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        assert!(lines.contains(&"--ignore-config"), "{args}");
+        assert!(lines.contains(&"--no-plugin-dirs"), "{args}");
+        assert!(lines.contains(&"--no-js-runtimes"), "{args}");
+        let runtime = format!("deno:{}", dir.join(YtDlpTool::Deno.file_name()).display());
+        assert!(lines.contains(&runtime.as_str()), "{args}");
+        let ffmpeg_at = lines
+            .iter()
+            .position(|line| *line == "--ffmpeg-location")
+            .expect("ffmpeg location is pinned");
+        assert!(
+            !lines[ffmpeg_at + 1].starts_with(&dir.to_string_lossy().to_string()),
+            "planted tools ffmpeg exposed: {args}"
+        );
+        let path = std::fs::read_to_string(dir.join("path.txt")).unwrap();
+        assert!(
+            !path.split(':').any(|entry| entry == dir.to_string_lossy()),
+            "tools dir on child PATH: {path}"
+        );
+        std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn inspect_and_download_fail_clean_without_tool() {
         let _guard = TOOLS_DIR_LOCK.lock().unwrap();
@@ -4254,20 +4582,23 @@ exec sleep 30
     }
 
     #[tokio::test]
-    async fn verify_tool_on_disk_deno_trust_on_first_use() {
+    async fn verify_tool_on_disk_deno_without_sidecar_is_refused() {
         let _guard = TOOLS_DIR_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join("thunderload-verify-deno-test");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await.unwrap();
         std::env::set_var("THUNDERLOAD_TOOLS_DIR", &dir);
-        // A manual Deno drop: no sidecar, no pinned exe hash — the
-        // first use trusts it and records the hash.
+        // A Deno with no recorded hash is unverified, whoever put it
+        // there: it is refused and no sidecar is recorded for it.
         let deno = dir.join(YtDlpTool::Deno.file_name());
         std::fs::write(&deno, b"fake-deno").unwrap();
         assert!(!tool_hash_sidecar_path(YtDlpTool::Deno).exists());
+        assert!(verify_tool_on_disk(YtDlpTool::Deno).await.is_err());
+        assert!(!tool_hash_sidecar_path(YtDlpTool::Deno).exists());
+        // With a sidecar recorded at install time it verifies, and
+        // a later swap is caught.
+        write_deno_with_sidecar(&dir, b"fake-deno", b"fake-deno");
         assert!(verify_tool_on_disk(YtDlpTool::Deno).await.is_ok());
-        assert!(tool_hash_sidecar_path(YtDlpTool::Deno).exists());
-        // A later swap is caught.
         std::fs::write(&deno, b"swapped-deno").unwrap();
         assert!(verify_tool_on_disk(YtDlpTool::Deno).await.is_err());
         std::env::remove_var("THUNDERLOAD_TOOLS_DIR");
@@ -4361,6 +4692,52 @@ exec sleep 30
             });
             assert!(parse_deno_latest_release(&reply).is_err(), "tag {tag} accepted");
         }
+    }
+
+    #[test]
+    fn ytdlp_latest_release_reply_is_validated() {
+        let asset = ytdlp_asset_name();
+        let reply = json!({
+            "tag_name": "2026.11.01",
+            "assets": [
+                { "name": asset },
+                { "name": "SHA2-256SUMS" },
+                { "name": "yt-dlp.tar.gz" },
+            ],
+        });
+        assert_eq!(
+            parse_ytdlp_latest_release(&reply).unwrap(),
+            ("2026.11.01".to_string(), vec![2026, 11, 1])
+        );
+        // Missing checksums asset, nightly-style tag, junk tag.
+        let no_sums = json!({ "tag_name": "2026.11.01", "assets": [{ "name": asset }] });
+        assert!(parse_ytdlp_latest_release(&no_sums).is_err());
+        for tag in ["v2026.11.01", "2026.11", "latest", "../2026.11.01", "2026.11.01-rc1"] {
+            let reply = json!({
+                "tag_name": tag,
+                "assets": [{ "name": asset }, { "name": "SHA2-256SUMS" }],
+            });
+            assert!(parse_ytdlp_latest_release(&reply).is_err(), "tag {tag} accepted");
+        }
+    }
+
+    #[test]
+    fn ytdlp_sha256sums_pick_the_asset_line() {
+        let wanted = "a".repeat(64);
+        let other = "b".repeat(64);
+        let sums = format!(
+            "{other}  yt-dlp.tar.gz\n{wanted}  yt-dlp_linux\n{other}  yt-dlp.exe\n"
+        );
+        assert_eq!(
+            parse_ytdlp_sha256sums(&sums, "yt-dlp_linux").as_deref(),
+            Some(wanted.as_str())
+        );
+        // No line for the asset, a malformed hash, and two
+        // conflicting lines all refuse instead of guessing.
+        assert!(parse_ytdlp_sha256sums(&sums, "yt-dlp_macos").is_none());
+        assert!(parse_ytdlp_sha256sums("xyz  yt-dlp_linux\n", "yt-dlp_linux").is_none());
+        let conflict = format!("{wanted}  yt-dlp_linux\n{other}  yt-dlp_linux\n");
+        assert!(parse_ytdlp_sha256sums(&conflict, "yt-dlp_linux").is_none());
     }
 
     #[test]
