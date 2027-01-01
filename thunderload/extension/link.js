@@ -37,9 +37,13 @@
     checking: "Checking the ThunderLoad app…"
   };
 
-  // The browser label is the pairing identity on the app side:
-  // re-pairing the same label replaces that browser's token, so
-  // every browser must send its own name. Detection order matters:
+  // The browser label is only the name shown in the app's Allow
+  // prompt, and it is self-asserted: the app binds the pairing to
+  // the extension id in the Origin header the browser sends, so
+  // re-pairing from this extension replaces this entry while the
+  // same label from another origin gets its own. Every browser
+  // should still send its own name so the prompt and Settings
+  // read clearly. Detection order matters:
   // Edge, Opera and Brave user agents all contain "Chrome", so the
   // specific names are checked before the generic one. Brave hides
   // from the user agent on purpose; the caller passes the

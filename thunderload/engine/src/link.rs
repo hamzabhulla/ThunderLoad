@@ -8,11 +8,17 @@
 //! connects the same way.
 //!
 //! Pairing is one click: the first time an extension asks to pair,
-//! the desktop app shows an Allow prompt naming the browser. Allow
-//! issues a random token that the extension stores and presents as
+//! the desktop app shows an Allow prompt. The browser name in that
+//! prompt is self-asserted by the caller, so the prompt also shows
+//! the extension id from the Origin header when one was sent, and
+//! says the identity is unverified when none was. Allow issues a
+//! random token that the extension stores and presents as
 //! `Authorization: Bearer <token>` on every later call. Tokens are
 //! stored only as SHA-256 hashes in the app data directory, one per
-//! paired browser, and can be revoked from Settings.
+//! paired extension origin, and can be revoked from Settings. A
+//! caller with no Origin gets its own entry: pairing again under
+//! the same name from a different origin never kills the token an
+//! earlier pairing issued.
 //!
 //! Security boundaries, in order:
 //! - The listener binds 127.0.0.1 only, never a routable interface.
@@ -85,16 +91,22 @@ const PAIR_COOLDOWN_AFTER_ALLOW: Duration = Duration::from_secs(2);
 /// a local process cannot wear the user down with repeated dialogs.
 const PAIR_COOLDOWN_AFTER_DENY: Duration = Duration::from_secs(30);
 
-/// What the extension sends when it asks to pair. The browser name
-/// is shown in the Allow prompt exactly as sent, so it is length
-/// capped and stripped of control characters before it reaches the
-/// desktop UI.
+/// What the extension sends when it asks to pair, plus the
+/// extension id the server read from the Origin header. The
+/// browser name is self-asserted: any local program can claim to
+/// be "Chrome", so it is length capped and stripped of control
+/// and text-direction characters before it reaches the desktop
+/// UI, and the prompt shows it beside the origin id instead of
+/// presenting it as verified. The origin id never comes from the
+/// request body, only from the header the browser set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingRequest {
     pub browser: String,
     #[serde(default)]
     pub extension_version: String,
+    #[serde(skip)]
+    pub origin_id: Option<String>,
 }
 
 /// Inspect request: kind "video" lists adaptive variants for a
@@ -356,6 +368,9 @@ pub struct PairedBrowserView {
     pub id: String,
     pub browser: String,
     pub extension_version: String,
+    /// Extension id from the pairing Origin header, when one was
+    /// sent. None means the pairing identity is unverified.
+    pub origin_id: Option<String>,
     pub paired_at_ms: u64,
     pub last_seen_ms: u64,
 }
@@ -366,6 +381,11 @@ struct PairedBrowser {
     id: String,
     browser: String,
     extension_version: String,
+    /// Extension id from the pairing Origin header. Entries
+    /// paired before origin binding, and callers that sent no
+    /// Origin, carry None and stay distinct from bound entries.
+    #[serde(default)]
+    origin_id: Option<String>,
     /// Hex SHA-256 of the token. The raw token exists only in the
     /// extension's storage and in the one pairing response.
     token_hash: String,
@@ -427,21 +447,38 @@ impl TokenStore {
 
     /// Issue a token for a freshly approved pairing. The raw token
     /// is returned once, here; only its hash is kept.
-    fn issue(&mut self, browser: &str, extension_version: &str) -> io::Result<(String, String)> {
+    fn issue(
+        &mut self,
+        browser: &str,
+        extension_version: &str,
+        origin_id: Option<&str>,
+    ) -> io::Result<(String, String)> {
         let token = new_token();
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
-        // Re-pairing the same browser replaces its old entry (and
-        // kills the old token) instead of piling up duplicate rows
-        // in Settings. The label comes from the extension, so two
-        // Browsers that share a label share an entry; the extension sends
-        // distinct labels per browser.
+        // An entry is bound to the extension origin that paired
+        // it, never to the self-asserted label. Re-pairing from
+        // the same origin replaces that origin's entry and kills
+        // its old token. The same label from a different origin
+        // gets its own entry, so an unrelated extension or local
+        // program claiming to be "Chrome" cannot silently unpair
+        // the real browser. A caller with no Origin replaces only
+        // an earlier no-Origin entry under the same label; its
+        // entry stays distinct from every origin-bound one, and
+        // entries paired before origin binding (no origin on
+        // file) are left for the user to remove in Settings
+        // rather than killed by a pairing that cannot prove it
+        // is the same browser.
         let previous = self.browsers.clone();
-        self.browsers.retain(|entry| entry.browser != browser);
+        self.browsers.retain(|entry| match origin_id {
+            Some(origin) => entry.origin_id.as_deref() != Some(origin),
+            None => !(entry.origin_id.is_none() && entry.browser == browser),
+        });
         self.browsers.push(PairedBrowser {
             id: id.clone(),
             browser: browser.to_string(),
             extension_version: extension_version.to_string(),
+            origin_id: origin_id.map(str::to_string),
             token_hash: hash_token(&token),
             paired_at_ms: now,
             last_seen_ms: now,
@@ -509,6 +546,7 @@ impl TokenStore {
                 id: entry.id.clone(),
                 browser: entry.browser.clone(),
                 extension_version: entry.extension_version.clone(),
+                origin_id: entry.origin_id.clone(),
                 paired_at_ms: entry.paired_at_ms,
                 last_seen_ms: entry.last_seen_ms,
             })
@@ -880,6 +918,12 @@ fn host_header_ok(value: Option<&str>) -> bool {
     name == "127.0.0.1" || name == "localhost" || name == "[::1]"
 }
 
+const EXTENSION_ORIGIN_SCHEMES: [&str; 3] = [
+    "chrome-extension://",
+    "moz-extension://",
+    "safari-web-extension://",
+];
+
 /// Only extension origins (or no Origin, for local tools) may talk
 /// to the server. A web page origin is rejected on every endpoint,
 /// including health and pairing.
@@ -888,11 +932,35 @@ fn origin_ok(value: Option<&str>) -> bool {
         None => true,
         Some(origin) => {
             let origin = origin.trim().to_ascii_lowercase();
-            origin.starts_with("chrome-extension://")
-                || origin.starts_with("moz-extension://")
-                || origin.starts_with("safari-web-extension://")
+            EXTENSION_ORIGIN_SCHEMES
+                .iter()
+                .any(|scheme| origin.starts_with(scheme))
         }
     }
+}
+
+/// The extension id inside an extension Origin header, when the
+/// header carries a plausible one. A browser sets this header
+/// itself for extension requests, so the id names the extension
+/// that is really asking; a local program can still write any
+/// header it likes, which is why the pairing prompt shows the id
+/// beside the self-asserted label instead of calling either one
+/// verified. Anything that is not a short id-shaped value reads
+/// as no identity at all.
+fn origin_extension_id(value: Option<&str>) -> Option<String> {
+    let origin = value?.trim().to_ascii_lowercase();
+    let id = EXTENSION_ORIGIN_SCHEMES
+        .iter()
+        .find_map(|scheme| origin.strip_prefix(scheme))?;
+    let id = id.split(['/', ':', '?', '#']).next().unwrap_or_default();
+    let plausible = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    plausible.then(|| id.to_string())
 }
 
 fn query_has_token(query: &str) -> bool {
@@ -1136,11 +1204,27 @@ fn validate_download(request: &DownloadRequest) -> Result<(), String> {
 }
 
 /// Browser names reach a desktop dialog, so keep them short and
-/// free of control characters whatever the caller sent.
+/// free of anything that can disguise the text whatever the
+/// caller sent: control characters, the bidi embedding, override
+/// and isolate controls (U+202A to U+202E, U+2066 to U+2069),
+/// the directional marks U+200E and U+200F, and the zero-width
+/// characters. Those are format characters, not control
+/// characters, so is_control alone lets a label like
+/// "Chrome" plus U+202E render as different text than it holds.
 fn clean_label(value: &str, max_chars: usize) -> String {
     value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -1157,6 +1241,7 @@ async fn handle_pair(request: &HttpRequest, state: &Arc<ServerState>) -> HttpRes
         return HttpResponse::error(400, "invalid_request", "A browser name is required to pair");
     }
     let extension_version = clean_label(&pairing.extension_version, 32);
+    let origin_id = origin_extension_id(request.header("origin"));
     {
         let mut pair_state = lock(&state.pair_state);
         if pair_state.pending {
@@ -1182,12 +1267,14 @@ async fn handle_pair(request: &HttpRequest, state: &Arc<ServerState>) -> HttpRes
         state.host.approve_pairing(PairingRequest {
             browser: browser.clone(),
             extension_version: extension_version.clone(),
+            origin_id: origin_id.clone(),
         }),
     )
     .await;
     let (response, cooldown) = match approved {
         Ok(true) => {
-            let issued = lock(&state.tokens).issue(&browser, &extension_version);
+            let issued =
+                lock(&state.tokens).issue(&browser, &extension_version, origin_id.as_deref());
             match issued {
                 Ok((id, token)) => (
                     HttpResponse::ok(json!({ "ok": true, "browserId": id, "token": token })),
@@ -1399,7 +1486,11 @@ mod tests {
 
     impl LinkHost for StubHost {
         fn approve_pairing(&self, request: PairingRequest) -> LinkFuture<'_, bool> {
-            self.record(format!("pair:{}", request.browser));
+            self.record(format!(
+                "pair:{}:{}",
+                request.browser,
+                request.origin_id.as_deref().unwrap_or("unverified")
+            ));
             let mode = self.mode.clone();
             Box::pin(async move {
                 match mode {
@@ -1546,18 +1637,37 @@ mod tests {
         )
     }
 
-    async fn pair(port: u16) -> String {
-        let (status, body) = http(
+    async fn pair_as(port: u16, browser: &str, origin: Option<&str>) -> (u16, Value) {
+        let headers = match origin {
+            Some(origin) => format!("Origin: {origin}\r\n"),
+            None => String::new(),
+        };
+        http(
             port,
             &post(
                 "/v1/pair",
-                &json!({ "browser": "Chrome", "extensionVersion": "0.3.16" }),
-                "Origin: chrome-extension://abcdefghijklmnopabcdefghijklmnop\r\n",
+                &json!({ "browser": browser, "extensionVersion": "0.3.16" }),
+                &headers,
             ),
+        )
+        .await
+    }
+
+    async fn pair(port: u16) -> String {
+        let (status, body) = pair_as(
+            port,
+            "Chrome",
+            Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"),
         )
         .await;
         assert_eq!(status, 200, "pair body: {body}");
         body["token"].as_str().expect("token issued").to_string()
+    }
+
+    async fn jobs_status(port: u16, token: &str) -> u16 {
+        http(port, &get("/v1/jobs", &format!("Authorization: Bearer {token}\r\n")))
+            .await
+            .0
     }
 
     #[tokio::test]
@@ -1622,7 +1732,7 @@ mod tests {
         assert_eq!(
             host.calls(),
             vec![
-                "pair:Chrome".to_string(),
+                "pair:Chrome:abcdefghijklmnopabcdefghijklmnop".to_string(),
                 "jobs".to_string(),
                 "inspect:ytdlp:https://www.youtube.com/watch?v=abc".to_string(),
                 "download:ytdlp:https://www.youtube.com/watch?v=abc:628+251-drc/best:live=false:master=".to_string(),
@@ -1730,7 +1840,7 @@ mod tests {
         });
         // Wait until the first prompt is actually pending.
         for _ in 0..100 {
-            if host.calls().iter().any(|call| call == "pair:Chrome") {
+            if host.calls().iter().any(|call| call.starts_with("pair:Chrome:")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1945,6 +2055,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bidi_and_zero_width_label_chars_are_stripped() {
+        let (handle, host, dir) = start(ApproveMode::Allow).await;
+        let label = "Chrome\u{202e}evil\u{200b}\u{2066}x\u{200f}";
+        let (status, _body) = pair_as(
+            handle.port(),
+            label,
+            Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(handle.paired_browsers()[0].browser, "Chromeevilx");
+        assert!(host.calls().iter().any(|call| call.starts_with("pair:Chromeevilx")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn same_label_from_a_different_origin_keeps_both_tokens() {
+        let (handle, _host, dir) = start(ApproveMode::Allow).await;
+        let first = pair(handle.port()).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let (status, body) = pair_as(
+            handle.port(),
+            "Chrome",
+            Some("chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba"),
+        )
+        .await;
+        assert_eq!(status, 200, "pair body: {body}");
+        let second = body["token"].as_str().expect("token issued").to_string();
+        let views = handle.paired_browsers();
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views[0].origin_id.as_deref(),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
+        assert_eq!(
+            views[1].origin_id.as_deref(),
+            Some("ponmlkjihgfedcbaponmlkjihgfedcba")
+        );
+        assert_eq!(jobs_status(handle.port(), &first).await, 200, "first token survives");
+        assert_eq!(jobs_status(handle.port(), &second).await, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn no_origin_pair_does_not_replace_an_extension_pair() {
+        let (handle, host, dir) = start(ApproveMode::Allow).await;
+        let first = pair(handle.port()).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let (status, body) = pair_as(handle.port(), "Chrome", None).await;
+        assert_eq!(status, 200, "pair body: {body}");
+        let second = body["token"].as_str().expect("token issued").to_string();
+        let views = handle.paired_browsers();
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views[0].origin_id.as_deref(),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
+        assert_eq!(views[1].origin_id, None, "no Origin means unverified");
+        assert!(
+            host.calls().iter().any(|call| call == "pair:Chrome:unverified"),
+            "the prompt was told the identity is unverified: {:?}",
+            host.calls()
+        );
+        assert_eq!(jobs_status(handle.port(), &first).await, 200, "extension token survives");
+        assert_eq!(jobs_status(handle.port(), &second).await, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn audio_only_ytdlp_pick_and_duplicate_host_header() {
         let (handle, host, dir) = start(ApproveMode::Allow).await;
         let token = pair(handle.port()).await;
@@ -2112,6 +2291,51 @@ mod tests {
         assert_eq!(body["error"], "This page needs a login");
         assert_eq!(body["detail"], "HTTP 403 from the page");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clean_label_strips_direction_and_zero_width_chars() {
+        for disguise in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{200e}', '\u{200f}', '\u{200b}', '\u{200c}', '\u{200d}',
+            '\u{2060}', '\u{feff}', '\u{0007}',
+        ] {
+            assert_eq!(
+                clean_label(&format!("Ch{disguise}rome"), 64),
+                "Chrome",
+                "U+{:04X} must be stripped",
+                disguise as u32
+            );
+        }
+        assert_eq!(clean_label("  Firefox  ", 64), "Firefox");
+    }
+
+    #[test]
+    fn origin_extension_id_reads_only_plausible_ids() {
+        assert_eq!(
+            origin_extension_id(Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"))
+                .as_deref(),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
+        assert_eq!(
+            origin_extension_id(Some(
+                "moz-extension://123e4567-e89b-12d3-a456-426614174000"
+            ))
+            .as_deref(),
+            Some("123e4567-e89b-12d3-a456-426614174000")
+        );
+        assert_eq!(origin_extension_id(None), None);
+        assert_eq!(origin_extension_id(Some("https://evil.example")), None);
+        assert_eq!(origin_extension_id(Some("chrome-extension://")), None);
+        assert_eq!(
+            origin_extension_id(Some("chrome-extension://not an id!")),
+            None
+        );
+        assert_eq!(
+            origin_extension_id(Some("chrome-extension://../../etc")),
+            None
+        );
     }
 
     #[test]
