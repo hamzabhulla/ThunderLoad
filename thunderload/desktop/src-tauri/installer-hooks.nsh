@@ -27,9 +27,19 @@
 ;    before the files go must leave the registration in place
 ;    with the app it points at.
 ;
-; 3. NSIS_HOOK_PREUNINSTALL carries out the choice. The hook never
-;    aborts the uninstall: a failing component removal still lets
-;    the uninstall finish - a leftover file is harmless, a blocked
+; 3. Carrying out the choice is split across the uninstall hooks.
+;    NSIS_HOOK_PREUNINSTALL only forces the template's "Delete app
+;    data" checkbox state on for option 2: the template reads that
+;    state inside Section Uninstall, after the confirm page, so the
+;    flag has to be set before the template's app-data deletion
+;    runs, and setting it removes nothing by itself. Everything
+;    destructive (tools, wake tasks) waits for
+;    NSIS_HOOK_POSTUNINSTALL, after the template has checked for a
+;    running app and removed the files: an uninstall that aborts
+;    or is killed before that point leaves the installed app with
+;    its tools, jobs and pairings intact. Neither hook aborts the
+;    uninstall: a failing component removal still lets the
+;    uninstall finish - a leftover file is harmless, a blocked
 ;    uninstall is not.
 ;
 ; What lives where (Windows, per-user install, $INSTDIR is
@@ -43,6 +53,11 @@
 ;     WebView profile holding in-app settings): the template removes
 ;     these when its "Delete app data" checkbox is ticked. Option 2
 ;     forces that checkbox on; option 1 leaves the checkbox alone.
+;   - Wake tasks (ThunderLoad-<job id> scheduled tasks): unregistered
+;     on every real uninstall, both options and silent included,
+;     because they launch the deleted exe; kept on an update, where
+;     the jobs and the exe path survive. Their wake scripts live in
+;     the app data, so option 1 keeps the scripts, now inert.
 ;   - The browser extension itself: no uninstaller can remove it (the
 ;     browser owns installed extensions; a user-installed extension has
 ;     no registry entry and no one-tap removal path). The choice page
@@ -138,31 +153,22 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; Nothing destructive runs here: this hook is expanded at the top
+  ; of Section Uninstall, before the template's running-app check
+  ; and before any file is removed, so removing components here
+  ; would strand a still-installed app without its tools, jobs or
+  ; wake tasks if the uninstall then aborts. The one thing that
+  ; must happen this early is forcing the template's "Delete app
+  ; data" checkbox state on for option 2, because the template
+  ; reads that state later in the same section to decide whether
+  ; to delete the app data; the flag alone deletes nothing.
   ; Update and silent uninstalls never remove components (belt and
   ; braces on top of the page never showing for them).
-  IfSilent thunderload_hook_app_only
-  StrCmp $UpdateMode "1" thunderload_hook_app_only
-  StrCmp $ThunderloadRemoveAll "1" thunderload_hook_remove_all thunderload_hook_app_only
-  thunderload_hook_remove_all:
-  ; Option 2: the template deletes the app data when its "Delete app
-  ; data" checkbox is ticked; force it on so jobs and settings go with
-  ; the components, whatever the checkbox shows.
+  IfSilent thunderload_preuninstall_done
+  StrCmp $UpdateMode "1" thunderload_preuninstall_done
+  StrCmp $ThunderloadRemoveAll "1" 0 thunderload_preuninstall_done
   StrCpy $DeleteAppDataCheckboxState 1
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-ScheduledTask -TaskName $\'ThunderLoad-*$\' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$$false"'
-  DetailPrint "Removing ThunderLoad components (tools, app data)..."
-  thunderload_hook_remove_tools:
-  ; Tools the app fetched (yt-dlp, Deno, hash sidecars, temp and
-  ; checkpoint files): the template never touches this folder. The
-  ; tools live under LOCALAPPDATA, never under a custom $INSTDIR (the
-  ; engine hard-codes %LOCALAPPDATA%\ThunderLoad\tools). RMDir /r on
-  ; a missing folder is a no-op.
-  RMDir /r "$LOCALAPPDATA\ThunderLoad\tools"
-  Goto thunderload_hook_done
-  thunderload_hook_app_only:
-  ; Option 1 (and silent/update): the tools and the app data stay
-  ; exactly as they are. The template's own uninstall
-  ; still removes the app files, shortcuts and registry entries.
-  thunderload_hook_done:
+  thunderload_preuninstall_done:
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -177,7 +183,25 @@ FunctionEnd
   ; values moments later, so it is never missing in between.
   ; DeleteRegKey on a missing key is a no-op and never aborts
   ; the uninstall.
-  StrCmp $UpdateMode "1" thunderload_hook_keep_protocol
+  StrCmp $UpdateMode "1" thunderload_postuninstall_done
   DeleteRegKey HKCU "Software\Classes\thunderload"
-  thunderload_hook_keep_protocol:
+  ; Wake tasks launch the exe that was just deleted, so they are
+  ; unregistered on every real uninstall, option 1 and silent
+  ; included, not only when the components go. An update keeps
+  ; them: the jobs survive and the exe path is unchanged.
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-ScheduledTask -TaskName $\'ThunderLoad-*$\' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$$false"'
+  ; Option 2 only: the tools the app fetched (yt-dlp, Deno, hash
+  ; sidecars, temp and checkpoint files). The template never
+  ; touches this folder, and it lives under LOCALAPPDATA, never
+  ; under a custom $INSTDIR (the engine hard-codes
+  ; %LOCALAPPDATA%\ThunderLoad\tools). RMDir /r on a missing
+  ; folder is a no-op. Silent and passive uninstalls never show
+  ; the choice page, so $ThunderloadRemoveAll is never "1" for
+  ; them; the IfSilent check keeps that true even if the page
+  ; logic changes.
+  IfSilent thunderload_postuninstall_done
+  StrCmp $ThunderloadRemoveAll "1" 0 thunderload_postuninstall_done
+  DetailPrint "Removing ThunderLoad tools..."
+  RMDir /r "$LOCALAPPDATA\ThunderLoad\tools"
+  thunderload_postuninstall_done:
 !macroend
