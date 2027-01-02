@@ -407,7 +407,8 @@
   // ThunderLink status as the background last reported it
   // ({ state, path, text }), or null before the first answer.
   // The status line under the panel header renders it; the
-  // Connect button pairs when the state is pairing-needed.
+  // Connect button pairs when the state is pairing-needed, and
+  // offers Connect again when it is proof-failed.
   let panelLinkStatus = null;
   let panelLinkStatusAt = 0;
   async function fetchPanelLinkStatus(force = false) {
@@ -452,6 +453,7 @@
       connected: "Connected to the ThunderLoad app.",
       pairing: "Check the ThunderLoad app and tap Allow.",
       "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
+      "proof-failed": "The ThunderLoad app identity changed, so this browser no longer trusts it. Tap Connect again and choose Allow in the app to reconnect.",
       "app-not-running": "ThunderLoad app is not running. Open the app, then try again.",
       checking: "Checking the ThunderLoad app…"
     };
@@ -556,6 +558,7 @@
   function panelNeedsConnect(error) {
     return appDisconnected
       || panelLinkStatus?.state === "pairing-needed"
+      || panelLinkStatus?.state === "proof-failed"
       || panelLinkStatus?.state === "app-not-running"
       || (!!error && isAppConnectionError(error));
   }
@@ -565,7 +568,7 @@
   // silent, pairing declined or unanswered, or a call that
   // timed out. Media failures do not match.
   function isAppConnectionError(message) {
-    return /app is not running|app stopped answering|not connected|connect this browser|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow|timed out|taking too long to answer/i.test(String(message || ""));
+    return /app is not running|app stopped answering|not connected|connect this browser|identity changed|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow|timed out|taking too long to answer/i.test(String(message || ""));
   }
 
   function engineConnectionMessage(message) {
@@ -581,6 +584,7 @@
   // failure is a timeout. Pairing needed keeps the default
   // "Connect desktop app" label, because pairing is the fix.
   function connectRetryLabel(error, disconnected) {
+    if (panelLinkStatus?.state === "proof-failed") return "Connect again";
     if (disconnected && appEverConnected) return "Try again";
     return /timed out|taking too long/i.test(String(error || "")) ? "Try again" : undefined;
   }
@@ -1152,12 +1156,16 @@
       connect.disabled = true;
       note.classList.remove("show");
       try {
-        // Pairing needed is the one case retrying the inspect
-        // cannot fix: pair first (Allow prompt in the app), then
-        // re-run whatever failed. Pairing runs in the background,
-        // so it completes even if this panel closes meanwhile.
+        // Pairing needed, and a failed identity proof, are the
+        // cases retrying the inspect cannot fix: pair first
+        // (Allow prompt in the app), then re-run whatever
+        // failed. This tap is the deliberate re-pairing after
+        // an identity change; the old pairing is replaced only
+        // if it succeeds. Pairing runs in the background, so it
+        // completes even if this panel closes meanwhile.
         await fetchPanelLinkStatus(true);
-        if (panelLinkStatus?.state === "pairing-needed") {
+        if (panelLinkStatus?.state === "pairing-needed"
+          || panelLinkStatus?.state === "proof-failed") {
           panelLinkStatus = { state: "pairing", path: "link" };
           updatePanelLinkStatus();
           applyConnectNote("Check the ThunderLoad app and tap Allow.");

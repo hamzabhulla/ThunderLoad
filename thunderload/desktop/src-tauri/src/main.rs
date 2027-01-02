@@ -2953,6 +2953,11 @@ struct PendingPairing {
     sender: oneshot::Sender<bool>,
     browser: String,
     extension_version: String,
+    /// Extension id from the pairing Origin header, when one was
+    /// sent. The browser label is self-asserted, so the prompt
+    /// shows this beside it, or says the identity is unverified
+    /// when it is None.
+    origin_id: Option<String>,
     sequence: u64,
 }
 
@@ -2965,6 +2970,7 @@ struct PairingPromptView {
     id: String,
     browser: String,
     extension_version: String,
+    origin_id: Option<String>,
 }
 
 fn pending_pairings() -> &'static Mutex<HashMap<String, PendingPairing>> {
@@ -2983,6 +2989,7 @@ fn pairing_prompt_views(
             id: id.clone(),
             browser: prompt.browser.clone(),
             extension_version: prompt.extension_version.clone(),
+            origin_id: prompt.origin_id.clone(),
         })
         .collect()
 }
@@ -3130,6 +3137,7 @@ impl LinkHost for DesktopLinkHost {
                             sender,
                             browser: request.browser.clone(),
                             extension_version: request.extension_version.clone(),
+                            origin_id: request.origin_id.clone(),
                             sequence: PAIRING_SEQUENCE.fetch_add(1, Ordering::Relaxed),
                         },
                     );
@@ -3148,6 +3156,7 @@ impl LinkHost for DesktopLinkHost {
                     "id": id,
                     "browser": request.browser,
                     "extensionVersion": request.extension_version,
+                    "originId": request.origin_id,
                 }),
             );
             // Bring the window forward: a pairing prompt nobody
@@ -4510,7 +4519,7 @@ fn main() {
                         }
                         Err(error) => {
                             let message = format!(
-                                "The browser link could not start on port {LINK_PORT}: {error}. Another program may be using that port."
+                                "The browser link could not start on port {LINK_PORT}: {error}."
                             );
                             eprintln!("ThunderLoad link server: {message}");
                             let _ = LINK_ERROR.set(message);
@@ -5226,6 +5235,7 @@ mod pairing_prompt_tests {
                 sender,
                 browser: browser.to_string(),
                 extension_version: "1.2.3".to_string(),
+                origin_id: Some("abcdefghijklmnopabcdefghijklmnop".to_string()),
                 sequence,
             },
             receiver,
@@ -5246,6 +5256,10 @@ mod pairing_prompt_tests {
         assert_eq!(views[0].id, "prompt-a");
         assert_eq!(views[0].browser, "Chrome");
         assert_eq!(views[0].extension_version, "1.2.3");
+        assert_eq!(
+            views[0].origin_id.as_deref(),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
         assert_eq!(views[1].id, "prompt-b");
         assert_eq!(views[1].browser, "Firefox");
     }

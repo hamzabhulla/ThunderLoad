@@ -140,7 +140,7 @@ const APP_NOT_CONNECTED_ERROR = "ThunderLoad app is not connected. Open the Thun
 // out. Media failures (login-gated, gone, server error) do not
 // match, so they never offer a connect step that cannot help.
 function isAppConnectionError(message) {
-  return /app is not running|app stopped answering|not connected|connect this browser|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow|timed out|taking too long to answer/i.test(String(message || ""));
+  return /app is not running|app stopped answering|not connected|connect this browser|identity changed|pairing was declined|nobody answered in the ThunderLoad app|check the ThunderLoad app and tap Allow|timed out|taking too long to answer/i.test(String(message || ""));
 }
 function engineErrorMessage(message) {
   const text = String(message || "");
@@ -353,7 +353,7 @@ async function linkBrowserLabel() {
   });
 }
 let linkStatusCache = { state: "checking", path: "none", appVersion: "", text: ThunderLink ? ThunderLink.LINK_STATUS_TEXT.checking : "" };
-let linkHealthCache = { at: 0, ok: false, version: "" };
+let linkHealthCache = { at: 0, ok: false, version: "", proofFailed: false };
 // Only the newest health check may write the cache: checks
 // overlap (alarm, status reads, a navigation that found the
 // answer stale), and a slow older answer landing last would
@@ -404,7 +404,7 @@ const linkClient = ThunderLink ? ThunderLink.createLinkClient({
     // and token answer than either cache held.
     noteTokenKnown(true);
     linkHealthSeq += 1;
-    linkHealthCache = { at: Date.now(), ok: true, version: linkHealthCache.version };
+    linkHealthCache = { at: Date.now(), ok: true, version: linkHealthCache.version, proofFailed: false };
     // The stream is up: fill any gap from while the worker was
     // asleep, and retry intercepted downloads that were waiting
     // for the app.
@@ -420,7 +420,12 @@ if (ThunderLink) {
     if (area !== "local" || !changes
       || !Object.prototype.hasOwnProperty.call(changes, ThunderLink.LINK_TOKEN_KEY)) return;
     const stored = changes[ThunderLink.LINK_TOKEN_KEY].newValue;
-    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token));
+    // Paired means the pinned server proof key is stored beside
+    // the token; a token alone, paired before proof keys
+    // existed, must re-pair before anything is sent with it.
+    noteTokenKnown(!!(stored && typeof stored.token === "string" && stored.token
+      && typeof stored.browserId === "string" && stored.browserId
+      && typeof stored.serverProofKey === "string" && stored.serverProofKey));
   });
 }
 
@@ -452,17 +457,18 @@ function broadcastLinkStatus() {
   }
 }
 async function refreshLinkHealth(force = false) {
-  if (!linkClient) return { ok: false, version: "" };
+  if (!linkClient) return { ok: false, version: "", proofFailed: false };
   if (!force && Date.now() - linkHealthCache.at < 1500) return linkHealthCache;
   const seq = ++linkHealthSeq;
   const health = await linkClient.health();
-  const answer = { at: Date.now(), ok: health.ok, version: health.version || "" };
+  const answer = { at: Date.now(), ok: health.ok, version: health.version || "", proofFailed: health.proofFailed === true };
   if (seq === linkHealthSeq) linkHealthCache = answer;
   return answer;
 }
 // Recomputes the status the popup and panel show, from the
 // health answer and this browser's token: connected,
-// pairing-needed, or app-not-running.
+// pairing-needed, proof-failed when something answered but
+// did not prove the pinned app identity, or app-not-running.
 async function refreshLinkStatus({ force = false } = {}) {
   if (!linkClient) return linkStatusCache;
   const health = await refreshLinkHealth(force);
@@ -471,7 +477,8 @@ async function refreshLinkStatus({ force = false } = {}) {
   const next = ThunderLink.linkStatusFrom({
     healthOk: health.ok,
     hasToken,
-    pairing: linkClient.isPairing()
+    pairing: linkClient.isPairing(),
+    proofFailed: health.proofFailed === true
   });
   const changed = next.state !== linkStatusCache.state || next.path !== linkStatusCache.path;
   linkStatusCache = { ...next, appVersion: health.version || "", text: ThunderLink.LINK_STATUS_TEXT[next.state] };
@@ -486,7 +493,7 @@ async function refreshLinkJobs() {
   if (!hasToken) return;
   const result = await linkClient.listJobs();
   if (!result.ok) {
-    if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
+    if (result.cause === "unauthorized" || result.cause === "proof-failed") void refreshLinkStatus({ force: true });
     return;
   }
   const seen = new Set();
@@ -620,7 +627,17 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
   const health = await refreshLinkHealth(ThunderLink.startsWork(action));
   const hasToken = await linkClient.hasToken();
   noteTokenKnown(hasToken);
-  const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true });
+  const path = ThunderLink.choosePath({ healthOk: health.ok, hasToken, userInitiated, linkSupported: true, proofFailed: health.proofFailed === true });
+  if (path === "proof-failed") {
+    // Something answered but did not prove the pinned app
+    // identity. Nothing authenticated is sent and no pairing
+    // starts from this action: replacing the pin is the
+    // deliberate Connect again tap in the popup or panel,
+    // after the identity-changed line. No browser fallback
+    // either, the app may be running under a new identity.
+    void refreshLinkStatus({ force: true });
+    return { ok: false, cause: "proof-failed", error: ThunderLink.LINK_STATUS_TEXT["proof-failed"], path: "link" };
+  }
   if (path === "app-not-running") {
     void refreshLinkStatus({ force: true });
     return { ok: false, cause: "app-not-running", error: ThunderLink.LINK_STATUS_TEXT["app-not-running"], path: "link" };
@@ -670,7 +687,7 @@ async function requestEngine(action, payload = {}, timeoutMs = 30000, { userInit
       return { ok: false, cause: "pairing-needed", error: ThunderLink.LINK_STATUS_TEXT["pairing-needed"], path: "link" };
     }
   }
-  if (!reply.ok && (reply.cause === "app-not-running" || reply.cause === "outcome-unknown")) {
+  if (!reply.ok && (reply.cause === "app-not-running" || reply.cause === "proof-failed" || reply.cause === "outcome-unknown")) {
     // The app answered health, then stopped. No retry: a
     // download start may already have been accepted before the
     // connection dropped, and starting it again would download
@@ -1571,11 +1588,15 @@ async function runDownloadAllItems(run) {
       if (result?.detail) item.error += " (" + result.detail + ")";
       // One pairing attempt per run: a refusal, or pairing still
       // needed after the attempt, ends the run instead of
-      // prompting again for every remaining item. The rest are
-      // counted not started, never silently dropped. A closed
-      // app does not end the run: single files still fall back
-      // to the browser per item, the same as the panel.
-      if (typeof result?.cause === "string" && result.cause.startsWith("pairing")) {
+      // prompting again for every remaining item. A failed
+      // identity proof ends it too: every item would earn the
+      // same proof-failed answer until the user taps Connect
+      // again. The rest are counted not started, never silently
+      // dropped. A closed app does not end the run: single files
+      // still fall back to the browser per item, the same as
+      // the panel.
+      if (result?.cause === "proof-failed"
+        || (typeof result?.cause === "string" && result.cause.startsWith("pairing"))) {
         run.stopReason = item.error;
         for (const rest of run.items) {
           if (rest.state === "pending") rest.state = "not-started";
@@ -2058,7 +2079,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const result = await linkClient.controlJob(String(message.jobId || ""), String(message.action || ""));
       if (result.ok) void refreshLinkJobs();
-      else if (result.cause === "unauthorized") void refreshLinkStatus({ force: true });
+      else if (result.cause === "unauthorized" || result.cause === "proof-failed") void refreshLinkStatus({ force: true });
       sendResponse(result);
     })();
     return true;

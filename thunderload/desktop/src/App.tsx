@@ -70,11 +70,11 @@ function jobStoreErrorText(error: JobStoreError): string {
     + "this warning is the history itself.";
 }
 // ThunderLink: the local server the extension connects to directly.
-type PairedBrowser = { id: string; browser: string; extensionVersion: string; pairedAtMs: number; lastSeenMs: number };
+type PairedBrowser = { id: string; browser: string; extensionVersion: string; originId?: string | null; legacy?: boolean; pairedAtMs: number; lastSeenMs: number };
 type LinkStatus = { listening: boolean; port: number; error?: string | null; pairedBrowsers: PairedBrowser[] };
 // One pairing prompt waiting for Allow or Deny. Several can wait
 // at once; the dialog answers them in arrival order.
-type LinkPairing = { id: string; browser: string; extensionVersion: string };
+type LinkPairing = { id: string; browser: string; extensionVersion: string; originId?: string | null };
 
 const HISTORY_KEY = "thunderload.history.v2";
 // The v2 history key was never a user choice: the v1 control was
@@ -2973,8 +2973,8 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
     if (!linkPairing) return null;
     return <div className="dialog-overlay" role="dialog" aria-label="Allow browser connection">
       <div className="dialog" onClick={(event) => event.stopPropagation()}>
-        <div className="dialog-head"><div><h2>Allow this browser?</h2><p>The ThunderLoad extension in {linkPairing.browser} wants to connect to this app{linkPairing.extensionVersion ? " (extension " + linkPairing.extensionVersion + ")" : ""}.</p></div></div>
-        <div className="notice">Allowing lets that browser send downloads to ThunderLoad and see their progress. You can remove it any time in Settings, under Browser link. Only allow browsers you installed the extension in yourself.{linkPairings.length > 1 ? " " + linkPairings.length + " browsers are waiting; each one is answered separately." : ""}</div>
+        <div className="dialog-head"><div><h2>Allow this browser?</h2><p>A program calling itself {linkPairing.browser} wants to connect to this app{linkPairing.extensionVersion ? " (extension " + linkPairing.extensionVersion + ")" : ""}. The name is self-reported, so check the extension ID below against the browser you just used.</p></div></div>
+        <div className="notice">{linkPairing.originId ? "Extension ID: " + linkPairing.originId + ". " : "No extension ID was sent, so this identity is unverified. "}Allowing lets it send downloads to ThunderLoad and see their progress. You can remove it any time in Settings, under Browser link. Only allow browsers you installed the extension in yourself.{linkPairings.length > 1 ? " " + linkPairings.length + " browsers are waiting; each one is answered separately." : ""}</div>
         <div className="dialog-foot">
           <button className="quiet-button" disabled={decidingPairing} onClick={() => void decideLinkPairing(false)}>Deny</button>
           <button className="primary-button" disabled={decidingPairing} onClick={() => void decideLinkPairing(true)}>Allow</button>
@@ -3208,7 +3208,7 @@ listen<{ jobId: string; error: string; targetPath?: string }>("download-error", 
             </div>
             {linkStatus?.pairedBrowsers.map((item) => (
               <div className="setting-row" key={item.id}>
-                <div><strong>{item.browser}</strong><small>Paired {new Date(item.pairedAtMs).toLocaleDateString()}{item.extensionVersion ? " · extension " + item.extensionVersion : ""}</small></div>
+                <div><strong>{item.browser}</strong><small>Paired {new Date(item.pairedAtMs).toLocaleDateString()}{item.extensionVersion ? " · extension " + item.extensionVersion : ""}{item.originId ? " · extension ID " + item.originId : item.legacy ? " · paired before extension IDs were recorded" : " · identity unverified"}</small></div>
                 <button className="quiet-button" disabled={revokingLinkBrowser !== null} onClick={() => void revokeLinkBrowser(item.id)}>{revokingLinkBrowser === item.id ? "Removing…" : "Remove"}</button>
               </div>
             ))}

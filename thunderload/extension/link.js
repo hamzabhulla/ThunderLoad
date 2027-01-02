@@ -3,8 +3,14 @@
 // 127.0.0.1:47823; this module talks to it over HTTP and a
 // WebSocket, pairs once with an Allow prompt in the app, and then
 // carries inspect, download, subtitles, yt-dlp tool actions and
-// job control with the pairing token. The choice logic lives here
-// so it can be tested on its own (link.test.mjs).
+// job control with the pairing token. Pairing also pins a server
+// proof key the app derives from its persistent identity, and
+// before any token or session cookies are sent the app must
+// answer a fresh-nonce challenge under that key, so a program
+// squatting on the port gets neither. The first pairing itself
+// is trust on first use: whatever answers the pair call that day
+// is what gets pinned. The choice logic lives here so it can be
+// tested on its own (link.test.mjs).
 //
 // This file is loaded three ways: importScripts in the Chrome
 // service worker, a background script before background.js in
@@ -25,6 +31,10 @@
   // The app waits 60 s for the Allow tap; the pair call waits a
   // little longer so the app's own timeout answer wins.
   const PAIR_TIMEOUT_MS = 70000;
+  // The identity challenge gates every authenticated call, so it
+  // gets a short leash like health: the real app answers at once,
+  // and a squatter that hangs only delays the fallback briefly.
+  const PROOF_TIMEOUT_MS = 3000;
 
   // Plain status lines. Each state names what is true and what to
   // do next; there is no generic "not connected" line. The popup
@@ -33,13 +43,18 @@
     connected: "Connected to the ThunderLoad app.",
     pairing: "Check the ThunderLoad app and tap Allow.",
     "pairing-needed": "ThunderLoad app is running. Connect this browser to download with it.",
+    "proof-failed": "The ThunderLoad app identity changed, so this browser no longer trusts it. Tap Connect again and choose Allow in the app to reconnect.",
     "app-not-running": "ThunderLoad app is not running. Open the app, then check again.",
     checking: "Checking the ThunderLoad app…"
   };
 
-  // The browser label is the pairing identity on the app side:
-  // re-pairing the same label replaces that browser's token, so
-  // every browser must send its own name. Detection order matters:
+  // The browser label is only the name shown in the app's Allow
+  // prompt, and it is self-asserted: the app binds the pairing to
+  // the extension id in the Origin header the browser sends, so
+  // re-pairing from this extension replaces this entry while the
+  // same label from another origin gets its own. Every browser
+  // should still send its own name so the prompt and Settings
+  // read clearly. Detection order matters:
   // Edge, Opera and Brave user agents all contain "Chrome", so the
   // specific names are checked before the generic one. Brave hides
   // from the user agent on purpose; the caller passes the
@@ -71,9 +86,18 @@
   // action without a token reports pairing-needed instead of
   // starting anything, and a silent app reports app-not-running;
   // both are plain states the caller renders, never a silent
-  // fallback to another transport.
-  function choosePath({ healthOk, hasToken, userInitiated, linkSupported }) {
+  // fallback to another transport. A failed identity proof is
+  // its own state, proof-failed: something answered but did not
+  // prove it is the app this browser paired with. No action
+  // runs and nothing authenticated is sent. Even a user tap on
+  // a download does not re-pair from here, because replacing
+  // the pinned identity should be a deliberate Connect again
+  // tap after reading why, never a side effect of a download
+  // tap. The old pairing stays stored until that re-pairing
+  // succeeds, so a denied or failed attempt loses nothing.
+  function choosePath({ healthOk, hasToken, userInitiated, linkSupported, proofFailed }) {
     if (!linkSupported) return "unsupported";
+    if (proofFailed) return "proof-failed";
     if (!healthOk) return "app-not-running";
     if (hasToken) return "link";
     return userInitiated ? "pair-then-link" : "pairing-needed";
@@ -83,8 +107,9 @@
   // token state. Health pairingRequired only says no browser has
   // paired yet; this browser's own token is what counts here, so
   // the flag is not an input.
-  function linkStatusFrom({ healthOk, hasToken, pairing }) {
+  function linkStatusFrom({ healthOk, hasToken, pairing, proofFailed }) {
     if (pairing) return { state: "pairing", path: "link" };
+    if (proofFailed) return { state: "proof-failed", path: "link" };
     if (healthOk && hasToken) return { state: "connected", path: "link" };
     if (healthOk) return { state: "pairing-needed", path: "link" };
     return { state: "app-not-running", path: "none" };
@@ -105,12 +130,14 @@
   function shouldShowOpenAppButton(state) {
     return state === "app-not-running";
   }
-  // A status that proves the app is answering, so the open-app
-  // poll can stop: connected, pairing-needed, or a pairing
-  // already in flight.
+  // A status that proves something is answering, so the open-app
+  // poll can stop: connected, pairing-needed, a pairing already
+  // in flight, or proof-failed, where the app came up with a
+  // changed identity and Connect again is the next step, not
+  // more polling or another Open tap.
   function isAppAnsweringState(state) {
     return state === "connected" || state === "pairing-needed"
-      || state === "pairing";
+      || state === "pairing" || state === "proof-failed";
   }
   // Bounded health polling after the Open tap. checkStatus is the
   // caller's status read (the background's refresh, which reads
@@ -802,6 +829,32 @@
     return "Download all: " + parts.join(", ") + ".";
   }
 
+  // Server proof keys and proofs are 32 bytes of hex. Anything
+  // else is not a key this client pinned, whatever sent it.
+  function isProofHex(value) {
+    return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+  }
+  function hexToBytes(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return bytes;
+  }
+  function bytesToHex(bytes) {
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function proofMatches(expected, actual) {
+    if (!isProofHex(expected) || !isProofHex(actual)) return false;
+    let diff = 0;
+    const a = expected.toLowerCase();
+    const b = actual.toLowerCase();
+    for (let index = 0; index < a.length; index += 1) {
+      diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
+    }
+    return diff === 0;
+  }
+
   // The client. All platform pieces are injected:
   //   fetchFn(url, options)      fetch-compatible
   //   WebSocketCtor              WebSocket constructor
@@ -818,8 +871,11 @@
     const baseUrl = options.baseUrl || LINK_BASE_URL;
     const wsUrl = options.wsUrl || LINK_WS_URL;
     let token = null;
+    let browserId = null;
+    let serverProofKey = null;
     let tokenLoaded = false;
     let socket = null;
+    let socketConnecting = false;
     let socketAuthed = false;
     let socketWanted = false;
     let reconnectTimer = null;
@@ -833,23 +889,43 @@
         const stored = await storage.get(LINK_TOKEN_KEY);
         const value = stored && typeof stored === "object" ? stored[LINK_TOKEN_KEY] : stored;
         token = value && typeof value.token === "string" && value.token ? value.token : null;
+        browserId = value && typeof value.browserId === "string" && value.browserId
+          ? value.browserId : null;
+        serverProofKey = value && isProofHex(value.serverProofKey)
+          ? value.serverProofKey.toLowerCase() : null;
       } catch (_) {
         token = null;
+        browserId = null;
+        serverProofKey = null;
       }
       return token;
     }
 
-    async function saveToken(nextToken, browserId) {
+    // Paired means a token and the pinned proof key beside it. A
+    // token stored before proof keys existed has no key, so it
+    // never sends again: the status reads pairing-needed and the
+    // next Connect re-pairs and pins one. There is no silent
+    // migration, because nothing the old token could be shown to
+    // would prove the answering program is the app.
+    function isPaired() {
+      return !!(token && browserId && serverProofKey);
+    }
+
+    async function saveToken(nextToken, nextBrowserId, nextProofKey) {
       token = nextToken;
+      browserId = nextBrowserId || null;
+      serverProofKey = isProofHex(nextProofKey) ? nextProofKey.toLowerCase() : null;
       tokenLoaded = true;
       try {
-        await storage.set({ [LINK_TOKEN_KEY]: { token: nextToken, browserId: browserId || null, pairedAt: Date.now() } });
-      } catch (_) { /* The token still works for this worker's life. */ }
+        await storage.set({ [LINK_TOKEN_KEY]: { token: nextToken, browserId, serverProofKey, pairedAt: Date.now() } });
+      } catch (_) { /* The pairing still works for this worker's life. */ }
     }
 
     async function clearToken() {
       const had = !!token;
       token = null;
+      browserId = null;
+      serverProofKey = null;
       tokenLoaded = true;
       try { await storage.remove(LINK_TOKEN_KEY); } catch (_) { /* Best effort. */ }
       closeSocket();
@@ -858,7 +934,8 @@
     }
 
     async function hasToken() {
-      return !!(await loadToken());
+      await loadToken();
+      return isPaired();
     }
 
     // One HTTP call with a hard timeout. Network failure (nothing
@@ -889,6 +966,70 @@
       }
     }
 
+    // Prove the program on the port is the app this browser
+    // paired with, before any token or session bundle is sent.
+    // The challenge carries a fresh nonce and the pairing id,
+    // never the token; the app answers HMAC-SHA256 of the nonce
+    // under the proof key pinned at pairing. A squatter does not
+    // hold the app identity the key was derived from and cannot
+    // answer. The answer is three-way, because the recovery
+    // differs: "verified" lets the caller send, "proof-failed"
+    // means something answered but did not prove the pinned
+    // identity (the app identity changed, or another program
+    // holds the port) and only a deliberate Connect again
+    // re-pairing replaces the pin, and "unreachable" means
+    // nothing answered at all, which is the closed-app state.
+    // Every failure is fail closed: nothing authenticated is
+    // sent either way, and the pairing is never auto-cleared.
+    async function verifyServer() {
+      await loadToken();
+      if (!isPaired()) return "unreachable";
+      const cryptoApi = options.crypto || globalThis.crypto;
+      if (!cryptoApi || !cryptoApi.subtle || typeof cryptoApi.getRandomValues !== "function") {
+        // No way to check is a local limit, not evidence the
+        // app identity changed, and re-pairing cannot fix it.
+        return "unreachable";
+      }
+      let nonce;
+      try {
+        nonce = bytesToHex(cryptoApi.getRandomValues(new Uint8Array(32)));
+      } catch (_) {
+        return "unreachable";
+      }
+      const result = await http("POST", "/v1/challenge",
+        { browserId, nonce }, PROOF_TIMEOUT_MS, false);
+      if (result.networkError) {
+        // A refused connection on loopback is a closed app. A
+        // timeout means something accepted the connection and
+        // then did not answer the challenge: unproven, not
+        // closed.
+        return result.timedOut ? "proof-failed" : "unreachable";
+      }
+      if (result.status !== 200 || !result.body || result.body.ok !== true) {
+        return "proof-failed";
+      }
+      try {
+        const key = await cryptoApi.subtle.importKey(
+          "raw", hexToBytes(serverProofKey),
+          { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const message = new TextEncoder().encode(
+          "thunderload-link-challenge-v1:" + nonce);
+        const expected = bytesToHex(
+          new Uint8Array(await cryptoApi.subtle.sign("HMAC", key, message)));
+        return proofMatches(expected, result.body.proof) ? "verified" : "proof-failed";
+      } catch (_) {
+        return "unreachable";
+      }
+    }
+
+    // The reply for a call the identity check stopped. Nothing
+    // was sent, so this is never outcome-unknown: proof-failed
+    // asks for Connect again, unreachable is the closed app.
+    function unprovenReply(verdict) {
+      const cause = verdict === "proof-failed" ? "proof-failed" : "app-not-running";
+      return { ok: false, cause, error: LINK_STATUS_TEXT[cause] };
+    }
+
     // GET /v1/health, no auth. ok means the app answered and
     // identified itself; anything else on the port (another
     // program, a stale proxy answer) is not the app.
@@ -905,6 +1046,26 @@
       if (typeof result.body.protocol === "number" && result.body.protocol !== 1) {
         return { ok: false };
       }
+      // A paired browser also needs the identity proof: a
+      // squatter can copy the health answer, so health alone
+      // would report connected to the wrong program. Something
+      // answered health but failed the proof, so this is the
+      // proof-failed state, not app-not-running: the pairing
+      // and its pin stay stored, and the UI offers Connect
+      // again, which re-pairs only after an Allow tap in the
+      // app. A legacy token without a pinned key skips the
+      // proof so the status can ask for pairing instead.
+      await loadToken();
+      if (isPaired()) {
+        const verdict = await verifyServer();
+        if (verdict !== "verified") {
+          return {
+            ok: false,
+            proofFailed: verdict === "proof-failed",
+            version: typeof result.body.version === "string" ? result.body.version : ""
+          };
+        }
+      }
       return {
         ok: true,
         version: typeof result.body.version === "string" ? result.body.version : "",
@@ -918,7 +1079,13 @@
     // request: the app allows one pending prompt, and a second
     // POST would only earn a pairing_pending refusal. Resolves
     // { ok: true } once the token is stored, or { ok: false,
-    // error, cause } with a plain message.
+    // error, cause } with a plain message. An existing pairing
+    // is replaced only by a successful answer carrying a new
+    // token and proof key: a deny, a timeout, or an answer
+    // without a proof key leaves the old token and pin stored,
+    // so a failed Connect again loses nothing. The Allow tap
+    // in the app is still what approves the new pairing; this
+    // call never clears the pin on its own.
     function pair() {
       if (pairInFlight) return pairInFlight;
       pairInFlight = (async () => {
@@ -929,7 +1096,19 @@
           return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
         }
         if (result.status === 200 && result.body && result.body.ok && typeof result.body.token === "string" && result.body.token) {
-          await saveToken(result.body.token, result.body.browserId);
+          // No proof key, no pairing: an app too old to prove
+          // itself later, or a squatter that does not know the
+          // protocol, must not leave a token this client would
+          // send session cookies with.
+          if (!isProofHex(result.body.serverProofKey)
+            || typeof result.body.browserId !== "string" || !result.body.browserId) {
+            return {
+              ok: false,
+              cause: "pairing-failed",
+              error: "The ThunderLoad app did not prove its identity. Update the app, then tap Connect again."
+            };
+          }
+          await saveToken(result.body.token, result.body.browserId, result.body.serverProofKey);
           return { ok: true };
         }
         const code = result.body && typeof result.body.code === "string" ? result.body.code : "";
@@ -947,6 +1126,19 @@
     // and keeping it would fail every later call the same way.
     async function requestMapped(action, mapped, timeoutMs) {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      // Identity first: the mapped body can carry the session
+      // cookie bundle, and the header carries the token. Neither
+      // leaves until the app proves it holds the pinned key. A
+      // failed proof sent nothing, so even a work-starting
+      // action is a plain proof-failed (or app-not-running when
+      // nothing answered), never outcome-unknown, and the
+      // pairing stays stored until a Connect again re-pairing
+      // succeeds.
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const result = await http(mapped.method, mapped.path, mapped.body, timeoutMs, true);
       if (result.networkError) {
         // A work-starting call that loses its answer, by timeout
@@ -979,6 +1171,11 @@
 
     async function listJobs() {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const result = await http("GET", "/v1/jobs", undefined, 10000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
       if (result.status === 401) {
@@ -993,6 +1190,11 @@
 
     async function controlJob(jobId, controlAction) {
       await loadToken();
+      if (!isPaired()) {
+        return { ok: false, cause: "pairing-needed", error: LINK_STATUS_TEXT["pairing-needed"] };
+      }
+      const verdict = await verifyServer();
+      if (verdict !== "verified") return unprovenReply(verdict);
       const path = "/v1/jobs/" + encodeURIComponent(jobId) + "/" + controlAction;
       const result = await http("POST", path, {}, 15000, true);
       if (result.networkError) return { ok: false, cause: "app-not-running", error: LINK_STATUS_TEXT["app-not-running"] };
@@ -1034,55 +1236,74 @@
     async function connectEvents() {
       socketWanted = true;
       if (socket && (socket.readyState === 0 || socket.readyState === 1)) return socketAuthed;
-      await loadToken();
-      if (!token || typeof WebSocketCtor !== "function") return false;
-      let ws;
+      if (socketConnecting) return false;
+      socketConnecting = true;
       try {
-        ws = new WebSocketCtor(wsUrl);
-      } catch (_) {
-        scheduleReconnect();
-        return false;
-      }
-      socket = ws;
-      socketAuthed = false;
-      ws.onopen = () => {
-        // First frame carries the token; the server refuses a
-        // token in the URL query string.
-        try { ws.send(JSON.stringify({ type: "auth", token })); } catch (_) { /* Close handler retries. */ }
-      };
-      ws.onmessage = (message) => {
-        let frame = null;
-        try { frame = JSON.parse(typeof message.data === "string" ? message.data : ""); } catch (_) { return; }
-        if (!frame || typeof frame.type !== "string") return;
-        if (frame.type === "auth-ok") {
-          socketAuthed = true;
-          reconnectDelayMs = 1000;
-          if (typeof options.onSocketState === "function") options.onSocketState(true);
-          return;
+        await loadToken();
+        if (!isPaired() || typeof WebSocketCtor !== "function") return false;
+        // The first frame carries the token, so the server is
+        // proven before the socket opens, same as any other
+        // authenticated call. Unproven retries on the reconnect
+        // backoff: the real app may simply be closed right now,
+        // or its identity changed and a Connect again re-pairing
+        // is still the user's call to make.
+        if ((await verifyServer()) !== "verified") {
+          scheduleReconnect();
+          return false;
         }
-        if (frame.type === "auth-failed") {
-          socketWanted = false;
-          void clearToken();
-          return;
+        if (!socketWanted) return false;
+        if (socket && (socket.readyState === 0 || socket.readyState === 1)) return socketAuthed;
+        let ws;
+        try {
+          ws = new WebSocketCtor(wsUrl);
+        } catch (_) {
+          scheduleReconnect();
+          return false;
         }
-        if (frame.type === "resync") {
-          if (typeof options.onResync === "function") options.onResync();
-          return;
-        }
-        const event = normalizeLinkEvent(frame);
-        if (event && typeof options.onEvent === "function") options.onEvent(event);
-      };
-      ws.onclose = () => {
-        if (socket === ws) socket = null;
-        const wasAuthed = socketAuthed;
+        socket = ws;
         socketAuthed = false;
-        if (wasAuthed && typeof options.onSocketState === "function") options.onSocketState(false);
-        scheduleReconnect();
-      };
-      ws.onerror = () => {
-        try { ws.close(); } catch (_) { /* Close handler retries. */ }
-      };
-      return false;
+        ws.onopen = () => {
+          // First frame carries the token; the server refuses a
+          // token in the URL query string.
+          try { ws.send(JSON.stringify({ type: "auth", token })); } catch (_) { /* Close handler retries. */ }
+        };
+        ws.onmessage = (message) => {
+          let frame = null;
+          try { frame = JSON.parse(typeof message.data === "string" ? message.data : ""); } catch (_) { return; }
+          if (!frame || typeof frame.type !== "string") return;
+          if (frame.type === "auth-ok") {
+            socketAuthed = true;
+            reconnectDelayMs = 1000;
+            if (typeof options.onSocketState === "function") options.onSocketState(true);
+            return;
+          }
+          if (frame.type === "auth-failed") {
+            socketWanted = false;
+            void clearToken();
+            return;
+          }
+          if (frame.type === "resync") {
+            if (typeof options.onResync === "function") options.onResync();
+            return;
+          }
+          const event = normalizeLinkEvent(frame);
+          if (event && typeof options.onEvent === "function") options.onEvent(event);
+        };
+        ws.onclose = () => {
+          if (socket === ws) socket = null;
+          const wasAuthed = socketAuthed;
+          socketAuthed = false;
+          if (wasAuthed && typeof options.onSocketState === "function") options.onSocketState(false);
+          scheduleReconnect();
+        };
+        ws.onerror = () => {
+          try { ws.close(); } catch (_) { /* Close handler retries. */ }
+        };
+
+        return false;
+      } finally {
+        socketConnecting = false;
+      }
     }
 
     function disconnectEvents() {
